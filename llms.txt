@@ -1,0 +1,36 @@
+# douyin-live-insight
+
+> Windows tool that monitors Douyin (抖音) live rooms, transcribes recordings locally (speech-to-text), organizes the material, and exposes it to AI agents through a read-only MCP server. AGPL-3.0, public beta. Unofficial, not affiliated with ByteDance.
+
+## 这是什么
+
+- 面向 Windows 的抖音直播监测工具：添加主播、监测开播状态、采集直播资料。
+- 音频转写（ASR）在本机完成，资料存本地，用自带看板查看。
+- 提供只读 MCP 接口：兼容 MCP 的 AI 智能体可以查询已整理的资料。
+- 可选接入云语言模型做分析，与基础功能分开配置，费用自负。
+- 飞书通知：异常与恢复提醒，支持设置页配置与主动测试。
+
+## 当前状态
+
+- 最新公测版：v0.1.0-beta.2（Windows x64 安装包，见 GitHub Releases）。
+- 公测阶段：不承诺所有环境已验证；macOS / Linux 不在首期范围。
+- 需要人工处理平台登录验证：维护者经验约一到两周一次，因账号与网络而异。
+- 不支持从 Beta1 同目录升级，也不自动迁移旧资料。
+
+## 边界（重要）
+
+- 平台登录、网页和接口可能变化；采集失败需区分网络问题、平台变化与软件缺陷。
+- 通知不能覆盖程序或电脑整体离线，仍需定期查看看板。
+- 不绕过平台限制，不承诺持续可用。
+- 无遥测、无自动上传诊断；反馈由使用者主动提交。
+- 仅处理使用者有权访问和保存的内容。
+
+## 链接
+
+- Repo: https://github.com/wgs2779294031/douyin-live-insight
+- 下载与安装: https://github.com/wgs2779294031/douyin-live-insight/releases
+- 构建说明: https://github.com/wgs2779294031/douyin-live-insight/blob/main/docs/BUILDING.md
+- 运行边界与通知: https://github.com/wgs2779294031/douyin-live-insight/blob/main/docs/OPERATING_BOUNDARIES.md
+- 贡献指南: https://github.com/wgs2779294031/douyin-live-insight/blob/main/CONTRIBUTING.md
+- 安全报告: https://github.com/wgs2779294031/douyin-live-insight/blob/main/SECURITY.md
+- License: AGPL-3.0-only
