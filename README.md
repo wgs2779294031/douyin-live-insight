@@ -2,6 +2,17 @@
 
 面向 Windows 的抖音直播监测、录音转写与资料查询工具，帮助使用者把有权留存的直播过程整理成便于回顾和分析的本地资料，支持只读 MCP 接入。
 
+**English:** Monitor Douyin (抖音) live rooms on Windows, transcribe room audio locally (speech-to-text), organize the material in a local dashboard, and expose it to AI agents through a **read-only MCP server**.
+
+## Features · 功能一览
+
+- **直播状态监测** — 添加主播，监测开播状态并采集直播资料
+- **本地录音转写** — 语音转文字（ASR / speech-to-text）在本机完成，资料存本地
+- **本地看板** — 浏览已整理的直播资料与转写结果
+- **只读 MCP 接入** — 兼容 MCP（Model Context Protocol）的 AI 智能体可查询已整理的资料
+- **可选 LLM 分析** — 云模型按需启用，与基础功能分开配置
+- **飞书通知** — 异常与恢复提醒，设置页配置并支持主动测试
+
 **当前状态：Windows 公测版 v0.1.0-beta.2 已发布。** [下载测试版与安装说明](https://github.com/wgs2779294031/douyin-live-insight/releases/tag/v0.1.0-beta.2)。本页描述首期公测范围，不代表所有电脑、网络或平台状态均已验证。
 
 ## 先了解运行边界
