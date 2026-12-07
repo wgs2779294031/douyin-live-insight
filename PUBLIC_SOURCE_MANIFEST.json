@@ -6,12 +6,12 @@
   "files": [
     {
       "path": ".gitattributes",
-      "bytes": 165,
-      "sha256": "49153d71514ae4c6bffaf0a3080baa01b24c5bfad321cd90540759dacdab941b",
+      "bytes": 87,
+      "sha256": "347af65652391a68463dd3e65e901eb0b6fa0e4f70c12df492c3b72619f37142",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "49153d71514ae4c6bffaf0a3080baa01b24c5bfad321cd90540759dacdab941b",
-      "modification_status": "unchanged"
+      "modification_status": "modified_for_public_maintenance"
     },
     {
       "path": ".github/ISSUE_TEMPLATE/bug_report.yml",
@@ -40,8 +40,8 @@
     {
       "path": ".github/workflows/source-checks.yml",
       "origin": "public_document_or_packaging_or_regenerated_manifest",
-      "bytes": 1850,
-      "sha256": "a8ad7e2718600e260ba2cc7e661e554be72979643582463175615c9f4298583b"
+      "bytes": 1992,
+      "sha256": "41849c6e80adbf6b96f3a02c5ad7099af003c1462159746d2823e5431cf3f327"
     },
     {
       "path": ".gitignore",
@@ -541,8 +541,8 @@
     {
       "path": "docs/CI.md",
       "origin": "public_document_or_packaging_or_regenerated_manifest",
-      "bytes": 2537,
-      "sha256": "549fe5ebcd95b2c403f12969b4d701f6ea25359034ce16a5ef85ae5b12474254"
+      "bytes": 3447,
+      "sha256": "be14aa2cc340fcc946ee3b5be54c68be699a72d1fb1644a03af93fbb2be0884a"
     },
     {
       "path": "docs/MAINTENANCE_POLICY.md",
@@ -750,8 +750,8 @@
     },
     {
       "path": "README.md",
-      "bytes": 5386,
-      "sha256": "5d014ec98f57c87bcb01d04268ce99b93282b390c6eac77fd668e757fac5c001",
+      "bytes": 6163,
+      "sha256": "a14c1998ed4d0d6ea1ce548c0b7772a6d226f9b601c0f50c4966f5d6776d9aa3",
       "origin": "public_document_or_packaging_or_regenerated_manifest"
     },
     {
@@ -1053,8 +1053,8 @@
     },
     {
       "path": "scripts/check_public_source.py",
-      "bytes": 2393,
-      "sha256": "d095561a57f91ad752a36f05285e44d440975e34228a63e97edc17731468e992",
+      "bytes": 4708,
+      "sha256": "a7de775c32b52c083035d3ddf1cba619130bdf8fba57644925d1d5a19d77b286",
       "origin": "public_document_or_packaging_or_regenerated_manifest"
     },
     {
@@ -3297,6 +3297,18 @@
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "8f32a3a607b6f93c28cb95eec2b32c2187cd3b7212870affd78c500b1f023e57",
       "modification_status": "unchanged"
+    },
+    {
+      "path": "llms.txt",
+      "origin": "public_document_or_packaging_or_regenerated_manifest",
+      "bytes": 2082,
+      "sha256": "ef295d0c2b77216f29de44ffe75f9680b5b04f33c0622523f71e2a9108cd4522"
+    },
+    {
+      "path": "tests/test_public_source_synthetic.py",
+      "origin": "public_document_or_packaging_or_regenerated_manifest",
+      "bytes": 7741,
+      "sha256": "ddddd918696c19c68e589b419c93ccaf6f0f8570850a39070dc2e0c71f631c36"
     }
   ],
   "scope": "Source, tests, build inputs, and license text only; no prior Git history, runtime state, model weights, dependency binaries, or installer binaries."
