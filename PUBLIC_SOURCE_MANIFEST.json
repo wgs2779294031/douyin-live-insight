@@ -28,8 +28,8 @@
     {
       "path": ".github/ISSUE_TEMPLATE/trial_feedback.yml",
       "origin": "public_document_or_packaging_or_regenerated_manifest",
-      "bytes": 1643,
-      "sha256": "4df5985c4fff0fe2035c1e5155e9e7f7293939a6963b1efcfe889bba220d0692"
+      "bytes": 1641,
+      "sha256": "24fec16237ea6f517b8a2a39cb283f2976d138ebe49319d0e24fa024eed8f735"
     },
     {
       "path": ".github/PULL_REQUEST_TEMPLATE.md",
@@ -750,8 +750,8 @@
     },
     {
       "path": "README.md",
-      "bytes": 6933,
-      "sha256": "a18286440343fdfc72c9100cc7ba06a8b55b5cecdb9ae202570b4553250f085a",
+      "bytes": 6931,
+      "sha256": "0be058a3cc585371dd7632fae489de2bea31cc86843ca7c2cfde89f049f6c9c0",
       "origin": "public_document_or_packaging_or_regenerated_manifest"
     },
     {
@@ -3319,8 +3319,8 @@
     {
       "path": "llms.txt",
       "origin": "public_document_or_packaging_or_regenerated_manifest",
-      "bytes": 2082,
-      "sha256": "ef295d0c2b77216f29de44ffe75f9680b5b04f33c0622523f71e2a9108cd4522"
+      "bytes": 2203,
+      "sha256": "aef31a00cd0941dccc1a7c275be30156c19bc5d90892eada4d95d33189000de5"
     },
     {
       "path": "tests/test_public_source_synthetic.py",
