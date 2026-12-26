@@ -21,8 +21,6 @@ from __future__ import annotations
 
 import argparse
 import glob
-from itertools import islice
-import json
 import os
 import re
 import sys
@@ -34,6 +32,7 @@ sys.path.insert(0, str(REPO_ROOT))
 
 import analyzer as az  # noqa: E402
 from room_runtime import ColdEventLog  # noqa: E402
+from report_utils import iter_jsonl  # noqa: E402
 
 RE_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
@@ -44,14 +43,7 @@ def _today_str() -> str:
 
 
 def _records(path, limit=None):
-    with open(path, encoding="utf-8", errors="replace") as source:
-        for line in islice(source, limit):
-            line = line.strip()
-            if line:
-                try:
-                    yield json.loads(line)
-                except ValueError:
-                    continue
+    yield from iter_jsonl(path, errors="replace", skip_errors=ValueError, max_lines=limit)
 
 
 def _first_room_id(path: Path) -> str:

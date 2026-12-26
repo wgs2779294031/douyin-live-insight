@@ -3,12 +3,14 @@ import hashlib
 import json
 from collections import Counter
 from datetime import datetime
+from itertools import islice
 
 
-def iter_jsonl(path, *, skip_errors=json.JSONDecodeError, errors="strict", on_error=None):
-    """仅忽略各报告允许的单行解析错误，文件和解码错误仍由调用方处理。"""
-    with open(path, encoding="utf-8", errors=errors) as source:
-        for line in source:
+def iter_jsonl(path, *, skip_errors=json.JSONDecodeError, errors="strict", on_error=None,
+               encoding="utf-8", max_lines=None):
+    """仅跳过调用方允许的解析错误。上限按原始行数计，空行与坏行也占读取预算。"""
+    with open(path, encoding=encoding, errors=errors) as source:
+        for line in islice(source, max_lines):
             line = line.strip()
             if not line:
                 continue

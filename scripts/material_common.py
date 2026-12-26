@@ -1,6 +1,5 @@
 """Local material bounds and guarded files; no jobs, network or audio processing."""
 from contextlib import contextmanager, ExitStack
-import ctypes
 import hashlib
 import math
 import os
@@ -10,7 +9,7 @@ import stat
 import uuid
 
 from scripts import audio_cleanup, audio_segments as audio, record_io
-from scripts.record_io import json_bytes
+from scripts.record_io import RecordError, has_schema, json_bytes
 
 CHUNK_BYTES = 65536
 MAX_LINE_BYTES = 131072
@@ -28,10 +27,8 @@ COUNTS = ("canonical_records", "segment_associations", "current_success", "no_sp
           "projection_pending", "incomplete", "failed", "legacy_unknown", "bad_intent", "blocked", "shared_records")
 
 
-class MaterialError(ValueError):
-    def __init__(self, reason):
-        self.reason = reason
-        super().__init__(reason)
+class MaterialError(RecordError):
+    pass
 
 
 def finite(value):
@@ -65,11 +62,11 @@ def encode(value):
 
 
 def seal(value):
-    return dict(value, checksum=hashlib.sha256(encode(value)).hexdigest())
+    return record_io.sealed(value, encode)
 
 
 def checked(value):
-    if not isinstance(value, dict) or value.get("checksum") != hashlib.sha256(encode({key: item for key, item in value.items() if key != "checksum"})).hexdigest():
+    if not record_io.checksum_matches(value, encode):
         raise MaterialError("material_record_invalid")
     return value
 
@@ -116,33 +113,11 @@ class _DirectoryGuard(audio_cleanup._Guard):
         super().__init__(path, directory=True)
 
     def __enter__(self):
-        import msvcrt
         audio._no_links(self.path)
         before = audio.data_scope(self.path)
-        self.native = audio_cleanup._Windows()
-        # FILE_LIST_DIRECTORY is read access for sharing checks. Attribute-only
-        # handles do not provide this namespace lease on Windows.
-        handle = self.native.api.CreateFileW(audio_cleanup._extended(self.path), 0x81, 0x3,
-            None, 3, 0x200000 | 0x2000000, None)
-        if handle in (None, ctypes.c_void_p(-1).value):
-            raise ctypes.WinError(ctypes.get_last_error())
-        try:
-            self.fd = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
-        except BaseException:
-            self.native.api.CloseHandle(handle)
-            raise
-        try:
-            info = os.fstat(self.fd)
-            if (not stat.S_ISDIR(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400
-                    or (info.st_dev, info.st_ino) != (before["dev"], before["ino"])
-                    or self.native.final_path(self.handle) != os.path.normcase(str(self.path.resolve(strict=True)))):
-                raise MaterialError("material_path_unconfirmed")
-            self.signature = audio._signature(info)
-            self.expected_path = self.native.final_path(self.handle)
-            return self
-        except BaseException:
-            self.close()
-            raise
+        # Include FILE_LIST_DIRECTORY. Attribute-only access would not hold
+        # the namespace lease required while reading a material snapshot.
+        return self._open_checked((before["dev"], before["ino"]), 0x81, MaterialError("material_path_unconfirmed"))
 
 
 @contextmanager
@@ -252,17 +227,11 @@ def delete_owned_file(base, name, expected_sha):
     may_mark = False
     with directory_chain(base, path.parent), audio_cleanup._Guard(path, delete=True) as guard:
         before = identity(guard.fd)
-        digest = hashlib.sha256()
-        remaining = before["size"]
-        if remaining > 512 * 1024 * 1024:
+        if before["size"] > 512 * 1024 * 1024:
             raise MaterialError("material_capacity")
-        while remaining:
-            raw = os.read(guard.fd, min(CHUNK_BYTES, remaining))
-            if not raw:
-                raise MaterialError("material_changed")
-            remaining -= len(raw)
-            digest.update(raw)
-        if os.read(guard.fd, 1) or identity(guard.fd) != before or digest.hexdigest() != expected_sha:
+        digest = record_io.exact_digest(lambda n: os.read(guard.fd, n), before["size"],
+                                        MaterialError("material_changed"), CHUNK_BYTES)
+        if identity(guard.fd) != before or digest != expected_sha:
             raise MaterialError("material_changed")
         try:
             # TRUE may take effect and then raise before returning. Retain

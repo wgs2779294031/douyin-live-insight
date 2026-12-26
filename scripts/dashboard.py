@@ -45,6 +45,7 @@ except Exception as _e:  # 能力查询不可用时降级为"全部支持"（显
     get_capabilities_by_platform = None
 
 from board_usage import read_usage
+from report_utils import iter_jsonl
 
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
@@ -82,18 +83,8 @@ def read_jsonl(path):
     cached = _cache.get(path)
     if cached is not None and cached[:2] == sig:
         return cached[2]
-    rows = []
     try:
-        with open(path, "r", encoding="utf-8-sig", errors="replace") as f:
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    rows.append(json.loads(line))
-                except Exception:
-                    # 半行 JSON（写入中）或坏行：丢弃，不报错
-                    continue
+        rows = list(iter_jsonl(path, encoding="utf-8-sig", errors="replace", skip_errors=Exception))
     except OSError:
         return cached[2] if cached is not None else None
     with _cache_lock:

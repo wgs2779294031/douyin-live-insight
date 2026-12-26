@@ -15,6 +15,7 @@ import time
 from backfill_tasks import process_identity
 from local_process import same_identity
 from scripts import asr_capacity
+from scripts.record_io import has_schema
 from scripts import audio_segments as audio
 from scripts import asr_protocol as lifecycle_protocol
 
@@ -78,7 +79,7 @@ def _parallel_summary(raw):
 
 
 def _storage_summary(raw, wall):
-    raw = raw if isinstance(raw, dict) and type(raw.get("schema")) is int and raw["schema"] == 1 else {}
+    raw = raw if has_schema(raw) else {}
     scan = raw.get("scan") if isinstance(raw.get("scan"), dict) else {}
     disk = raw.get("disk") if isinstance(raw.get("disk"), dict) else {}
     counts = {key: _unsigned(raw.get(key), 1000000000) for key in _STORAGE_COUNTS}
@@ -224,7 +225,7 @@ class AsrLane:
 
     def _receive_storage(self, raw, wall, envelope_at):
         generation = self._storage_generation
-        raw = raw if isinstance(raw, dict) and type(raw.get("schema")) is int and raw["schema"] == 1 else {}
+        raw = raw if has_schema(raw) else {}
         safe = _storage_summary(raw, wall)
         scan = raw.get("scan") if isinstance(raw.get("scan"), dict) else {}
         disk = raw.get("disk") if isinstance(raw.get("disk"), dict) else {}
@@ -373,7 +374,7 @@ class AsrLane:
         for key, value in records.items():
             if value is None:
                 continue
-            if (type(value.get("schema")) is not int or value["schema"] != 1
+            if (not has_schema(value)
                     or value.get("instance_id") != self.context["instance_id"] or value.get("role") != "asr:global"
                     or not isinstance(value.get("nonce"), str) or not 0 < len(value["nonce"]) <= 128):
                 raise ValueError("invalid boot evidence")
@@ -490,9 +491,8 @@ class AsrLane:
                 self._prior_records, self._prior_release, self._unowned_hold = fingerprints, None, False
                 return True
             required = {"schema", "kind", "role", "instance_id", "scope", "nonce", "parent", "root", "worker", "empty", "records", "updated_at"}
-            if (not isinstance(release, dict) or not required <= set(release)
-                    or type(release.get("schema")) is not int or release["schema"] not in (1, 2)
-                    or release.get("kind") != "asr_release" or release.get("role") != "asr:global"
+            if (not has_schema(release, "asr_release", versions=(1, 2)) or not required <= release.keys()
+                    or release.get("role") != "asr:global"
                     or release.get("instance_id") != self.context["instance_id"] or release.get("scope") != self.scope
                     or not isinstance(release.get("nonce"), str) or not 0 < len(release["nonce"]) <= 128
                     or not same_identity(release.get("parent"), release.get("parent"))
@@ -620,9 +620,8 @@ class AsrLane:
 
     def _read_ready(self):
         ready = self.protocol.read_record(self.paths["ready"])
-        valid = (isinstance(ready, dict) and type(ready.get("schema")) is int and ready["schema"] == 1
-                 and ready.get("instance_id") == self.context["instance_id"] and ready.get("role") == "asr:global"
-                 and ready.get("nonce") == self.nonce)
+        valid = (has_schema(ready) and ready.get("instance_id") == self.context["instance_id"]
+                 and ready.get("role") == "asr:global" and ready.get("nonce") == self.nonce)
         return self.owned.worker_identity(ready) if valid else None
 
     def _read_status(self):

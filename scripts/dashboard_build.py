@@ -23,10 +23,11 @@ from datetime import date as _date, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-from launch_all import ANCHORS  # noqa: E402  名册单一来源 (名, sec_uid, 中文标签)
-
 ROOT = Path(__file__).resolve().parent.parent
+sys.path[:0] = [str(ROOT / "scripts"), str(ROOT)]
+from launch_all import ANCHORS  # noqa: E402  名册单一来源 (名, sec_uid, 中文标签)
+from report_utils import iter_jsonl as _rows  # noqa: E402
+
 DATA = ROOT / "data"
 OUT = DATA / "dashboard.html"
 DAYS = 7
@@ -37,15 +38,7 @@ TYPE_LABELS = {"danmaku": "发言", "enter": "进场", "like": "点赞", "gift":
 def iter_jsonl(path: Path):
     """容错读 jsonl：坏行/半行直接跳过。"""
     try:
-        with open(path, "r", encoding="utf-8", errors="replace") as f:
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    yield json.loads(line)
-                except json.JSONDecodeError:
-                    continue
+        yield from _rows(path, errors="replace")
     except OSError:
         return
 

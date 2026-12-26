@@ -156,71 +156,42 @@ def _decode_pb(buf: bytes) -> dict:
     out: dict = {}
     pos = 0
     n = len(buf)
+    def varint():
+        nonlocal pos
+        value = shift = 0
+        while pos < n:
+            byte = buf[pos]
+            pos += 1
+            value |= (byte & 0x7F) << shift
+            if byte < 0x80:
+                return value
+            shift += 7
+        raise ValueError("truncated varint")
+
     while pos < n:
         try:
-            # read tag
-            shift = 0
-            tag = 0
-            while True:
-                if pos >= n:
-                    return out
-                b = buf[pos]
-                pos += 1
-                tag |= (b & 0x7F) << shift
-                if not (b & 0x80):
-                    break
-                shift += 7
-            field = tag >> 3
-            wire = tag & 7
+            tag = varint()
+            field, wire = tag >> 3, tag & 7
             if wire == 0:
-                # varint
-                shift = 0
-                val = 0
-                while True:
-                    if pos >= n:
-                        return out
-                    b = buf[pos]
-                    pos += 1
-                    val |= (b & 0x7F) << shift
-                    if not (b & 0x80):
-                        break
-                    shift += 7
-                out.setdefault(field, []).append((0, val))
+                value = varint()
             elif wire == 2:
-                # length-delimited
-                shift = 0
-                ln = 0
-                while True:
-                    if pos >= n:
-                        return out
-                    b = buf[pos]
-                    pos += 1
-                    ln |= (b & 0x7F) << shift
-                    if not (b & 0x80):
-                        break
-                    shift += 7
-                if ln < 0 or pos + ln > n:
+                length = varint()
+                end = pos + length
+                if end > n:
                     return out
-                seg = buf[pos:pos + ln]
-                pos += ln
-                stored = False
-                with suppress(UnicodeDecodeError):
-                    s = seg.decode("utf-8")
-                    if s and _looks_like_text(s):
-                        out.setdefault(field, []).append((2, s))
-                        stored = True
-                if not stored:
-                    out.setdefault(field, []).append((2, _decode_pb(seg)))
-            elif wire == 1:
-                pos += 8
-                if pos > n:
-                    return out
-            elif wire == 5:
-                pos += 4
-                if pos > n:
-                    return out
+                segment = buf[pos:end]
+                pos = end
+                try:
+                    text = segment.decode("utf-8")
+                except UnicodeDecodeError:
+                    text = ""
+                value = text if text and _looks_like_text(text) else _decode_pb(segment)
+            elif wire in (1, 5):
+                pos += 8 if wire == 1 else 4
+                continue
             else:
                 return out
+            out.setdefault(field, []).append((wire, value))
         except Exception:
             return out
     return out

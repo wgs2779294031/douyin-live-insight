@@ -108,12 +108,8 @@ def _decode(raw):
 
 
 def _check_record(value, kind):
-    if not isinstance(value, dict):
-        raise ResultError(kind + "_invalid")
-    payload = {key: item for key, item in value.items() if key != "checksum"}
     try:
-        valid = (type(value.get("schema")) is int and value["schema"] == 1 and value.get("kind") == kind
-                 and value.get("checksum") == hashlib.sha256(_bytes(payload)).hexdigest())
+        valid = record_io.has_schema(value, kind) and record_io.checksum_matches(value, _bytes)
     except (ValueError, TypeError):
         valid = False
     if not valid:
@@ -440,9 +436,8 @@ def fail_attempt(data, folder, name, generation, reason="transcription_failed"):
         result = None
     if result is not None and result["generation"] == generation:
         return  # A committed self-contained result outranks a late status error.
-    payload = {key: item for key, item in value.items() if key != "checksum"}
-    payload.update(state="failed", reason=reason)
-    _atomic(attempt_path(data, folder, name), _seal(payload))
+    failed = dict(record_io.payload(value), state="failed", reason=reason)
+    _atomic(attempt_path(data, folder, name), _seal(failed))
 
 
 @_locked

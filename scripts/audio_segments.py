@@ -142,7 +142,7 @@ def verify_closed(data, folder, name, require_source=True):
     record = read_json(_closure_path(folder, name))
     scope = data_scope(data)
     relative = folder.name + "/" + name
-    if (type(record.get("schema")) is not int or record["schema"] != 1 or record.get("kind") != "closed"
+    if (not record_io.has_schema(record, "closed")
             or not _same_scope(record.get("scope"), scope) or record.get("relative") != relative
             or type(record.get("number")) is not int or record["number"] != number or record.get("file") != name
             or record.get("source_id") != _source_id(scope, relative, number)
@@ -170,7 +170,7 @@ def _last_reserved(data, folder):
         state = read_json(path)
     except FileNotFoundError:
         return 0
-    if (type(state.get("schema")) is not int or state["schema"] != 1 or state.get("kind") != "segment_counter"
+    if (not record_io.has_schema(state, "segment_counter")
             or not _same_scope(state.get("scope"), data_scope(data)) or state.get("folder") != folder.name
             or type(state.get("last")) is not int or not 0 <= state["last"] <= _MAX_NUMBER):
         raise SegmentError("invalid_counter")

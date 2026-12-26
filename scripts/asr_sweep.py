@@ -19,7 +19,7 @@ import time
 
 from scripts import audio_segments as audio
 from scripts import transcript_results as results
-from scripts.record_io import sealed as _sealed
+from scripts.record_io import checksum_matches, has_schema, sealed as _sealed
 
 SCAN_INTERVAL = 10.0
 SCAN_ITEMS = 16
@@ -201,8 +201,7 @@ class SweepEngine:
             self._storage_bad = True
             return
         try:
-            payload = {key: item for key, item in value.items() if key != "checksum"}
-            if (_sealed(payload) != value or type(value.get("schema")) is not int or value["schema"] not in (1, 2) or value.get("kind") != "asr_retry"
+            if (not checksum_matches(value) or not has_schema(value, "asr_retry", versions=(1, 2))
                     or value.get("scope") != self.scope or not _finite(value.get("saved_at"))
                     or not isinstance(value.get("entries"), dict) or len(value["entries"]) > self.retry_limit):
                 raise ValueError

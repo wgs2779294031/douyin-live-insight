@@ -23,6 +23,42 @@ def day(tmp_path):
     return data, folder
 
 
+@pytest.mark.parametrize("material", [False, True])
+@pytest.mark.parametrize("failure", ["adopt", "identity", "path"])
+def test_failed_guard_releases_only_its_owned_handle(day, monkeypatch, material, failure):
+    import msvcrt
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from scripts import material_common as common
+
+    data, folder = day
+    native = cleanup._Windows()
+    native.api = Mock(wraps=native.api)
+    monkeypatch.setattr(cleanup, "_Windows", lambda: native)
+    # Keep both the legacy and shared handle readers isolated from the system os module.
+    local_os = SimpleNamespace(**vars(os))
+    local_os.close = Mock(wraps=os.close)
+    monkeypatch.setattr(cleanup, "os", local_os)
+    monkeypatch.setattr(common, "os", local_os)
+    guard = common._DirectoryGuard(folder) if material else cleanup._Guard(folder, directory=True)
+    error = common.MaterialError if material else cleanup.CleanupError
+    reason = "material_path_unconfirmed" if material else "cleanup_handle_unconfirmed"
+    if failure == "adopt":
+        monkeypatch.setattr(msvcrt, "open_osfhandle", Mock(side_effect=OSError("synthetic failure")))
+        error, reason = OSError, "synthetic failure"
+    elif failure == "identity":
+        local_os.fstat = Mock(return_value=data.stat())
+    else:
+        native.final_path = Mock(return_value=os.path.normcase(str(data)))
+    with pytest.raises(error, match=f"^{reason}$"):
+        with guard:
+            pytest.fail("the changed directory was accepted")
+    assert guard.fd is None
+    assert native.api.CreateFileW.call_args.args[1:3] == (0x81 if material else 0x80, 3)
+    assert native.api.CloseHandle.call_count == int(failure == "adopt")
+    assert local_os.close.call_count == int(failure != "adopt")
+
+
 def prepared(day, *, no_speech=False):
     data, folder = day
     number, path = audio.reserve_segment(data, folder)

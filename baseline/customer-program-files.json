@@ -428,8 +428,8 @@
     },
     {
       "path": "report_utils.py",
-      "bytes": 1420,
-      "sha256": "9a887daa65518ae794c456a23d5e49646cf305d9963ea857ea6f9e6e84c888b3"
+      "bytes": 1530,
+      "sha256": "360ef73e60807e5ace66e2a40eb959bfb56d342aed25eba5d1ee36b4e4b893a3"
     },
     {
       "path": "room_runtime.py",
@@ -458,13 +458,13 @@
     },
     {
       "path": "scripts/asr_protocol.py",
-      "bytes": 10885,
-      "sha256": "f33b0b2fbd40643c3f6a081cd3274e414cd8e9c30ad470e66f356c9b9cacf162"
+      "bytes": 10653,
+      "sha256": "4e97b6a94d8f155bcaea77dd9e80a67afcfac0a6b4869107027bc587200e7b87"
     },
     {
       "path": "scripts/asr_sweep.py",
-      "bytes": 53987,
-      "sha256": "05ca5722fa46ca0f9160f086c45d195f8111697083e824e94f6d0804c12160e7"
+      "bytes": 53879,
+      "sha256": "7ae6186e5fc83da097e31c4555d25ab0a4b5aceeaea01db22ac0c15fee62cb53"
     },
     {
       "path": "scripts/asr_worker.py",
@@ -483,13 +483,13 @@
     },
     {
       "path": "scripts/audio_cleanup.py",
-      "bytes": 17636,
-      "sha256": "c77c82b2d3cbaf8a16a0bb7211cb48128af678f8987e3044bcd3abf871f2ff21"
+      "bytes": 17459,
+      "sha256": "53c275b11b40361d2516c428306ff30f093798854711d0467b11d40ed79e9997"
     },
     {
       "path": "scripts/audio_segments.py",
-      "bytes": 11216,
-      "sha256": "02cde0a832a0a43a315d7003bea88d07aae7e26b019166a8310ae907bd1aea2d"
+      "bytes": 11110,
+      "sha256": "cdd1e4995a7cb1a7f042f721b21a35b5f22f4b91113e76f1fe92b935797335ff"
     },
     {
       "path": "scripts/audio_storage.py",
@@ -548,8 +548,8 @@
     },
     {
       "path": "scripts/dashboard.py",
-      "bytes": 15530,
-      "sha256": "b9f8d2b6d7f3874f253058418ebc47989a4d8366dcf36a77910c031fddb8dc79"
+      "bytes": 15244,
+      "sha256": "1f4473786829907c25a8edf5f8ec2405e86f08cc9d994d99e52451918969c260"
     },
     {
       "path": "scripts/dashboard_assets/index.html",
@@ -568,8 +568,8 @@
     },
     {
       "path": "scripts/local_asr.py",
-      "bytes": 48002,
-      "sha256": "570806e8208f2b37f658d63f1dd420fdc3d8f078b55b3fa7ddb25c7a877f7d88"
+      "bytes": 47682,
+      "sha256": "2da46f7e9ea4e2d47d4e2ec18cf97b596415e75fa9e46453b6a1a29773956347"
     },
     {
       "path": "scripts/local_autostart.py",
@@ -618,8 +618,8 @@
     },
     {
       "path": "scripts/local_materials.py",
-      "bytes": 33249,
-      "sha256": "e990371cf68da70d57b3726939e2b511470c1b5fe6bce9a355ffc4054d8aff66"
+      "bytes": 31505,
+      "sha256": "951324dcc630ea3e7f06a3432fdc3909ee77b31a32aa2d7e971a20981c1db3e6"
     },
     {
       "path": "scripts/local_mcp.py",
@@ -628,8 +628,8 @@
     },
     {
       "path": "scripts/local_mcp_bridge.py",
-      "bytes": 27128,
-      "sha256": "31e73cbb91a05af26b6ca948e4d5f632ee5813aeaa417485b337a4e41059158a"
+      "bytes": 26970,
+      "sha256": "4e1b2ab906e7960dc2e3a3815ea8fa203a7b5aad80174be11ae1ffc4410823b6"
     },
     {
       "path": "scripts/local_mcp_data.py",
@@ -648,8 +648,8 @@
     },
     {
       "path": "scripts/material_common.py",
-      "bytes": 12927,
-      "sha256": "62fb760e6a3aaae02a0f30d97d71b4875f522d027e56e067d0c8316df6d1c484"
+      "bytes": 11528,
+      "sha256": "12ec2504549a913f99417e0dd57a21377700dbf38d4df8b35897c9201b12b6d1"
     },
     {
       "path": "scripts/material_facts.py",
@@ -658,8 +658,8 @@
     },
     {
       "path": "scripts/material_query.py",
-      "bytes": 23688,
-      "sha256": "323338d005f3a4c4ffe259a2a790c01badfd7711bbaeebcd972d470a0db4a94f"
+      "bytes": 22623,
+      "sha256": "9ccd8585e3652d267e03d04fe6d3ec04d4265c07d6102ee745d55054398ccc79"
     },
     {
       "path": "scripts/monitoring_alerts.py",
@@ -688,8 +688,8 @@
     },
     {
       "path": "scripts/record_io.py",
-      "bytes": 2823,
-      "sha256": "a5bcabdc8910f8217bf83dccc1bd60ace09542c064843ada1acc8e2ca25081a8"
+      "bytes": 3595,
+      "sha256": "f03f8d94676b1e2fb1d5a4887c2c5b9eb9eba0aa2dfe0941d7879de10766e392"
     },
     {
       "path": "scripts/run_watchdog.py",
@@ -728,8 +728,8 @@
     },
     {
       "path": "scripts/transcript_results.py",
-      "bytes": 27121,
-      "sha256": "198de9cfa05d08dc25ba006ca994b3b8e297710f2ab8628c4027eee67704697b"
+      "bytes": 26808,
+      "sha256": "906ab9123411dbfbdfd02824e11e2eaf1ae93451e7d8372fdb8c73cd0a8cdf21"
     },
     {
       "path": "scripts/watch_anchor_live.py",
@@ -773,8 +773,8 @@
     },
     {
       "path": "sources/bilibili_web.py",
-      "bytes": 24254,
-      "sha256": "31edae9516a43a0a4417ec89f4aacffbbcb9fe2a2d9d867c47cd214ec2ca79fa"
+      "bytes": 23289,
+      "sha256": "b4c261502b9e8d98dcc9ceb5e8b6f586b10d5d4d3de68b65ac5d96ec77f6e7d7"
     },
     {
       "path": "sources/douyin_reverse.py",

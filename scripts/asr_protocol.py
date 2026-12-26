@@ -22,9 +22,7 @@ class ProtocolError(record_io.RecordError):
 
 
 def valid_boot_identity(value):
-    return (isinstance(value, dict) and set(value) == {"schema", "kind", "installation", "counter"}
-            and type(value.get("schema")) is int and value["schema"] == 1
-            and value.get("kind") == "windows_boot"
+    return (record_io.has_schema(value, "windows_boot") and set(value) == {"schema", "kind", "installation", "counter"}
             and isinstance(value.get("installation"), str) and len(value["installation"]) == 64
             and all(character in "0123456789abcdef" for character in value["installation"])
             and type(value.get("counter")) is int and 0 <= value["counter"] <= 0xffffffff)
@@ -130,8 +128,7 @@ def envelope(context, nonce, parent, worker, kind, scope=None):
 
 
 def valid_envelope(value, kind):
-    return (isinstance(value, dict) and type(value.get("schema")) is int and value["schema"] == 1
-            and value.get("kind") == kind and value.get("role") == ROLE
+    return (record_io.has_schema(value, kind) and value.get("role") == ROLE
             and isinstance(value.get("instance_id"), str) and bool(value["instance_id"])
             and isinstance(value.get("nonce"), str) and 0 < len(value["nonce"]) <= 128
             and isinstance(value.get("scope"), dict) and identity_valid(value.get("parent"))
@@ -183,8 +180,8 @@ def permission(context, nonce, parent, worker, scope=None):
             return "unknown"
         app_stop = read_record(Path(context["data"]) / ".local_app/application-stop.json", 4096)
         if app_stop is not None:
-            if (type(app_stop.get("schema")) is not int or app_stop["schema"] != 1
-                    or app_stop.get("action") != "stop" or not isinstance(app_stop.get("instance_id"), str)
+            if (not record_io.has_schema(app_stop) or app_stop.get("action") != "stop"
+                    or not isinstance(app_stop.get("instance_id"), str)
                     or not app_stop["instance_id"] or not identity_valid({"state": "alive",
                         "pid": app_stop.get("pid"), "created": app_stop.get("created")})):
                 return "unknown"

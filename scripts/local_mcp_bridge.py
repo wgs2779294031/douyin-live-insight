@@ -144,7 +144,7 @@ def _current(value):
 
 
 def _storage(raw, parent_current, wall):
-    if not isinstance(raw, dict) or type(raw.get("schema")) is not int or raw["schema"] != 1:
+    if not common.has_schema(raw):
         return None
     scan, disk = raw.get("scan"), raw.get("disk")
     if not isinstance(scan, dict) or not isinstance(disk, dict):
@@ -250,7 +250,7 @@ class RuntimeBridge:
         self._cookie = self._cookie_generation = None
         self.context, self.scope, self._valid = None, None, False
         try:
-            if (not isinstance(context, dict) or set(context) != CONTEXT_FIELDS or type(context.get("schema")) is not int or context["schema"] != 1
+            if (not common.has_schema(context) or set(context) != CONTEXT_FIELDS
                     or not valid_instance(context["instance_id"])
                     or any(not isinstance(context[key], str) or not Path(context[key]).is_absolute() for key in CONTEXT_PATHS)
                     or Path(context["root"]).resolve() != _ROOT.resolve() or not valid_ports(context)
@@ -325,7 +325,7 @@ class RuntimeBridge:
         wall = self._wall()
         owner = value.get("owner")
         nonce = value.get("launch_nonce")
-        if (type(value.get("schema")) is not int or value["schema"] != 1 or value.get("instance_id") != self.context["instance_id"]
+        if (not common.has_schema(value) or value.get("instance_id") != self.context["instance_id"]
                 or value.get("context") != self.context or value.get("state") not in _APP_STATES or type(value.get("board_ready")) is not bool
                 or not isinstance(nonce, str) or (nonce and not re.fullmatch(r"(?:[0-9a-f]{32}|[0-9a-f]{48})", nonce))
                 or not isinstance(owner, dict) or set(owner) != {"state", "pid", "created"}
