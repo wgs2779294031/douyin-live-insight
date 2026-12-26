@@ -130,7 +130,7 @@
     {
       "path": "baseline/customer-program-files.json",
       "bytes": 28006,
-      "sha256": "073cd8929a688d2d7af68ebe49cf2e9e888d5b2253d2f734385408f88fbb67a4",
+      "sha256": "673b46ad062e7445ab3ff09bdabd8f33ee83f8c93dd405d503ef127f60b0f7e8",
       "origin": "public_document_or_packaging_or_regenerated_manifest"
     },
     {
@@ -825,8 +825,8 @@
     },
     {
       "path": "scripts/asr_sweep.py",
-      "bytes": 54854,
-      "sha256": "09e88df1c2035bf37fe34eaeb6544f4495d99881307be83402463a672d430bde",
+      "bytes": 56186,
+      "sha256": "f2a49b5ab1c73e859164e07e61796f55fd176f11a4137c4878fe4c7af0257998",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "c78df44ce43219fb2f8fc458ed8ca8890e2063345c65869575aee759723716cf",
@@ -1864,8 +1864,8 @@
     {
       "path": "tests/test_asr_parallel_synthetic.py",
       "origin": "public_beta3_parallel_asr",
-      "bytes": 13930,
-      "sha256": "ceaf473ad3a4e6375e727c320f262f72b0a44abedf1c2fcdd5b028b989ae170a"
+      "bytes": 16014,
+      "sha256": "cca329035f1bd5a1fc521bda17fd25954ae9dadcccd5b424f96a39331a4997e8"
     },
     {
       "path": "tests/test_asr_recording_handoff.py",

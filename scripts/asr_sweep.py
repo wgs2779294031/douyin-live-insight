@@ -23,6 +23,8 @@ from scripts import transcript_results as results
 SCAN_INTERVAL = 10.0
 SCAN_ITEMS = 16
 SCAN_SECONDS = .1
+RECENT_POLL_SECONDS = 1.0
+RECENT_FOLDER_SECONDS = 90.0
 DAY_CURSORS = 16
 DIRECTORY_LIMIT = 1024
 SAMPLE_LIMIT = 256
@@ -162,6 +164,7 @@ class SweepEngine:
         self.cleanup_enabled, self.storage = cleanup_enabled, storage
         self.capacity, self._active, self._rates = capacity, 0, deque(maxlen=12)
         self._rate_config = None
+        self._recent_folders = OrderedDict()
         self.scan_interval, self.scan_items, self.scan_seconds = float(scan_interval), int(scan_items), float(scan_seconds)
         self.day_limit, self.sample_limit, self.retry_limit = int(day_cursors), int(sample_limit), int(retry_limit)
         self.verify_interval, self.delays, self.attempt_limit = float(verify_interval), tuple(retry_delays), int(attempt_limit)
@@ -754,6 +757,13 @@ class SweepEngine:
         record["attempts"] += 1
         record["lifetime"] += 1
         self._save_state()
+        # Watch a few recently active folders, including during this batch.
+        # A directory timestamp can only wake the normal verified scan.
+        if self.capacity:
+            self._recent_folders[folder] = (_stat(folder / audio.CLOSED), self.now() + RECENT_FOLDER_SECONDS)
+            self._recent_folders.move_to_end(folder)
+            if len(self._recent_folders) > self.day_limit:
+                self._recent_folders.popitem(last=False)
         entry["display"] = self._current
         return key, entry, record, prepared
 
@@ -895,6 +905,27 @@ class SweepEngine:
                 self._rate_config = initial_config
             self._rates.append((seconds, finished - started, finished))
 
+    def _recently_changed(self):
+        changed = False
+        for folder, (previous, expires) in list(self._recent_folders.items()):
+            if self.now() >= expires:
+                del self._recent_folders[folder]
+                continue
+            try:
+                audio.safe_folder(self.data, folder)
+                current = _stat(folder / audio.CLOSED)
+            except (ValueError, OSError):
+                del self._recent_folders[folder]
+                continue
+            if current != previous:
+                self._recent_folders[folder] = (current, expires)
+                changed = True
+        return changed
+
+    def _idle_delay(self):
+        interval = min(self.scan_interval, RECENT_POLL_SECONDS) if self._recent_folders else self.scan_interval
+        return max(0.0, min(interval, self._next_scan - self.now()))
+
     def step(self):
         if self._stop():
             self._emit()
@@ -903,14 +934,15 @@ class SweepEngine:
             self._state, self._error = "dependency_error", "retry_state_unavailable"
             self._emit()
             return self.scan_interval
-        if self.capacity and not self._partial and self.now() < self._next_scan:
-            self.capacity.refresh(backlog=False)
         if self.now() < self._busy_until:
             self._emit()
             return min(self.scan_interval, self._busy_until - self.now())
-        if self._root is None and not self._days and not self._waiting and self._root_done and self.now() < self._next_scan:
+        if (self._root is None and not self._days and not self._waiting and self._root_done
+                and self.now() < self._next_scan and not self._recently_changed()):
+            if self.capacity:
+                self.capacity.refresh(backlog=False)
             self._emit()
-            return min(self.scan_interval, self._next_scan - self.now())
+            return self._idle_delay()
         deadline = self.now() + self.scan_seconds
         batch = {}
         try:
@@ -964,7 +996,7 @@ class SweepEngine:
         except (OSError, ValueError) as error:
             self._state, self._error = "dependency_error", _reason(getattr(error, "reason", "scan_unavailable"), "scan_unavailable")
         self._emit()
-        return 0.0 if self._partial else max(0.0, min(self.scan_interval, self._next_scan - self.now()))
+        return 0.0 if self._partial else self._idle_delay()
 
     def retry(self):
         try:

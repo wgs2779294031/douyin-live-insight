@@ -1,5 +1,6 @@
 """Synthetic closed recordings. No platform, external programs, models, or network."""
 import json
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Barrier, Event, Thread, get_ident
@@ -306,6 +307,55 @@ class ParallelSweep(unittest.TestCase):
         engine.step()
         self.assertEqual(len(calls), 2)
         self.assertEqual(len(set(calls)), 2)
+
+    def test_recent_directory_wakes_early_without_rescanning_unchanged_files(self):
+        first = self.closed()
+        calls = []
+        engine = self.engine(lambda path: calls.append(path.name) or recognized(path))
+        self.assertLessEqual(engine.step(), 1)
+        self.clock += 1
+        with patch.object(engine, "_begin_scan", side_effect=AssertionError("unnecessary scan")):
+            self.assertLessEqual(engine.step(), 1)
+        # Creating an unclosed file does not authorize recognition. A change
+        # to the closures directory is a wakeup hint, never a success proof.
+        folder = first[0]
+        number, source = audio.reserve_segment(self.data, folder)
+        source.write_bytes(b"x" * 5000)
+        directory = folder / audio.CLOSED
+        stamp = directory.stat().st_mtime + 2
+        os.utime(directory, (stamp, stamp))
+        self.clock += 1
+        engine.step()
+        self.assertEqual(calls, [first[1]])
+        self.assertFalse(results.attempt_path(self.data, folder, source.name).exists())
+        audio.publish_closed(self.data, folder, source, number, 300, 360)
+        self.clock += 1
+        engine.step()
+        self.assertEqual(calls, [first[1], source.name])
+        self.clock += 95
+        engine.step()
+        self.clock += 1
+        self.assertGreater(engine.step(), 1)
+
+    def test_a_recording_closed_during_inference_is_seen_before_the_next_periodic_scan(self):
+        first = self.closed()
+        calls, created = [], []
+
+        def work(path):
+            calls.append(path.name)
+            if not created:
+                created.append(self.closed())
+                directory = path.parent / audio.CLOSED
+                stamp = directory.stat().st_mtime + 2
+                os.utime(directory, (stamp, stamp))
+            return recognized(path)
+
+        engine = self.engine(work)
+        engine.step()
+        self.clock += 1
+        engine.step()
+        self.assertEqual(calls, [first[1], created[0][1]])
+        self.assertTrue(results.validate_success(self.data, *created[0])["history_usable"])
 
     def test_a_slow_job_does_not_hold_up_the_next_free_slot(self):
         items = [self.closed(room) for room in "ABC"]
