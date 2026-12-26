@@ -1,4 +1,4 @@
-"""One admitted worker's bounded, serial discovery and retry loop.
+"""One admitted worker's bounded discovery, parallel recognition and serial commits.
 
 Scheduling metadata is never success evidence. Audio and 7A facts are retained;
 the worker only invokes the existing result/projection primitives under their
@@ -7,6 +7,7 @@ global writer lock. No model, process or network is created by this module.
 from __future__ import annotations
 
 from collections import OrderedDict, deque
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 import copy
 import hashlib
 import json
@@ -22,6 +23,8 @@ from scripts import transcript_results as results
 SCAN_INTERVAL = 10.0
 SCAN_ITEMS = 16
 SCAN_SECONDS = .1
+RECENT_POLL_SECONDS = 1.0
+RECENT_FOLDER_SECONDS = 90.0
 DAY_CURSORS = 16
 DIRECTORY_LIMIT = 1024
 SAMPLE_LIMIT = 256
@@ -30,6 +33,7 @@ VERIFY_INTERVAL = 300.0
 RETRY_DELAYS = (30.0, 120.0, 300.0)
 ATTEMPT_LIMIT = 3
 BUSY_INTERVAL = 2.0
+_DEFERRED = object()
 _SEGMENT = re.compile(r"seg_([0-9]{4,})\.flv\Z")
 _DAY = re.compile(r"audio_(.+)_([0-9]{4}-[0-9]{2}-[0-9]{2})\Z")
 _SAFE = set("complete projection_pending result_missing attempt_pending attempt_failed attempt_missing "
@@ -146,7 +150,7 @@ class SweepEngine:
     def __init__(self, data, *, recognize, prepare_model=lambda: None, should_stop=lambda: False,
                  publish=lambda _summary: None, monotonic=time.monotonic, wall_time=time.time,
                  model_name="auto", state_path=None, dependency_token=lambda: None,
-                 cleanup_enabled=False, storage=None,
+                 cleanup_enabled=False, storage=None, capacity=None,
                  scan_interval=SCAN_INTERVAL, scan_items=SCAN_ITEMS, scan_seconds=SCAN_SECONDS,
                  day_cursors=DAY_CURSORS, sample_limit=SAMPLE_LIMIT, retry_limit=RETRY_LIMIT,
                  verify_interval=VERIFY_INTERVAL, retry_delays=RETRY_DELAYS, attempt_limit=ATTEMPT_LIMIT):
@@ -158,6 +162,9 @@ class SweepEngine:
         if type(cleanup_enabled) is not bool:
             raise ValueError("invalid cleanup setting")
         self.cleanup_enabled, self.storage = cleanup_enabled, storage
+        self.capacity, self._active, self._rates = capacity, 0, deque(maxlen=12)
+        self._rate_config = None
+        self._recent_folders = OrderedDict()
         self.scan_interval, self.scan_items, self.scan_seconds = float(scan_interval), int(scan_items), float(scan_seconds)
         self.day_limit, self.sample_limit, self.retry_limit = int(day_cursors), int(sample_limit), int(retry_limit)
         self.verify_interval, self.delays, self.attempt_limit = float(verify_interval), tuple(retry_delays), int(attempt_limit)
@@ -359,6 +366,7 @@ class SweepEngine:
         if not fresh and old and old["token"] == token and self.now() - old["checked"] < self.verify_interval:
             old["epoch"] = self._epoch
             return key, old
+        duration = None
         category, reason, status = "blocked", "evidence_blocked", None
         if not _SEGMENT.fullmatch(name) or name != "seg_%04d.flv" % int(_SEGMENT.fullmatch(name)[1]):
             reason = "invalid_segment_name"
@@ -391,12 +399,16 @@ class SweepEngine:
                             reason = "too_small"
                         else:
                             category = "retryable" if intent is not None else "pending"
+                            seconds = closed["end_ts"] - closed["start_ts"]
+                            if _finite(seconds, 86400) and seconds > 0:
+                                duration = round(seconds, 2)
                     except (OSError, ValueError) as error:
                         reason = _reason(getattr(error, "reason", "source_unconfirmed"), "source_unconfirmed")
             finally:
                 self._current, self._state, self._error = previous
                 self._last_progress = self.wall()
         entry = self._remember(key, folder, name, category, reason, token, source_token, status)
+        entry["duration"] = duration
         if category == "complete" and key in self._entries:
             self._entries.pop(key)
             self._due.pop(key, None)
@@ -484,7 +496,6 @@ class SweepEngine:
             for key in list(self._cache):
                 if self._cache[key]["epoch"] != self._epoch:
                     self._cache.pop(key)
-            self._finish_storage_scan(complete=not self._scan_evicted)
         return None
 
     def _finish_storage_scan(self, *, complete):
@@ -581,7 +592,7 @@ class SweepEngine:
 
     def _cleanup_locked(self, entry):
         """Caller holds the one writer. Scheduling never grants deletion."""
-        if not self.cleanup_enabled or self._stop():
+        if not self.cleanup_enabled or self._storage_bad or self._stop():
             return entry
         folder, name = entry["folder"], entry["name"]
         key = self._cleanup_key(entry["status"])
@@ -665,119 +676,255 @@ class SweepEngine:
                 else ("dependency_error", "retry_state_unavailable") if self._storage_bad
                 else ("idle", ""))
 
-    def _unit(self, key, entry):
+    def _admit(self, entry, *, backlog):
+        """Only the scheduling thread allocates generations and retry budgets."""
         folder, name = entry["folder"], entry["name"]
+        if self._stop():
+            return
+        key, entry = self._probe(folder, name, fresh=True)
+        kind = entry["category"]
+        if kind not in {"pending", "retryable", "projection_pending"}:
+            self._cleanup_locked(entry)
+            return
+        previous = self._entries.get(key)
+        matching = previous is not None and previous["source_token"] == entry["source_token"]
+        record = previous if matching else {"attempts": 0, "projection_attempts": 0}
+        projection = kind == "projection_pending"
+        field = "projection_attempts" if projection else "attempts"
+        if record[field] >= self.attempt_limit or matching and self.now() < self._due.get(key, 0):
+            self._state, self._error = "backoff", "retry_exhausted" if record[field] >= self.attempt_limit else record["last_error"]
+            return
+        if not projection and not self._model_ready:
+            signature = self._signature()
+            if signature != self._model["signature"]:
+                lifetime = self._model["lifetime"]
+                remaining = min(max(self._model_due - self.now(), BUSY_INTERVAL), max(self.delays))
+                self._model = self._empty_model()
+                self._model.update(signature=signature, lifetime=lifetime, wait_seconds=remaining,
+                                   next_at=self.wall() + remaining, last_error="model_unavailable")
+                self._model_due = self.now() + remaining
+                self._save_state()
+            if self._model["attempts"] >= self.attempt_limit or self.now() < self._model_due:
+                self._state, self._error = "dependency_error", "model_unavailable"
+                return
+            self._stage(folder, name, "model_loading", self._model["attempts"] + 1)
+            if self._stop():
+                return
+            # Accept the load durably before entering native code. An
+            # unhandled exit keeps this budget and cooldown on restart.
+            self._model["attempts"] += 1
+            self._model["lifetime"] += 1
+            self._save_model_wait()
+            if self._stop():
+                return
+            try:
+                self.prepare_model()
+            except Exception:
+                # This is the same accepted load, with its cooldown
+                # measured from the handled failure rather than twice.
+                self._save_model_wait()
+                self._state, self._error = "dependency_error", "model_unavailable"
+                return
+            lifetime = self._model["lifetime"]
+            self._model = self._empty_model()
+            self._model["lifetime"] = lifetime
+            self._model_due = 0.0
+            # Confirm success settlement before permitting a source
+            # attempt; clean restarts do not consume the failure limit.
+            self._save_state()
+            self._model_ready = True
+        if self._stop():
+            return
+        # A slow read may have crossed a sampling interval. Defer without
+        # creating an attempt if a lower ceiling has taken effect meanwhile.
+        if not projection and self.capacity:
+            self.capacity.refresh(backlog=backlog)
+            if self._active >= self.capacity.limit:
+                return _DEFERRED
+        record = self._record(key, entry["source_token"])
+        self._stage(folder, name, "projection" if projection else "recognizing", record[field] + 1)
+        if self._stop():
+            return
+        if projection:
+            record[field] += 1
+            self._save_state()
+            self._settle(key, entry, record, None)
+            return
+        prepared = results.prepare_segment(self.data, folder, name)
+        if prepared["state"] != "prepared":
+            self._settle(key, entry, record, prepared)
+            return
+        record["attempts"] += 1
+        record["lifetime"] += 1
+        self._save_state()
+        # Watch a few recently active folders, including during this batch.
+        # A directory timestamp can only wake the normal verified scan.
+        if self.capacity:
+            self._recent_folders[folder] = (_stat(folder / audio.CLOSED), self.now() + RECENT_FOLDER_SECONDS)
+            self._recent_folders.move_to_end(folder)
+            if len(self._recent_folders) > self.day_limit:
+                self._recent_folders.popitem(last=False)
+        entry["display"] = self._current
+        return key, entry, record, prepared
+
+    def _settle(self, key, entry, record, outcome):
+        folder, name = entry["folder"], entry["name"]
+        if outcome is not None and outcome["state"] not in {"completed", "reused"}:
+            self._schedule(key, record, outcome.get("reason", "asr_failed"))
+        else:
+            try:
+                if not results.rebuild_projection(self.data, folder)["projection_ready"]:
+                    raise results.ResultError("projection_failed")
+            except (OSError, ValueError) as error:
+                if outcome is not None:
+                    record["projection_attempts"] += 1
+                self._schedule(key, record, getattr(error, "reason", "projection_failed"), projection=True)
+        # A stop drains accepted work, but does not authorize the next deletion.
+        _, latest = self._probe(folder, name, fresh=True)
+        if latest["category"] == "complete":
+            self._last_completed = self._last_progress = self.wall()
+            self._save_state()
+            if not self._stop():
+                self._cleanup_locked(latest)
+        self._current = None
+        if self._stop():
+            self._state = "stopping"
+        elif latest["category"] == "complete":
+            self._state, self._error = "idle", ""
+        else:
+            self._state, self._error = "backoff", record["last_error"]
+
+    def _work_error(self, error):
+        self._current = None
+        if self._scope_bad:
+            self._state, self._error = "identity_unknown", "admission_unavailable"
+        else:
+            self._error = "retry_state_unavailable" if self._storage_bad else _reason(getattr(error, "reason", "retry_capacity"))
+            self._state = "dependency_error" if self._storage_bad else "backoff"
+
+    def _submit(self, pool, path):
+        # ThreadPoolExecutor may enqueue work before starting another thread.
+        # If start fails, an existing worker must not decode an untracked job.
+        permit = Future()
+
+        def recognize():
+            permit.result()
+            return self.recognize(path)
+
         try:
-            with results.writer(self.data):
-                if self._stop():
-                    return
-                key, entry = self._probe(folder, name, fresh=True)
-                kind = entry["category"]
-                if kind not in {"pending", "retryable", "projection_pending"}:
-                    self._cleanup_locked(entry)
-                    return
-                previous = self._entries.get(key)
-                matching = previous is not None and previous["source_token"] == entry["source_token"]
-                record = previous if matching else {"attempts": 0, "projection_attempts": 0}
-                projection = kind == "projection_pending"
-                field = "projection_attempts" if projection else "attempts"
-                if record[field] >= self.attempt_limit or matching and self.now() < self._due.get(key, 0):
-                    self._state, self._error = "backoff", "retry_exhausted" if record[field] >= self.attempt_limit else record["last_error"]
-                    return
-                if not projection and not self._model_ready:
-                    signature = self._signature()
-                    if signature != self._model["signature"]:
-                        lifetime = self._model["lifetime"]
-                        remaining = min(max(self._model_due - self.now(), BUSY_INTERVAL), max(self.delays))
-                        self._model = self._empty_model()
-                        self._model.update(signature=signature, lifetime=lifetime, wait_seconds=remaining,
-                                           next_at=self.wall() + remaining, last_error="model_unavailable")
-                        self._model_due = self.now() + remaining
-                        self._save_state()
-                    if self._model["attempts"] >= self.attempt_limit or self.now() < self._model_due:
-                        self._state, self._error = "dependency_error", "model_unavailable"
-                        return
-                    self._stage(folder, name, "model_loading", self._model["attempts"] + 1)
-                    if self._stop():
-                        return
-                    # Accept the load durably before entering native code. An
-                    # unhandled exit keeps this budget and cooldown on restart.
-                    self._model["attempts"] += 1
-                    self._model["lifetime"] += 1
-                    self._save_model_wait()
-                    if self._stop():
-                        return
-                    try:
-                        self.prepare_model()
-                    except Exception:
-                        # This is the same accepted load, with its cooldown
-                        # measured from the handled failure rather than twice.
-                        self._save_model_wait()
-                        self._state, self._error = "dependency_error", "model_unavailable"
-                        return
-                    lifetime = self._model["lifetime"]
-                    self._model = self._empty_model()
-                    self._model["lifetime"] = lifetime
-                    self._model_due = 0.0
-                    # Confirm success settlement before permitting a source
-                    # attempt; clean restarts do not consume the failure limit.
-                    self._save_state()
-                    self._model_ready = True
-                if self._stop():
-                    return
-                record = self._record(key, entry["source_token"])
-                self._stage(folder, name, "projection" if projection else "recognizing", record[field] + 1)
-                if self._stop():
-                    return
-                if projection:
-                    record[field] += 1
-                    self._save_state()
-                    try:
-                        outcome = results.rebuild_projection(self.data, folder)
-                        if not outcome["projection_ready"]:
-                            raise results.ResultError("projection_failed")
-                    except (OSError, ValueError) as error:
-                        self._schedule(key, record, getattr(error, "reason", "projection_failed"), projection=True)
-                else:
-                    def recognize(path):
-                        record["attempts"] += 1
-                        record["lifetime"] += 1
-                        self._save_state()
-                        return self.recognize(path)
-                    outcome = results.process_segment(self.data, folder, name, recognize, self.model_name)
-                    if outcome["state"] not in {"completed", "reused"}:
-                        self._schedule(key, record, outcome.get("reason", "asr_failed"))
-                    else:
+            task = pool.submit(recognize)
+        except BaseException:
+            permit.cancel()
+            raise
+        permit.set_result(None)
+        return task
+
+    def _batch(self, entries):
+        # Hold the cross-process writer for one bounded batch. Pool threads
+        # only decode/recognize. No queued future may outlive the writer.
+        queue = deque(entries)
+        active = {}
+        started, seconds = self.now(), 0.0
+        initial_config = self.capacity.configured if self.capacity else None
+        poll_disk = getattr(self.storage, "poll_disk", None)
+        try:
+            # The model can re-evaluate its capacity at the first load.
+            # Threads start lazily, only for work admitted by the live limit.
+            with results.writer(self.data), ThreadPoolExecutor(
+                    max_workers=len(queue), thread_name_prefix="asr") as pool:
+                while queue or active:
+                    if self._scope_bad or self._storage_bad or self._stop():
+                        queue.clear()
+                    elif poll_disk is not None:
+                        poll_disk()
+                    while True:
+                        # Loading a model or verifying a large recording may
+                        # span a sample interval. Recheck before every new job.
+                        if self.capacity:
+                            self.capacity.refresh(backlog=len(queue) + len(active) >= 2)
+                        if not queue or len(active) >= (self.capacity.limit if self.capacity else 1):
+                            break
+                        entry = queue.popleft()
                         try:
-                            results.rebuild_projection(self.data, folder)
-                        except (OSError, ValueError):
-                            record["projection_attempts"] += 1
-                            self._schedule(key, record, "projection_failed", projection=True)
-                # Once accepted, source processing and its projection can finish
-                # naturally even if stop appeared during recognition.
-                _, latest = self._probe(folder, name, fresh=True)
-                if latest["category"] == "complete":
-                    self._last_completed, self._last_progress = self.wall(), self.wall()
-                    self._save_state()
-                    if not self._stop():
-                        latest = self._cleanup_locked(latest)
-                self._current = None
-                if self._stop():
-                    self._state = "stopping"
-                elif latest["category"] == "complete":
-                    self._state, self._error = "idle", ""
-                else:
-                    self._state, self._error = "backoff", record["last_error"]
+                            job = self._admit(entry, backlog=bool(queue or active))
+                            if job is _DEFERRED:
+                                queue.appendleft(entry)
+                                break
+                            if job is not None:
+                                try:
+                                    task = self._submit(pool, entry["folder"] / entry["name"])
+                                except (RuntimeError, OSError, MemoryError) as error:
+                                    queue.clear()
+                                    task = Future()
+                                    task.set_exception(error)
+                                active[task] = job
+                                self._active = len(active)
+                                self._emit()
+                        except (OSError, ValueError) as error:
+                            self._work_error(error)
+                        # A missing model must not starve projection-only
+                        # repairs already discovered in the same batch.
+                        if self._storage_bad or self._scope_bad or self._stop():
+                            queue.clear()
+                    if not active:
+                        continue
+                    done, _ = wait(active, timeout=1, return_when=FIRST_COMPLETED)
+                    for task in done:
+                        key, entry, record, prepared = active.pop(task)
+                        self._active = len(active)
+                        try:
+                            self._require_scope()
+                            try:
+                                recognized = task.result()
+                            except Exception as error:
+                                recognized = error
+                            outcome = results.finish_segment(self.data, entry["folder"], entry["name"],
+                                prepared, recognized, self.model_name)
+                            if outcome["state"] == "completed":
+                                seconds += recognized[1]
+                            self._settle(key, entry, record, outcome)
+                        except (OSError, ValueError) as error:
+                            self._work_error(error)
+                    if active:
+                        _, entry, record, _ = next(iter(active.values()))
+                        if self._state not in {"stopping", "identity_unknown", "dependency_error"}:
+                            self._state, self._error = "processing", ""
+                            self._current = dict(entry["display"], attempt=record["attempts"])
+                        self._emit()
         except results.WriterBusy:
             self._busy_until = self.now() + BUSY_INTERVAL
             self._state, self._error = "busy", ""
         except (OSError, ValueError) as error:
-            if self._scope_bad:
-                self._current = None
-                self._state, self._error = "identity_unknown", "admission_unavailable"
-            else:
-                self._error = "retry_state_unavailable" if self._storage_bad else _reason(getattr(error, "reason", "retry_capacity"))
-                self._state = "dependency_error" if self._storage_bad else "backoff"
+            self._work_error(error)
+        finally:
+            self._active = 0
+        finished = self.now()
+        if self.capacity and seconds > 0 and finished > started and initial_config == self.capacity.configured:
+            if self._rate_config != initial_config:
+                self._rates.clear()
+                self._rate_config = initial_config
+            self._rates.append((seconds, finished - started, finished))
+
+    def _recently_changed(self):
+        changed = False
+        for folder, (previous, expires) in list(self._recent_folders.items()):
+            if self.now() >= expires:
+                del self._recent_folders[folder]
+                continue
+            try:
+                audio.safe_folder(self.data, folder)
+                current = _stat(folder / audio.CLOSED)
+            except (ValueError, OSError):
+                del self._recent_folders[folder]
+                continue
+            if current != previous:
+                self._recent_folders[folder] = (current, expires)
+                changed = True
+        return changed
+
+    def _idle_delay(self):
+        interval = min(self.scan_interval, RECENT_POLL_SECONDS) if self._recent_folders else self.scan_interval
+        return max(0.0, min(interval, self._next_scan - self.now()))
 
     def step(self):
         if self._stop():
@@ -790,43 +937,66 @@ class SweepEngine:
         if self.now() < self._busy_until:
             self._emit()
             return min(self.scan_interval, self._busy_until - self.now())
-        if self._root is None and not self._days and not self._waiting and self._root_done and self.now() < self._next_scan:
+        if (self._root is None and not self._days and not self._waiting and self._root_done
+                and self.now() < self._next_scan and not self._recently_changed()):
+            if self.capacity:
+                self.capacity.refresh(backlog=False)
             self._emit()
-            return min(self.scan_interval, self._next_scan - self.now())
-        started = self.now()
+            return self._idle_delay()
+        deadline = self.now() + self.scan_seconds
+        batch = {}
         try:
             if self._root is None and not self._days and not self._waiting:
                 self._begin_scan()
             self._state, self._error = "scanning", ""
+            slots = self.capacity.capacity if self.capacity else 1
+            # Keep one bounded window of unopened candidates behind the
+            # active slots. A short job can then yield to another immediately
+            # while a slower peer is still running. No audio is pre-decoded.
+            window = slots * 2 if slots > 1 else 1
             for _ in range(self.scan_items):
-                if self._stop() or self.now() - started >= self.scan_seconds:
+                if self._stop() or self.now() >= deadline:
                     break
-                candidate = self._candidate(started + self.scan_seconds)
+                candidate = self._candidate(deadline)
                 if candidate is None:
                     break
                 self._checked += 1
                 key, entry = self._probe(*candidate)
-                performed = False
+                if key in batch:
+                    continue
                 if self._cleanup_ready(entry):
                     self._cleanup_unit(entry)
-                    performed = True
-                elif entry["category"] in {"pending", "retryable", "projection_pending"}:
+                    self._observe_candidate(self._cache.get(key, entry))
+                    break
+                if entry["category"] in {"pending", "retryable", "projection_pending"}:
                     field = "projection_attempts" if entry["category"] == "projection_pending" else "attempts"
                     record = self._entries.get(key)
                     due = (not record or record["source_token"] != entry["source_token"]
                            or record[field] < self.attempt_limit and self.now() >= self._due.get(key, 0))
                     if due:
-                        self._unit(key, entry)
-                        performed = True
-                self._observe_candidate(self._cache.get(key, entry))
-                if performed:
-                    break
+                        batch[key] = entry
+                        if len(batch) >= window or field == "projection_attempts":
+                            break
+                        # A slow verified read must not use up the next
+                        # slot's discovery time. The item cap still applies.
+                        if len(batch) < slots:
+                            deadline = self.now() + self.scan_seconds
+                        continue
+                self._observe_candidate(entry)
+            if batch:
+                self._batch(batch.values())
+                for key, entry in batch.items():
+                    self._observe_candidate(self._cache.get(key, entry))
+            elif self.capacity:
+                self.capacity.refresh(backlog=False)
+            if self._root_done and self._root is None and not self._days and not self._waiting:
+                self._finish_storage_scan(complete=not self._scan_evicted and not self._scope_bad)
             if self._state == "scanning":
                 self._state = "backoff" if any(item["category"] == "retryable" for item in self._cache.values()) else "idle"
         except (OSError, ValueError) as error:
             self._state, self._error = "dependency_error", _reason(getattr(error, "reason", "scan_unavailable"), "scan_unavailable")
         self._emit()
-        return 0.0 if self._partial else max(0.0, min(self.scan_interval, self._next_scan - self.now()))
+        return 0.0 if self._partial else self._idle_delay()
 
     def retry(self):
         try:
@@ -855,6 +1025,28 @@ class SweepEngine:
         self._state, self._error = "idle", ""
         self._emit()
         return True
+
+    def _parallel_summary(self):
+        # This is the observed window, never a claim about unscanned files.
+        pending = [entry.get("duration") for entry in self._cache.values()
+                   if entry["category"] in {"pending", "retryable"}]
+        duration = sum(pending) if pending and None not in pending else None
+        rate = None
+        cutoff = self.now() - 300
+        if self._rates and self._rate_config == self.capacity.configured:
+            recent = [(x, t) for x, t, at in self._rates if at >= cutoff]
+            if recent:
+                rate = sum(x for x, _ in recent) / sum(t for _, t in recent)
+        eta = None
+        if (duration and rate and self._state in {"idle", "scanning", "processing"}
+                and not any(entry["category"] == "retryable" for entry in self._cache.values())):
+            eta = round(duration / rate, 1)
+        reason = self.capacity.reason
+        if self._active and reason == "idle":
+            reason = "normal"
+        return {"active": self._active, "limit": self.capacity.limit, "capacity": self.capacity.capacity,
+                "configured": self.capacity.configured, "reason": reason,
+                "speed_x": round(rate, 2) if rate else None, "pending_seconds": duration, "eta_seconds": eta}
 
     def snapshot(self):
         counts = {name: 0 for name in ("pending", "projection_pending", "retryable", "blocked", "complete")}
@@ -885,6 +1077,8 @@ class SweepEngine:
                              "retry_delays": list(self.delays), "attempt_limit": self.attempt_limit,
                              "verify_interval": self.verify_interval, "day_cursors": self.day_limit,
                              "directory_limit": DIRECTORY_LIMIT}}
+        if self.capacity:
+            summary["parallel"] = self._parallel_summary()
         if self.storage is not None:
             summary["storage"] = self.storage.snapshot()
         return summary

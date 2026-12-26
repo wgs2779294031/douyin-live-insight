@@ -387,6 +387,8 @@ export const api = {
   asrStatus: (options = {}) => asrFetch(options),
   asrRetry: (options = {}) => asrFetch({ ...options, method: 'POST',
     headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'retry' }) }),
+  asrSetLimit: (limit, options = {}) => asrFetch({ ...options, method: 'POST',
+    headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'set_limit', limit }) }),
   browserLoginStatus: () => browserLoginFetch(),
   browserLoginAction: (action, tag) => browserLoginFetch({
     method: 'POST', headers: { 'Content-Type': 'application/json' },

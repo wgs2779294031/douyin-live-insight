@@ -14,6 +14,7 @@ if str(ROOT) not in sys.path:
 
 from scripts import asr_protocol as protocol
 from scripts import audio_segments as audio
+from scripts.asr_capacity import Capacity, prefer_recording
 from scripts.local_context import activate_customer_environment, load_customer_context, publish_role_ready
 
 
@@ -26,11 +27,12 @@ class DecodeFailed(RuntimeError):
 
 
 class ModelAdapter:
-    def __init__(self, context):
+    def __init__(self, context, *, capacity=None, should_stop=lambda: False):
         # Importing the existing decoder is also deferred until admission.
         from scripts import transcribe_backfill as transcriber
         self.transcriber = transcriber
         self.context = context
+        self.capacity, self.should_stop = capacity, should_stop
         self.model = None
         self.model_name = os.environ.get("WB_ASR_MODEL", str(Path(context["root"]) / "models/faster-whisper-small"))
 
@@ -52,14 +54,25 @@ class ModelAdapter:
         return token
 
     def prepare(self):
-        if self.model is None:
-            try:
-                # An imported legacy module must never turn this customer's
-                # missing model into a model-name/network fallback.
-                local = self.transcriber._local_model_directory(self.model_name.strip(), "customer local model")
-                self.model = self.transcriber.load_model(local, "cpu", "int8")
-            except Exception as error:
-                raise ModelUnavailable("model_unavailable") from error
+        if self.model is not None:
+            return
+        try:
+            # An imported legacy module must never turn this customer's
+            # missing model into a model-name/network fallback.
+            local = self.transcriber._local_model_directory(self.model_name.strip(), "customer local model")
+            options = {}
+            if self.capacity is not None:
+                options = self.capacity.model_options((Path(local) / "model.bin").stat().st_size)
+        except Exception as error:
+            raise ModelUnavailable("model_unavailable") from error
+        if self.should_stop():
+            raise ModelUnavailable("model_unavailable")
+        try:
+            self.model = self.transcriber.load_model(local, "cpu", "int8", **options)
+        except Exception as error:
+            if self.capacity is not None:
+                self.capacity.load_failed()
+            raise ModelUnavailable("model_unavailable") from error
 
     def recognize(self, source):
         if self.model is None:
@@ -98,15 +111,27 @@ class Publisher:
     def __call__(self, summary):
         self.sequence += 1
         try:
-            if audio.data_scope(self.context["data"]) != self.scope:
-                raise protocol.ProtocolError("data_scope_changed")
             record = protocol.envelope(self.context, self.nonce, self.parent, self.worker, "asr_status", self.scope)
             record.update(sequence=self.sequence, updated_at=self.wall_time(), summary=summary)
-            protocol.write_record(protocol.paths(self.context)["status"], record)
-            return True
+            path = protocol.paths(self.context)["status"]
+            # On Windows a short-lived dashboard read can deny replacement.
+            # Retry only this status rename, with the same sequence and scope.
+            for delay in (0, .01, .03, .06):
+                if delay:
+                    time.sleep(delay)
+                if audio.data_scope(self.context["data"]) != self.scope:
+                    raise protocol.ProtocolError("data_scope_changed")
+                try:
+                    protocol.write_record(path, record)
+                    return True
+                except OSError as error:
+                    if (getattr(error, "winerror", None) not in (5, 32, 33)
+                            or error.filename2 != os.fspath(path)):
+                        raise
         except (OSError, ValueError):
-            self.failed = True
-            return False
+            pass
+        self.failed = True
+        return False
 
 
 def run(context, *, engine_factory=None, adapter_factory=ModelAdapter, permission_fn=None,
@@ -144,18 +169,20 @@ def run(context, *, engine_factory=None, adapter_factory=ModelAdapter, permissio
     engine = None
     try:
         # No scanner, retry file, model adapter or new attempt exists before here.
-        adapter = adapter_factory(context)
+        should_stop = lambda: publisher.failed or permission() != "admitted"
+        capacity = Capacity(context, monotonic=monotonic)
+        adapter = (ModelAdapter(context, capacity=capacity, should_stop=should_stop)
+                   if adapter_factory is ModelAdapter else adapter_factory(context))
         if engine_factory is None:
             from scripts.asr_sweep import SweepEngine
             engine_factory = SweepEngine
         from scripts.audio_storage import StorageSummary
         storage = StorageSummary(context["data"], scope=scope, monotonic=monotonic, wall_time=wall_time)
-        should_stop = lambda: publisher.failed or permission() != "admitted"
         engine = engine_factory(Path(context["data"]), recognize=adapter.recognize,
             prepare_model=adapter.prepare, should_stop=should_stop, publish=publisher,
             monotonic=monotonic, wall_time=wall_time, model_name=adapter.model_name,
             state_path=protocol.paths(context)["retry"], dependency_token=getattr(adapter, "signature", lambda: None),
-            cleanup_enabled=True, storage=storage)
+            cleanup_enabled=True, storage=storage, capacity=capacity)
         control_sequence = 0
         def control_pending():
             nonlocal control_sequence
@@ -198,6 +225,10 @@ def main():
     context = load_customer_context()
     if context is None:
         raise protocol.ProtocolError("customer_context_required")
+    prefer_recording()
+    # Bound NumPy's nested BLAS work before the decoder imports it in this worker.
+    os.environ["OPENBLAS_NUM_THREADS"] = "1"
+    os.environ["OPENBLAS_DEFAULT_NUM_THREADS"] = "1"
     return run(context)
 
 

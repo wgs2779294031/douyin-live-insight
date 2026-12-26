@@ -28,8 +28,8 @@
     {
       "path": ".github/ISSUE_TEMPLATE/trial_feedback.yml",
       "origin": "public_document_or_packaging_or_regenerated_manifest",
-      "bytes": 1608,
-      "sha256": "3889bbde8cfb762183aa9f47412d225ec5be96dc8a3983ca7bb1f250e4e3e504"
+      "bytes": 1643,
+      "sha256": "4df5985c4fff0fe2035c1e5155e9e7f7293939a6963b1efcfe889bba220d0692"
     },
     {
       "path": ".github/PULL_REQUEST_TEMPLATE.md",
@@ -40,8 +40,8 @@
     {
       "path": ".github/workflows/source-checks.yml",
       "origin": "public_document_or_packaging_or_regenerated_manifest",
-      "bytes": 1992,
-      "sha256": "41849c6e80adbf6b96f3a02c5ad7099af003c1462159746d2823e5431cf3f327"
+      "bytes": 2139,
+      "sha256": "abd8912411e113473a6a7d95cbd00aeb24f67fca5e58576e6af7cd9e10a19b6c"
     },
     {
       "path": ".gitignore",
@@ -129,8 +129,8 @@
     },
     {
       "path": "baseline/customer-program-files.json",
-      "bytes": 27847,
-      "sha256": "ff45e7fc49bd1197c3fc70e7710d80bfa77c890225b8e380d59400de120dc575",
+      "bytes": 28006,
+      "sha256": "9585c6d54095da21565f542d66d02d1aa395f80a5f8456d4897702d5ae124ad8",
       "origin": "public_document_or_packaging_or_regenerated_manifest"
     },
     {
@@ -171,8 +171,8 @@
     },
     {
       "path": "baseline/release-scope.json",
-      "bytes": 16227,
-      "sha256": "de67941cff88309b7cc9a5889fd2f03fdad5714d0cfc80f3a4ad3dc8e12a2027",
+      "bytes": 16336,
+      "sha256": "590ac8cc6ccd1756ac928ca56107a82d33dc47de67132a8aa43294eeaed99f13",
       "origin": "public_document_or_packaging_or_regenerated_manifest"
     },
     {
@@ -541,8 +541,8 @@
     {
       "path": "docs/CI.md",
       "origin": "public_document_or_packaging_or_regenerated_manifest",
-      "bytes": 3447,
-      "sha256": "be14aa2cc340fcc946ee3b5be54c68be699a72d1fb1644a03af93fbb2be0884a"
+      "bytes": 3712,
+      "sha256": "d84117123ff15454a96c6cfe43902a93a30f4e13c01a8d65f6b750a6390ace8d"
     },
     {
       "path": "docs/MAINTENANCE_POLICY.md",
@@ -553,8 +553,8 @@
     {
       "path": "docs/OPERATING_BOUNDARIES.md",
       "origin": "public_document_or_packaging_or_regenerated_manifest",
-      "bytes": 7590,
-      "sha256": "db270dc957ebc9d9bb9b5f4ee85cc53a69aa8113d11f2f8ada4c725d7b98e0eb"
+      "bytes": 9597,
+      "sha256": "d050e7efc5b50bcc8411c2717893c14d858d4253280a1ae30b43fc07f961ac5b"
     },
     {
       "path": "feishu_sink.py",
@@ -672,8 +672,8 @@
     },
     {
       "path": "packaging/guide.template.html",
-      "bytes": 24709,
-      "sha256": "9cc4c63a68b5a2fa58e37083f7e9dc689d43c7a47580ca0f9792ad50b5f34aa3",
+      "bytes": 25164,
+      "sha256": "db5d450e97e6359626d61d936c88278388a50d6f4dfa3fe979de64534b08ebbc",
       "origin": "public_document_or_packaging_or_regenerated_manifest"
     },
     {
@@ -750,8 +750,8 @@
     },
     {
       "path": "README.md",
-      "bytes": 6163,
-      "sha256": "a14c1998ed4d0d6ea1ce548c0b7772a6d226f9b601c0f50c4966f5d6776d9aa3",
+      "bytes": 6933,
+      "sha256": "a18286440343fdfc72c9100cc7ba06a8b55b5cecdb9ae202570b4553250f085a",
       "origin": "public_document_or_packaging_or_regenerated_manifest"
     },
     {
@@ -809,6 +809,12 @@
       "modification_status": "unchanged"
     },
     {
+      "path": "scripts/asr_capacity.py",
+      "origin": "public_beta3_parallel_asr",
+      "bytes": 6640,
+      "sha256": "099f3b8c5ff7a592b5562f1c34c568cdeabab9075bd73b4e24eaf7cb7898ed29"
+    },
+    {
       "path": "scripts/asr_protocol.py",
       "bytes": 11873,
       "sha256": "8c33be8693542ff3e405359f144796a4a5d4987c807634765f99dd01780f247e",
@@ -819,21 +825,21 @@
     },
     {
       "path": "scripts/asr_sweep.py",
-      "bytes": 47056,
-      "sha256": "c78df44ce43219fb2f8fc458ed8ca8890e2063345c65869575aee759723716cf",
+      "bytes": 56186,
+      "sha256": "f2a49b5ab1c73e859164e07e61796f55fd176f11a4137c4878fe4c7af0257998",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "c78df44ce43219fb2f8fc458ed8ca8890e2063345c65869575aee759723716cf",
-      "modification_status": "unchanged"
+      "modification_status": "modified_for_public_beta3"
     },
     {
       "path": "scripts/asr_worker.py",
-      "bytes": 9603,
-      "sha256": "4a4fab8fc3497571355058e08598deb829026245fd6efeb5216a3577d097cb16",
+      "bytes": 11196,
+      "sha256": "945f99aea3846287da10c77579334326121bcdc29d866f2de113c7dab67ac139",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "4a4fab8fc3497571355058e08598deb829026245fd6efeb5216a3577d097cb16",
-      "modification_status": "unchanged"
+      "modification_status": "modified_for_public_beta3"
     },
     {
       "path": "scripts/assist_board.html",
@@ -1221,21 +1227,21 @@
     },
     {
       "path": "scripts/local_app.py",
-      "bytes": 57670,
-      "sha256": "4d55002c70685f4cb12285d482831dd339f4e4863941202940315ecc0c22f1eb",
+      "bytes": 58180,
+      "sha256": "24e72a48554dce21475929df44f5d1bc842d7518564831290ccb8e1afb583894",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "90095ae4c3a1c305708a7ed42f65b60715626421807cb0370c093d6f6b91aae9",
-      "modification_status": "modified_for_public_beta2"
+      "modification_status": "modified_for_public_beta3"
     },
     {
       "path": "scripts/local_asr.py",
-      "bytes": 51045,
-      "sha256": "87cb10454bd9e9fd2da251122aab247f3be9957b133a0a10dcd086ebc6aac1e9",
+      "bytes": 52961,
+      "sha256": "8ef834a872174dc238208b057bbebe5c91eb31edf1efcebfe879ba9735e4c180",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "87cb10454bd9e9fd2da251122aab247f3be9957b133a0a10dcd086ebc6aac1e9",
-      "modification_status": "unchanged"
+      "modification_status": "modified_for_public_beta3"
     },
     {
       "path": "scripts/local_autostart.py",
@@ -1638,21 +1644,21 @@
     },
     {
       "path": "scripts/transcribe_backfill.py",
-      "bytes": 22422,
-      "sha256": "99be30643f54745126e60d2c53d9c19a02b28932cddf2c1e2269d18e85e39385",
+      "bytes": 22664,
+      "sha256": "2300b0788d83d7d6662b22474a570577d111bdce7f0558d6cb279f646c872eac",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "8b4b548451d3647db4af017f64bd0459d7979aabc162950cb80d837686e98132",
-      "modification_status": "modified_for_public_candidate"
+      "modification_status": "modified_for_public_beta3"
     },
     {
       "path": "scripts/transcript_results.py",
-      "bytes": 28095,
-      "sha256": "f67b272e7bc012aea640c169267b057f5e433f5468bc69a0ec9739803a01077b",
+      "bytes": 29114,
+      "sha256": "79d59b9f947ad7a000d1632b32fc6355175f09b9aa4f4863102bc6c5b3df619a",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "f67b272e7bc012aea640c169267b057f5e433f5468bc69a0ec9739803a01077b",
-      "modification_status": "unchanged"
+      "modification_status": "modified_for_public_beta3"
     },
     {
       "path": "scripts/watch_anchor_live.py",
@@ -1814,6 +1820,12 @@
       "modification_status": "unchanged"
     },
     {
+      "path": "tests/test_asr_capacity.py",
+      "origin": "public_beta3_parallel_asr",
+      "bytes": 8355,
+      "sha256": "fd10c495abfb9206442aaaf76951f3a113213ff39154f1fc0c01c9e5cd6f5c49"
+    },
+    {
       "path": "tests/test_asr_cleaned_history.py",
       "bytes": 11162,
       "sha256": "fae8cb3abd6f0db4022c05864e367cf0d93af34d0fabaebde817144dc5d8d99d",
@@ -1824,12 +1836,12 @@
     },
     {
       "path": "tests/test_asr_http.py",
-      "bytes": 4287,
-      "sha256": "5f6bf9b2ad0f437cadac8a7c00720dc299a265ae8f663f1680522da78dc96fed",
+      "bytes": 6177,
+      "sha256": "6a1c0353bf7eaa19494e3abef67c6d16a04b101fb374b13b79dbd2d6863be94f",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "5f6bf9b2ad0f437cadac8a7c00720dc299a265ae8f663f1680522da78dc96fed",
-      "modification_status": "unchanged"
+      "modification_status": "modified_for_public_beta3"
     },
     {
       "path": "tests/test_asr_model_budget.py",
@@ -1842,12 +1854,18 @@
     },
     {
       "path": "tests/test_asr_model_selection.py",
-      "bytes": 8676,
-      "sha256": "5994b1713687c8953073f006cc2cf96e12799ebc27638deb3b6a6791baeb0189",
+      "bytes": 9085,
+      "sha256": "2f7781606070cd66e4ba9ac039382b58925e1e6ddde256a6f4f0ebdbfcb4478d",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "5994b1713687c8953073f006cc2cf96e12799ebc27638deb3b6a6791baeb0189",
-      "modification_status": "unchanged"
+      "modification_status": "modified_for_public_beta3"
+    },
+    {
+      "path": "tests/test_asr_parallel_synthetic.py",
+      "origin": "public_beta3_parallel_asr",
+      "bytes": 19065,
+      "sha256": "8c2d7c363cec23799f916c9720ebe6ee0589add81263abf332c3ba8bf3723062"
     },
     {
       "path": "tests/test_asr_recording_handoff.py",
@@ -1878,12 +1896,12 @@
     },
     {
       "path": "tests/test_asr_worker.py",
-      "bytes": 26326,
-      "sha256": "3afd9e9ba7f55a8f38647c1c025aed64d49d11e1c989840615cb703ecd5b5026",
+      "bytes": 29105,
+      "sha256": "761873ef1b6b3f7074b7ae5b732bb51366a9c5653f4b056e4fef7f90bb274d4b",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "3afd9e9ba7f55a8f38647c1c025aed64d49d11e1c989840615cb703ecd5b5026",
-      "modification_status": "unchanged"
+      "modification_status": "modified_for_public_beta3"
     },
     {
       "path": "tests/test_assist_board.py",
@@ -2301,12 +2319,12 @@
     },
     {
       "path": "tests/test_local_asr_lane.py",
-      "bytes": 26014,
-      "sha256": "ab619fb09169dab437dc71dd2cfa2068f666d26498e4d045a7b669a4dd75aa8b",
+      "bytes": 28700,
+      "sha256": "0267a39026dbf71caed4e742c15a2ad550d75a57f479c247b5839530c9f8a41d",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "ab619fb09169dab437dc71dd2cfa2068f666d26498e4d045a7b669a4dd75aa8b",
-      "modification_status": "unchanged"
+      "modification_status": "modified_for_public_beta3"
     },
     {
       "path": "tests/test_local_autostart.py",
@@ -2775,12 +2793,12 @@
     },
     {
       "path": "tests/test_transcript_results.py",
-      "bytes": 17970,
-      "sha256": "521494920cbb3af27a30285a45a3125ef677e569290706ba2ec2443649a27793",
+      "bytes": 22622,
+      "sha256": "3ddd95878bf0ab6696e064f9a0aec5b4060c2224453d9b057ed844656320af52",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "521494920cbb3af27a30285a45a3125ef677e569290706ba2ec2443649a27793",
-      "modification_status": "unchanged"
+      "modification_status": "modified_for_public_beta3"
     },
     {
       "path": "tests/test_usage_attribution.py",
@@ -2942,25 +2960,25 @@
       "origin": "public_document_or_packaging_or_regenerated_manifest"
     },
     {
-      "path": "web/dist/assets/index--xS9kJ1B.js",
-      "origin": "public_beta2_notification_feature",
-      "bytes": 269597,
-      "sha256": "56d763b7d94e1b65cba96f2901c2663aa3374f1fe0804d2e33aee99e24e69380"
+      "path": "web/dist/assets/index-B4NbPR9A.css",
+      "origin": "public_beta3_parallel_asr",
+      "bytes": 18705,
+      "sha256": "fa0d1efc111ee9fb942b1cd4d05dc519d8286fcb14d113454be18bced8d7d9ef"
     },
     {
-      "path": "web/dist/assets/index-BJFIFmsb.css",
-      "origin": "public_beta2_notification_feature",
-      "bytes": 18425,
-      "sha256": "67737b1558b2c9346013546b71a20e1a1c693f5c6bec9bf8f8dd8d215a670806"
+      "path": "web/dist/assets/index-CM-m927V.js",
+      "origin": "public_beta3_parallel_asr",
+      "bytes": 273861,
+      "sha256": "e981355036c8ed6d5a4be47334c1fbf0318b576ab7980c5ac1bd3679a4bcfc78"
     },
     {
       "path": "web/dist/index.html",
       "bytes": 667,
-      "sha256": "c20873378765910df376eed65efe91f2257cc70adde3b4f7f9a3e7f27c408bf7",
+      "sha256": "90b6a613d884480f165e469e8ec2e72d54e0262c1959c04d24566a7e52c37b1f",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "b303ac9e683b7bdc9151667643b0d5c1992c897bae8bac6352f0c5d5b8dda08f",
-      "modification_status": "modified_for_public_beta2"
+      "modification_status": "modified_for_public_beta3"
     },
     {
       "path": "web/index.html",
@@ -3000,12 +3018,12 @@
     },
     {
       "path": "web/src/components/AsrStatusCard.vue",
-      "bytes": 29080,
-      "sha256": "61c0025a0f524e69842f24c90ffbff00d7707be7202c943f38818df5b4cb04bf",
+      "bytes": 34156,
+      "sha256": "01ab2da4f60fef6a8fb9760ced5cdd03792293ad49efeea760da5c026b4d7ce4",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "61c0025a0f524e69842f24c90ffbff00d7707be7202c943f38818df5b4cb04bf",
-      "modification_status": "unchanged"
+      "modification_status": "modified_for_public_beta3"
     },
     {
       "path": "web/src/components/BrowserLoginGuide.vue",
@@ -3087,12 +3105,12 @@
     },
     {
       "path": "web/src/store.js",
-      "bytes": 21134,
-      "sha256": "083039af17e3a70f00e64d962902143591687b39b3e39b08bbaad6110bc02b52",
+      "bytes": 21323,
+      "sha256": "a5c9163237131bd7ebd8d72d46f93eebfa0590f9a3ac88627e25cabdc00c7b79",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "427dc1d9496b07d74d1a4c0a84997b8f30e38a48ce01ad344957882e4cb52c0e",
-      "modification_status": "modified_for_public_beta2"
+      "modification_status": "modified_for_public_beta3"
     },
     {
       "path": "web/src/styles.css",
@@ -3168,12 +3186,12 @@
     },
     {
       "path": "web/tools/test-asr-status.mjs",
-      "bytes": 21723,
-      "sha256": "396fbf7bbba84357337cc03dcc20eaebd6ae74b4981fe2998f5cee67ba7f1bba",
+      "bytes": 24825,
+      "sha256": "f7a45bde1d28cd8497adeb2f2a5cfdbaa9ba57e86a3c7c36943a5430e8ec6610",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "396fbf7bbba84357337cc03dcc20eaebd6ae74b4981fe2998f5cee67ba7f1bba",
-      "modification_status": "unchanged"
+      "modification_status": "modified_for_public_beta3"
     },
     {
       "path": "web/tools/test-asr-time-receipts.mjs",

@@ -6,6 +6,8 @@ import time
 import pytest
 
 from test_local_access import local_boards, _bootstrap, _request, _state_bytes
+from local_asr import AsrLane
+from scripts import asr_capacity
 
 
 class Lane:
@@ -99,3 +101,34 @@ def test_asr_body_limit_does_not_dispatch(local_boards):
     while item.manager.inflight and time.monotonic() < until:
         time.sleep(.005)
     assert lane.calls == [] and item.manager.inflight == 0
+
+
+def test_asr_limit_uses_local_write_gate_and_strict_values(local_boards, monkeypatch):
+    item, _, auth = prepared(local_boards)
+    item.manager.context, item.manager.now = item.context, time.monotonic
+    item.manager.asr = AsrLane(item.manager)
+    body = {"action": "set_limit", "limit": 1}
+    before = _state_bytes(item)
+    for headers in ({}, {"Cookie": auth["Cookie"]}, dict(auth, Origin="https://external.invalid")):
+        assert _request(item.port, "POST", "/api/asr", body, headers)[0] in (401, 403)
+    for value in (True, False, 1.0, "1", -1, 5, 9, None, [], {}):
+        assert _request(item.port, "POST", "/api/asr", dict(body, limit=value), auth)[0] == 400
+    for invalid in (dict(body, path="outside"), {"action": "set_limit"}, dict(body, action="retry")):
+        assert _request(item.port, "POST", "/api/asr", invalid, auth)[0] == 400
+    assert _state_bytes(item) == before
+    for limit in (1, 2, 3, 4, 8, 0):
+        code, raw, _ = _request(item.port, "POST", "/api/asr", dict(body, limit=limit), auth)
+        assert code == 200 and json.loads(raw)["status"]["parallel"] == {"configured": limit}
+        assert asr_capacity.read_limit(item.context) == limit
+        assert json.loads(_request(item.port, "GET", "/api/asr", headers=auth)[1])["status"]["parallel"]["configured"] == limit
+    drained(item)
+    def unavailable(*args):
+        assert item.manager.inflight == 1
+        raise OSError("private-path")
+    monkeypatch.setattr(asr_capacity, "write_limit", unavailable)
+    code, raw, _ = _request(item.port, "POST", "/api/asr", body, auth)
+    assert code == 503 and b"private-path" not in raw
+    assert item.manager.asr.snapshot()["parallel"]["configured"] == 0
+    item.manager.stopping = True
+    assert _request(item.port, "POST", "/api/asr", body, auth)[0] == 503
+    drained(item)

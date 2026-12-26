@@ -54,3 +54,5 @@ jobs:
         run: python -B -m unittest discover -s scripts/notification_tests -v
       - name: Run synthetic sustained-monitoring alert tests
         run: python -B -m unittest discover -s tests -p test_monitoring_alerts_synthetic.py -v
+      - name: Run synthetic parallel transcription tests
+        run: python -B -m unittest discover -s tests -p test_asr_parallel_synthetic.py -v
