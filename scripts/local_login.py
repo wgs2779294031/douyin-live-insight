@@ -26,10 +26,7 @@ class LoginGuide:
         self.busy = False
         self.action = ""
         self.action_id = 0
-        self._owner = None
-        self._target_id = None
-        self._marker = secrets.token_hex(24)
-        self._driver = None
+        self._reset_owner(None)
         self._expires = 0.0
         self._check_target = None
         self._channel = self._empty("not_checked", "not_checked")
@@ -42,11 +39,14 @@ class LoginGuide:
         self._channel = self._empty(state, reason, tag)
         self._expires = 0.0
 
+    def _reset_owner(self, owner):
+        self._owner, self._target_id, self._driver = owner, None, None
+        self._marker = secrets.token_hex(24)
+
     def _synchronize(self):
         owner = self.manager.login_owner()
         if owner is not None and self._owner is not None and owner != self._owner:
-            self._owner, self._target_id, self._driver = None, None, None
-            self._marker = secrets.token_hex(24)
+            self._reset_owner(None)
             self._invalidate()
         elif owner is None and (self._channel["checked_at"] is not None
                                 or self._channel["state"] == "page_opened"):
@@ -113,8 +113,7 @@ class LoginGuide:
 
     def _bind(self, owner):
         if self._owner != owner:
-            self._owner, self._target_id, self._driver = owner, None, None
-            self._marker = secrets.token_hex(24)
+            self._reset_owner(owner)
         if self._driver is None:
             if self.driver_factory is None:
                 from login_browser import LoginBrowser
@@ -141,15 +140,15 @@ class LoginGuide:
             self._check_target = None
             tag = entry.get("tag", "") if isinstance(entry, dict) else ""
             uid = entry.get("sec_uid", "") if isinstance(entry, dict) else ""
-            if action == "check" and (not isinstance(tag, str) or not tag or not isinstance(uid, str)
-                    or not 40 <= len(uid) <= 256 or not re.fullmatch(r"MS4wLjABAAAA[A-Za-z0-9_-]+={0,2}", uid)):
-                self._invalidate("need_target", "target_required")
-                return self._response()
             if action == "check":
+                if (not isinstance(tag, str) or not tag or not isinstance(uid, str)
+                        or not 40 <= len(uid) <= 256 or not re.fullmatch(r"MS4wLjABAAAA[A-Za-z0-9_-]+={0,2}", uid)):
+                    self._invalidate("need_target", "target_required")
+                    return self._response()
                 self._check_target = (tag, uid)
-            self._invalidate("checking" if action == "check" else "not_checked",
-                             "checking" if action == "check" else "prepare_requested", tag if action == "check" else "")
-            if action in ("prepare", "open"):
+                self._invalidate("checking", "checking", tag)
+            else:
+                self._invalidate("not_checked", "prepare_requested")
                 accepted = self.manager.request_login_browser()
                 if action == "prepare" or not accepted:
                     return self._response(accepted)

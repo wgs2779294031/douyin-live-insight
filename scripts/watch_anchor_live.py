@@ -44,7 +44,6 @@ import json
 import os
 import subprocess
 import sys
-import tempfile
 import time
 import shutil
 from pathlib import Path
@@ -58,7 +57,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 from scripts.local_installation import bootstrap_entry, installed_layout
 bootstrap_entry()
-from file_lock import file_lock  # noqa: E402
+from file_lock import atomic_json, file_lock  # noqa: E402
 from scripts.local_context import (activate_customer_environment, browser_owner_valid,
     customer_stop_requested, load_customer_context)
 from scripts.monitoring_alerts import (MonitoringAlertState, deliver_event,
@@ -87,21 +86,19 @@ PROFILE_API = ("https://www.douyin.com/aweme/v1/web/user/profile/other/"
 # cdp.mjs 已拷入 scripts/（零依赖单文件），clone 仓库即可用，不再依赖 WorkBuddy 技能目录。
 
 
-def resolve_node(env: Optional[Dict[str, str]] = None) -> str:
-    """定位 node 可执行文件：环境变量 → PATH → 本机已知位置（Windows）。"""
-    env = os.environ if env is None else env
+def resolve_node(env: Optional[Dict[str, str]] = None, *, fallbacks=()) -> str:
+    """Prefer the installed runtime, then an explicit executable, then PATH."""
     installed = installed_layout()
     if installed is not None:
         selected = installed["node"]
         if not selected.is_file():
             raise NodeExecutableNotFound("客户安装缺少固定的 Node.js")
         return str(selected)
-    cand = [env.get("WATCH_NODE"), shutil.which("node")]
-    pass  # No machine-specific fallback; explicit configuration and bundled tools remain.
-    for c in cand:
-        if c and Path(c).exists():
-            return c
-    return "node"
+    for candidate in ((os.environ if env is None else env).get("WATCH_NODE"), *fallbacks):
+        if candidate and Path(candidate).exists():
+            return candidate
+    node = shutil.which("node")
+    return node if node and Path(node).exists() else "node"
 
 
 class NodeExecutableNotFound(RuntimeError):
@@ -109,16 +106,13 @@ class NodeExecutableNotFound(RuntimeError):
 
 
 def resolve_cdp(env: Optional[Dict[str, str]] = None) -> str:
-    """定位 cdp.mjs：环境变量 → 仓内自持副本 → WorkBuddy 技能目录（旧位置兜底）。"""
-    env = os.environ if env is None else env
+    bundled = ROOT / "scripts/cdp.mjs"
     if installed_layout() is not None:
-        return str(ROOT / "scripts/cdp.mjs")
-    cand = [env.get("WATCH_CDP"), str(ROOT / "scripts" / "cdp.mjs")]
-    pass  # No machine-specific fallback; explicit configuration and bundled tools remain.
-    for c in cand:
-        if c and Path(c).exists():
-            return c
-    return cand[0] or "cdp.mjs"
+        return str(bundled)
+    custom = (os.environ if env is None else env).get("WATCH_CDP")
+    if custom and Path(custom).exists():
+        return custom
+    return str(bundled) if bundled.exists() else custom or "cdp.mjs"
 
 _JS_TMPL = (
     "(async()=>{const sec=%s;const u=%s;"
@@ -391,34 +385,29 @@ def _customer_monitoring_step(state, tag, rec, kind, *, sec_uid, file_tag=None,
         probe_ts=rec.get("ts"), active=enabled,
         business_ts=latest_business_timestamp(DATA, tag, wall_now, file_tag=file_tag)
         if enabled and business_filename_unique(CUSTOMER["roster"], tag, file_tag) else None)
-    if event is not None:
-        # A target can be stopped or disabled while a slow browser query runs.
-        if customer_stop_requested(CUSTOMER, allow_parent=True):
+    if event is None:
+        return state.snapshot()
+
+    def active():
+        # A slow probe or delivery may span a disable/stop request.
+        current = (False if customer_stop_requested(CUSTOMER, allow_parent=True)
+                   else target_watch_enabled(CUSTOMER["roster"], tag, sec_uid))
+        if current is False:
             state.retire()
+        elif current is None:
+            state.pause()
+        return current is True
+
+    def permitted():
+        return (not customer_stop_requested(CUSTOMER, allow_parent=True, strict=True)
+                and target_watch_enabled(CUSTOMER["roster"], tag, sec_uid) is True)
+
+    if active():
+        if deliver_event(state, event, tag, now, _notify, permitted=permitted):
+            print("[通知] 持续异常%s已发送。" % ("恢复" if event.action == "recovery" else "提醒"))
         else:
-            current = target_watch_enabled(CUSTOMER["roster"], tag, sec_uid)
-            if current is False:
-                state.retire()
-            elif current is None:
-                state.pause()
-            else:
-                def permitted():
-                    return (not customer_stop_requested(CUSTOMER, allow_parent=True, strict=True)
-                            and target_watch_enabled(CUSTOMER["roster"], tag, sec_uid) is True)
-                delivered = deliver_event(state, event, tag, now, _notify, permitted=permitted)
-                if delivered:
-                    print("[通知] 持续异常%s已发送。" % (
-                        "恢复" if event.action == "recovery" else "提醒"))
-                else:
-                    if customer_stop_requested(CUSTOMER, allow_parent=True):
-                        state.retire()
-                    else:
-                        current = target_watch_enabled(CUSTOMER["roster"], tag, sec_uid)
-                        if current is False:
-                            state.retire()
-                        elif current is None:
-                            state.pause()
-                    print("[通知] 持续异常通知未送达；仅在目标仍启用时按限频重试。")
+            active()
+            print("[通知] 持续异常通知未送达；仅在目标仍启用时按限频重试。")
     return state.snapshot()
 
 
@@ -472,18 +461,7 @@ def make_config(web_rid: str, tag: str, llm: bool, template: Path) -> Path:
         cfg.pop("web_rid", None)
         out.parent.mkdir(parents=True, exist_ok=True)
         with file_lock(out):
-            fd, tmp = tempfile.mkstemp(prefix=out.name + ".", suffix=".tmp", dir=out.parent)
-            try:
-                with os.fdopen(fd, "w", encoding="utf-8") as f:
-                    json.dump(cfg, f, ensure_ascii=False, indent=2)
-                    f.flush()
-                    os.fsync(f.fileno())
-                os.replace(tmp, out)
-            finally:
-                try:
-                    os.unlink(tmp)
-                except FileNotFoundError:
-                    pass
+            atomic_json(out, cfg, indent=2)
     return out
 
 

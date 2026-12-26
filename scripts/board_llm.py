@@ -31,19 +31,21 @@ import re
 import socket
 import ssl
 import sys
-import tempfile
 import threading
 import time
 from contextlib import ExitStack
 from urllib.parse import unquote, urlsplit
 
-_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+def _project_root():
+    return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+_ROOT = _project_root()
 if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
-from file_lock import file_lock
-from llm_client import application_control
-
-_BUSINESS_FIELDS = ("prompt_tokens", "completion_tokens")
+from file_lock import atomic_json, file_lock
+from llm_client import GATE_FILENAME, application_control, pause_generation, remember_llm_secrets
 
 
 def _load_json(path):
@@ -141,9 +143,8 @@ def _provider_key(value):
 
 
 def _provider_draft(body):
-    fields = {"provider", "protocol", "base_url", "model", "api_key"}
     required = {"provider", "protocol", "base_url", "model"}
-    if (not isinstance(body, dict) or set(body) - fields or not required <= set(body)
+    if (not isinstance(body, dict) or not required <= body.keys() <= required | {"api_key"}
             or body.get("protocol") not in ("doubao", "openai_compatible")):
         raise ValueError("invalid_model_settings")
     name = _provider_name(body.get("provider"))
@@ -170,25 +171,16 @@ def _saved_provider_key(entry):
 def _secret_embedded(settings, secret):
     if not isinstance(secret, str) or not secret:
         return False
-    for field in ("provider", "model"):
-        value = settings.get(field, "")
-        if secret == value or len(secret) > 4 and secret in value:
-            return True
-    return secret in unquote(settings.get("base_url", ""))
+    return any(_matches_secret(settings.get(key), (secret,), url=key == "base_url")
+               for key in ("provider", "model", "base_url"))
 
 
 def _provider_secrets(config, extra=""):
     """All present/legacy credentials are confidential across provider names."""
-    values = [extra]
-    llm = config.get("llm") if isinstance(config, dict) else None
-    if isinstance(llm, dict):
-        values.extend(llm.get(field) for field in ("api_key", "key"))
-        providers = llm.get("providers")
-        if isinstance(providers, dict):
-            for entry in providers.values():
-                if isinstance(entry, dict):
-                    values.extend(entry.get(field) for field in ("api_key", "key"))
-    return {value.strip() for value in values if isinstance(value, str) and value.strip()}
+    secrets = {extra.strip()} if isinstance(extra, str) and extra.strip() else set()
+    if isinstance(config, dict):
+        remember_llm_secrets(config.get("llm"), secrets)
+    return secrets
 
 
 def _remember_provider_secrets(config_path, secrets):
@@ -288,42 +280,32 @@ def _budget(data_dir, provider, date):
 def read_status(data_dir: str, config_path: str, date: str) -> dict:
     """给设置页看的 LLM 现状。任何缺文件都不抛异常，用 `errors` 说明缺什么。"""
     errors = []
+    control = application_control(config_path, data_dir)
+    cfg = _load_json(config_path)
+    secrets = _remember_provider_secrets(config_path, _provider_secrets(cfg))
+    llm = cfg.get("llm") if isinstance(cfg, dict) else None
+    # 配置缺失也要如实回报闸门状态：这两个东西是独立的
+    _, src = _runtime_gate(data_dir)
+    available = isinstance(llm, dict)
     out = {
-        "available": False,
-        "enabled": False,
-        "enabled_source": "default",
-        "active_provider": "",
+        "available": available,
+        "enabled": control["allowed"],
+        "enabled_source": src or ("config" if available else "default"),
+        "active_provider": str(llm.get("active_provider") or "") if available else "",
         "providers": [],
-        "today": {"date": date, "calls": 0, "probe_calls": 0, "failed": 0,
-                  "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0,
-                  "by_provider": {}},
+        "today": {},
         "budget": None,
         "flags": {},
         "note": "总控制决定是否允许新的内置AI调用；自动实况还需逐主播明确开启。保存密钥不会自动调用。",
-        "control": application_control(config_path, data_dir),
+        "control": control,
+        # 兼容诊断字段：配置默认值不是worker运行证明，当前许可看control。
+        "config_enabled": available and bool(llm.get("enabled")),
     }
-
-    cfg = _load_json(config_path)
-    out["enabled"] = out["control"]["allowed"]
-    secrets = _remember_provider_secrets(config_path, _provider_secrets(cfg))
-    llm = (cfg or {}).get("llm") if isinstance(cfg, dict) else None
-    if not isinstance(llm, dict):
+    if not available:
         errors.append("读不到 config.json 的 llm 段（文件缺失或格式不对）")
-        # 配置缺失也要如实回报闸门状态：这两个东西是独立的
-        gate, src = _runtime_gate(data_dir)
-        out["enabled_source"] = src or "default"
-        out["config_enabled"] = False
         out["today"] = _metrics_today(data_dir, date)
         out["errors"] = errors
         return _public_status(out, secrets)
-
-    out["available"] = True
-    cfg_enabled = bool(llm.get("enabled"))
-    gate, src = _runtime_gate(data_dir)
-    out["enabled_source"] = src or "config"
-    # 兼容诊断字段：配置默认值不是worker运行证明，当前许可看control。
-    out["config_enabled"] = cfg_enabled
-    out["active_provider"] = str(llm.get("active_provider") or "")
 
     providers = llm.get("providers")
     if isinstance(providers, dict):
@@ -356,15 +338,15 @@ def read_status(data_dir: str, config_path: str, date: str) -> dict:
         errors.append("config.json 的 llm.providers 不是字典")
 
     out["today"] = _metrics_today(data_dir, date)
+    cfg_cap = _num(llm.get("daily_token_budget"))
     out["budget"] = _budget(data_dir, out["active_provider"] or "default", date)
     if out["budget"] is None:
         out["budget"] = {"used_tokens": out["today"]["total_tokens"],
-                         "cap_tokens": _num(llm.get("daily_token_budget")),
+                         "cap_tokens": cfg_cap,
                          "ratio": None}
     # config 里的值是「目标值」，账本里的 cap 是「进程启动时写死、当前真正在生效」的值。
     # 2026-10-25 起前端可改护栏：改完账本不会跟着变（账本是采集进程建的），
     # 所以两个数都要给出来，页面才不会出现"改了没反应"。
-    cfg_cap = _num(llm.get("daily_token_budget"))
     out["budget"]["config_cap_tokens"] = cfg_cap
     out["budget"]["pending"] = (cfg_cap or 0) != (out["budget"].get("cap_tokens") or 0)
 
@@ -372,22 +354,19 @@ def read_status(data_dir: str, config_path: str, date: str) -> dict:
         "coldline_enabled": bool(llm.get("coldline_enabled")),
         "recommend_enabled": bool(llm.get("recommend_enabled")),
         "metrics_enabled": bool(llm.get("metrics_enabled")),
-        "daily_token_budget": _num(llm.get("daily_token_budget")),
+        "daily_token_budget": cfg_cap,
         "portrait_interval_seconds": _num(llm.get("portrait_interval_seconds")),
     }
     # 用途维度开关（2026-10-25）：realtime=实时台词辅助，review=对外复盘建议。
     # 没配 = 都算开（旧行为）。
     raw_gate = _load_json(gate_path(data_dir))
-    pur = raw_gate.get("purposes") if isinstance(raw_gate, dict) else None
-    out["purposes"] = {
-        "realtime": True if not isinstance(pur, dict) else bool(pur.get("realtime", True)),
-        "review": True if not isinstance(pur, dict) else bool(pur.get("review", True)),
-    }
+    gate = raw_gate if isinstance(raw_gate, dict) else {}
+    pur = gate.get("purposes")
+    pur = pur if isinstance(pur, dict) else {}
+    out["purposes"] = {key: bool(pur.get(key, True)) for key in ("realtime", "review")}
     # 单主播开关：这些 tag 的 LLM 调用会被 LLMRouter 直接跳过（秒生效）。
-    out["tags_off"] = ([str(x) for x in (raw_gate.get("tags_off") or [])]
-                       if isinstance(raw_gate, dict) else [])
-    out["tags_on"] = ([str(x) for x in (raw_gate.get("tags_on") or [])]
-                      if isinstance(raw_gate, dict) else [])
+    for field in ("tags_off", "tags_on"):
+        out[field] = [str(x) for x in (gate.get(field) or [])]
     out["errors"] = errors
     return _public_status(out, secrets)
 
@@ -399,26 +378,11 @@ def read_status(data_dir: str, config_path: str, date: str) -> dict:
 
 def _atomic_write_json(path, obj, backup=False):
     """同目录 tmp → fsync →（可选）备份 → os.replace。半截文件永远不会出现在原位。"""
-    import shutil
     path = os.fspath(path)
-    d = os.path.dirname(os.path.abspath(path)) or "."
-    os.makedirs(d, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(prefix=os.path.basename(path) + ".", suffix=".tmp", dir=d)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(obj, f, ensure_ascii=False, indent=2)
-            f.flush()
-            os.fsync(f.fileno())
-        if backup and os.path.isfile(path):
-            # This is the recovery copy of the private main configuration.
-            # A failed backup must prevent replacing that original.
-            shutil.copy2(path, path + ".bak")
-        os.replace(tmp, path)
-    finally:
-        try:
-            os.unlink(tmp)
-        except FileNotFoundError:
-            pass
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    # This is the recovery copy of the private main configuration.
+    # A failed backup must prevent replacing that original.
+    atomic_json(path, obj, indent=2, backup=backup)
     return path
 
 
@@ -428,7 +392,7 @@ def _now_iso():
 
 
 def gate_path(data_dir):
-    return os.path.join(data_dir, "llm_runtime.json")
+    return os.path.join(data_dir, GATE_FILENAME)
 
 
 def write_gate(data_dir, enabled=None, active_provider=None, actor="board",
@@ -459,16 +423,13 @@ def _write_gate_unlocked(path, enabled, active_provider, actor, purposes, tag_of
     if not isinstance(cur, dict):
         raise ValueError("运行时闸门损坏，保留原文件并拒绝覆盖")
     def advance(name, identity=None):
+        old = pause_generation(cur, name)
+        if old is None:
+            raise ValueError("运行时暂停代际损坏，保留原文件")
         if identity is None:
-            old = cur.get(name, 0)
-            if type(old) is not int or old < 0:
-                raise ValueError("运行时暂停代际损坏，保留原文件")
             cur[name] = old + 1
         else:
-            values = cur.get(name, {})
-            if not isinstance(values, dict) or any(type(v) is not int or v < 0 for v in values.values()):
-                raise ValueError("运行时暂停代际损坏，保留原文件")
-            cur[name] = dict(values, **{identity: values.get(identity, 0) + 1})
+            cur[name] = dict(old, **{identity: old.get(identity, 0) + 1})
     if enabled is not None:
         if type(enabled) is not bool:
             raise ValueError("enabled必须是布尔值")
@@ -487,19 +448,15 @@ def _write_gate_unlocked(path, enabled, active_provider, actor, purposes, tag_of
                 advance("purpose_pause_generation", str(name))
     if tag_off:
         tag, off = str(tag_off[0]), bool(tag_off[1])
-        cur_tags = [str(x) for x in (cur.get("tags_off") or []) if x]
-        if off and tag not in cur_tags:
-            cur_tags.append(tag)
-        elif not off:
-            cur_tags = [x for x in cur_tags if x != tag]
-        cur["tags_off"] = cur_tags
-        on_tags = [str(x) for x in (cur.get("tags_on") or []) if x]
+        for field, include in (("tags_off", off), ("tags_on", not off)):
+            tags = [str(x) for x in (cur.get(field) or []) if x]
+            if include and tag not in tags:
+                tags.append(tag)
+            elif not include:
+                tags = [x for x in tags if x != tag]
+            cur[field] = tags
         if off:
-            on_tags = [x for x in on_tags if x != tag]
             advance("tag_pause_generation", tag)
-        elif tag not in on_tags:
-            on_tags.append(tag)
-        cur["tags_on"] = on_tags
     cur["updated_at"] = _now_iso()
     cur["updated_by"] = actor
     _atomic_write_json(path, cur)
@@ -679,6 +636,23 @@ def _provider_sections(config):
     return llm, providers
 
 
+def _update_provider(config, name, entry):
+    """Update one provider only. Deletion leaves copy-specific settings intact."""
+    llm, providers = _provider_sections(config)
+    if entry is None:
+        entry = providers.get(name)
+        if entry is not None:
+            if not isinstance(entry, dict):
+                raise ValueError("invalid_saved_config")
+            entry = copy.deepcopy(entry)
+            entry.pop("api_key", None)
+            entry.pop("key", None)
+    if entry is not None:
+        providers[name] = entry
+    llm["providers"] = providers
+    config["llm"] = llm
+
+
 def _write_confirmed(path, value):
     try:
         _atomic_write_json(path, value, backup=True)
@@ -692,46 +666,46 @@ def _write_confirmed(path, value):
 def _persist_provider(config_path, data_dir, name, draft=None, *, deleting=False):
     total = synced = 0
     saved = False
+
+    def result(code):
+        return _settings_result(code, saved=saved, total=total, synced=synced, deleting=deleting)
+
     try:
         with file_lock(config_path):
             config = _load_json(config_path)
             try:
-                llm, providers = _provider_sections(config)
+                _, providers = _provider_sections(config)
             except ValueError:
-                return _settings_result("config_error", deleting=deleting)
+                return result("config_error")
             current = providers.get(name)
             if current is not None and not isinstance(current, dict):
-                return _settings_result("config_error", deleting=deleting)
+                return result("config_error")
             if deleting and current is None:
-                return _settings_result("provider_not_found", deleting=True)
-            entry = copy.deepcopy(current or {})
+                return result("provider_not_found")
             secrets = _provider_secrets(config, draft["api_key"] if draft else "")
             _remember_provider_secrets(config_path, secrets)
             if draft and draft["api_key"] and _metadata_has_secret(config, {draft["api_key"]}):
-                return _settings_result("invalid")
-            if deleting:
-                entry.pop("api_key", None)
-                entry.pop("key", None)
-            else:
+                return result("invalid")
+            entry = None
+            if not deleting:
+                entry = copy.deepcopy(current or {})
                 entry.update({field: draft[field] for field in ("protocol", "base_url", "model")})
                 try:
                     secret = _provider_key(draft["api_key"] or _saved_provider_key(entry))
                 except ValueError:
-                    return _settings_result("config_error")
+                    return result("config_error")
                 if secret:
                     entry["api_key"] = secret
                     entry.pop("key", None)
                 if any(_secret_embedded(draft, value) for value in secrets):
-                    return _settings_result("invalid")
-            providers[name] = entry
-            llm["providers"] = providers
-            config["llm"] = llm
+                    return result("invalid")
+            _update_provider(config, name, entry)
             if _metadata_has_secret(config, secrets):
-                return _settings_result("invalid", deleting=deleting)
+                return result("invalid")
             paths = sorted(watch_config_paths(data_dir))
             total = len(paths)
             if not _write_confirmed(config_path, config):
-                return _settings_result("storage_error", total=total, deleting=deleting)
+                return result("storage_error")
             saved = True
             # Keep the canonical lock through copy publication. Only this provider
             # is changed; per-room/global gates, budgets and active choice stay put.
@@ -739,30 +713,15 @@ def _persist_provider(config_path, data_dir, name, draft=None, *, deleting=False
                 try:
                     with file_lock(path):
                         sub = _load_json(path)
-                        sub_llm, sub_providers = _provider_sections(sub)
-                        if deleting:
-                            sub_entry = sub_providers.get(name)
-                            if sub_entry is not None and not isinstance(sub_entry, dict):
-                                continue
-                            if sub_entry is not None:
-                                sub_entry = copy.deepcopy(sub_entry)
-                                sub_entry.pop("api_key", None)
-                                sub_entry.pop("key", None)
-                                sub_providers[name] = sub_entry
-                        else:
-                            sub_providers[name] = copy.deepcopy(entry)
-                        sub_llm["providers"] = sub_providers
-                        sub["llm"] = sub_llm
+                        _update_provider(sub, name, copy.deepcopy(entry))
                         if _write_confirmed(path, sub):
                             synced += 1
                 except Exception:
                     # Do not expose filenames, exceptions or private config bytes.
                     continue
-            return _settings_result("ok" if synced == total else "partial_sync",
-                                    saved=True, total=total, synced=synced, deleting=deleting)
+            return result("ok" if synced == total else "partial_sync")
     except Exception:
-        return _settings_result("storage_error", saved=saved, total=total,
-                                synced=synced, deleting=deleting)
+        return result("storage_error")
 
 
 def save_provider_config(config_path, data_dir, body):
@@ -856,14 +815,10 @@ def _provider_http_request(settings, deadline, cancelled, state):
             "Authorization": "Bearer " + settings["api_key"],
             "Content-Type": "application/json", "Accept": "application/json"})
         response = connection.getresponse()
-        if response.status in (401, 403):
-            return _test_result("auth_failed")
-        if response.status == 429:
-            return _test_result("rate_limited")
-        if response.status == 404:
-            return _test_result("model_not_found")
         if not 200 <= response.status < 300:
-            return _test_result("upstream_error")
+            errors = {401: "auth_failed", 403: "auth_failed", 429: "rate_limited",
+                      404: "model_not_found"}
+            return _test_result(errors.get(response.status, "upstream_error"))
         content = bytearray()
         while True:
             remaining = _test_remaining(deadline, cancelled)
@@ -997,7 +952,7 @@ def _main(argv):
     purpose-on <realtime|review> | purpose-off <realtime|review> | budget <tokens>
     """
     import argparse
-    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    root = _project_root()
     data_dir = os.path.join(root, "data")
     config_path = os.path.join(root, "config.json")
 
@@ -1016,9 +971,17 @@ def _main(argv):
         st.pop("providers", None)
         print(json.dumps(st, ensure_ascii=False, indent=2))
         return 0
-    if args.cmd in ("on", "off"):
-        print(json.dumps(write_gate(data_dir, enabled=(args.cmd == "on"), actor="cli"),
-                         ensure_ascii=False))
+    if args.cmd in ("on", "off", "purpose-on", "purpose-off"):
+        if args.cmd in ("on", "off"):
+            result = write_gate(data_dir, enabled=args.cmd == "on", actor="cli")
+        else:
+            if args.arg not in ("realtime", "review"):
+                print("用法：purpose-on|purpose-off <realtime|review>"
+                      "（realtime=实时台词辅助/画像，review=对外复盘建议）")
+                return 2
+            purposes = {args.arg: args.cmd == "purpose-on"}
+            result = write_gate(data_dir, purposes=purposes, actor="cli").get("purposes")
+        print(json.dumps(result, ensure_ascii=False))
         print("已写入 %s（调用链 2s 内生效，无需重启）" % gate_path(data_dir))
         return 0
     if args.cmd == "provider":
@@ -1041,16 +1004,6 @@ def _main(argv):
         print("日护栏 daily_token_budget=%s，同步副本 %d 份"
               % (r["budget"], r["count"]))
         print("注意：账本进程启动时读一次；改完想立刻按新值算，重启对应 watch。")
-        return 0
-    if args.cmd in ("purpose-on", "purpose-off"):
-        if args.arg not in ("realtime", "review"):
-            print("用法：purpose-on|purpose-off <realtime|review>"
-                  "（realtime=实时台词辅助/画像，review=对外复盘建议）")
-            return 2
-        cur = write_gate(data_dir, purposes={args.arg: args.cmd == "purpose-on"},
-                         actor="cli")
-        print(json.dumps(cur.get("purposes"), ensure_ascii=False))
-        print("已写入 %s（调用链 2s 内生效，无需重启）" % gate_path(data_dir))
         return 0
     if args.cmd in ("config-on", "config-off"):
         if args.cmd == "config-off":

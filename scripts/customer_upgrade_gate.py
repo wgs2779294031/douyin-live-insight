@@ -75,11 +75,7 @@ def _api():
     return api
 
 
-def _uuid(value):
-    try:
-        return isinstance(value, str) and str(uuid.UUID(value)) == value
-    except ValueError:
-        return False
+_uuid = bundle.valid_uuid
 
 
 def _process_identity(value):

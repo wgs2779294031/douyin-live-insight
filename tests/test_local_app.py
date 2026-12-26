@@ -41,6 +41,13 @@ def make_context(tmp_path, ports=None):
     return context
 
 
+def role_only_manager(context, **kwargs):
+    """Reserve the injected spawn for toy roles, keeping real ASR drain checks."""
+    manager = app.RoleManager(context, **kwargs)
+    manager.asr._start = lambda: None
+    return manager
+
+
 def wait_for(predicate, seconds=12):
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
@@ -87,7 +94,7 @@ def test_empty_roster_and_no_key_do_not_create_watch_or_paid_work(tmp_path):
     context = make_context(tmp_path)
     before = Path(context["config"]).read_bytes()
     config, roster = app.check_configuration(context)
-    manager = app.RoleManager(context, command_builder=lambda *_: pytest.fail("empty roster cannot launch"))
+    manager = role_only_manager(context, command_builder=lambda *_: pytest.fail("empty roster cannot launch"))
     manager.tick(roster)
     assert manager.snapshot()["roles"] == {} and manager.snapshot()["manual_writers"] == 0
     assert Path(context["config"]).read_bytes() == before
@@ -179,7 +186,7 @@ def test_spawn_exceptions_back_off_and_fuse_until_explicit_recover(tmp_path):
     def denied(*args, **kwargs):
         calls.append(True)
         raise OSError("synthetic launch failure")
-    manager = app.RoleManager(context, spawn=denied, now=lambda: clock[0], command_builder=lambda *_: ["toy"])
+    manager = role_only_manager(context, spawn=denied, now=lambda: clock[0], command_builder=lambda *_: ["toy"])
     roster = {"anchors": [{"tag": "synthetic", "enabled": True, "watch": True}]}
     for index in range(20):
         manager.tick(roster)
@@ -200,14 +207,14 @@ def test_individual_user_stop_survives_reconcile_recover_and_app_restart(tmp_pat
     def denied(*args, **kwargs):
         calls.append(True)
         raise OSError("synthetic failure")
-    manager = app.RoleManager(context, spawn=denied, command_builder=lambda *_: ["toy"])
+    manager = role_only_manager(context, spawn=denied, command_builder=lambda *_: ["toy"])
     manager.stop_role("watch", "synthetic")
     entry = {"tag": "synthetic", "enabled": True, "watch": True}
     roster = {"anchors": [entry]}
     manager.tick(roster)
     manager.recover()
     manager.tick(roster)
-    restarted = app.RoleManager(context, spawn=denied, command_builder=lambda *_: ["toy"])
+    restarted = role_only_manager(context, spawn=denied, command_builder=lambda *_: ["toy"])
     restarted.tick(roster)
     assert calls == [] and restarted.suppressed == {"watch:synthetic"}
     restarted.start_role("watch", entry)  # Only an explicit start releases that stop.
@@ -458,7 +465,7 @@ def test_unacknowledged_owned_start_times_out_and_keeps_stopping_truth(tmp_path)
                 self.closed = True
             return self.closed
     owned = Pending()
-    manager = app.RoleManager(context, spawn=lambda *args, **kwargs: owned, now=lambda: clock[0],
+    manager = role_only_manager(context, spawn=lambda *args, **kwargs: owned, now=lambda: clock[0],
         command_builder=lambda *_: ["toy"])
     roster = {"anchors": [{"tag": "synthetic", "enabled": True, "watch": True}]}
     manager.tick(roster)
@@ -481,7 +488,18 @@ def test_crashed_supervisor_recovers_without_touching_unknown_work(tmp_path):
     progress = data / "asr-progress-synthetic.json"
     progress.write_text('{"done":["synthetic-fragment"]}', encoding="utf-8")
     preserved = {path: path.read_bytes() for path in (pending, ledger, progress, Path(context["config"]), Path(context["roster"]))}
-    command = [sys.executable, "-B", str(ROOT / "scripts/local_app.py"), "run"]
+    # Crash before ASR reserves a Job. The real restart must drain normally.
+    # Same-boot loss of an ASR Job handle is covered in test_asr_start_recovery.
+    first_supervisor = """
+import sys
+from unittest.mock import patch
+sys.path.insert(0, sys.argv.pop(1))
+import local_app
+from local_asr import AsrLane
+with patch.object(AsrLane, "_start", return_value=None):
+    raise SystemExit(local_app.main())
+"""
+    command = [sys.executable, "-B", "-c", first_supervisor, str(ROOT / "scripts"), "run"]
     for name in ("root", "data", "config", "roster", "dist", "python", "port", "cdp_port"):
         command += ["--" + name.replace("_", "-"), str(context[name])]
     owned = app.OwnedProcess.start(command, env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1"),
@@ -490,6 +508,7 @@ def test_crashed_supervisor_recovers_without_touching_unknown_work(tmp_path):
     try:
         old = wait_for(lambda: (value if (value := app.status(context)).get("board_ready") and value.get("ok") else None))
         assert owned.worker_identity(old["owner"]) is not None
+        assert old["asr"]["state"] == "not_started" and old["asr"]["resource_held"] is False
         assert owned.close(force=True)
         wait_for(lambda: app.process_fact(old["owner"]) == "dead")
         for _ in range(4):

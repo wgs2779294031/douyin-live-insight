@@ -15,7 +15,7 @@ const testNotice = ref('')
 const testKind = ref('')
 const confirmingTest = ref(false)
 const confirmingClear = ref(false)
-let disposed = false, sequence = 0
+let disposed = false
 
 const dirty = computed(() => !!saved.value && (
   enabled.value !== saved.value.enabled || transport.value !== saved.value.transport
@@ -46,16 +46,12 @@ const errorMessages = {
 }
 
 function normalizeSettings(raw) {
+  const flags = ['enabled', 'webhook_configured', 'signing_secret_configured', 'legacy_app_available']
   if (!raw || typeof raw !== 'object'
-    || typeof raw.enabled !== 'boolean'
     || !['webhook', 'legacy_app'].includes(raw.transport)
     || !['explicit', 'legacy', 'unconfigured'].includes(raw.source)
-    || ['webhook_configured', 'signing_secret_configured', 'legacy_app_available']
-      .some((key) => typeof raw[key] !== 'boolean')) return null
-  return { enabled: raw.enabled, transport: raw.transport, source: raw.source,
-    webhook_configured: raw.webhook_configured,
-    signing_secret_configured: raw.signing_secret_configured,
-    legacy_app_available: raw.legacy_app_available }
+    || flags.some((key) => typeof raw[key] !== 'boolean')) return null
+  return Object.fromEntries([...flags, 'transport', 'source'].map((key) => [key, raw[key]]))
 }
 
 function wipeDrafts() {
@@ -74,49 +70,30 @@ function applySettings(raw) {
   return true
 }
 
-watch([enabled, transport, webhook, signingSecret, clearSigning], () => {
+function resetConfirmation() {
   confirmingTest.value = false
   confirmingClear.value = false
   testNotice.value = ''
-}, { flush: 'sync' })
+}
+watch([enabled, transport, webhook, signingSecret, clearSigning], resetConfirmation, { flush: 'sync' })
 watch(clearSigning, (clear) => { if (clear) signingSecret.value = '' }, { flush: 'sync' })
 watch(transport, wipeDrafts, { flush: 'sync' })
 
-async function readSettings() {
-  if (busy.value) return
-  const id = ++sequence
-  busy.value = 'read'
-  notice.value = ''
-  testNotice.value = ''
-  confirmingTest.value = false
-  confirmingClear.value = false
-  wipeDrafts()
-  try {
-    const result = await api.feishuNotifications()
-    if (disposed || id !== sequence) return
-    if (result?.ok !== true || !applySettings(result.settings)) throw new Error('invalid_settings')
-  } catch (_) {
-    if (disposed || id !== sequence) return
-    saved.value = null
-    noticeKind.value = 'warning'
-    notice.value = '通知状态读取失败，暂不保存或发送。请重新读取状态。'
-  } finally {
-    if (!disposed && id === sequence) busy.value = ''
-  }
-}
-
+const readSettings = () => act('read')
 async function act(action, payload = {}) {
-  if (busy.value || !saved.value) return
-  const id = ++sequence
+  const reading = action === 'read'
+  if (busy.value || (!reading && !saved.value)) return
   busy.value = action
   notice.value = ''
-  testNotice.value = ''
-  confirmingTest.value = false
-  confirmingClear.value = false
+  resetConfirmation()
   wipeDrafts()
   try {
-    const result = await api.feishuNotificationAction({ action, ...payload })
-    if (disposed || id !== sequence) return
+    const result = reading ? await api.feishuNotifications() : await api.feishuNotificationAction({ action, ...payload })
+    if (disposed) return
+    if (reading) {
+      if (result?.ok !== true || !applySettings(result.settings)) throw new Error('invalid_settings')
+      return
+    }
     const accepted = applySettings(result?.settings)
     if (action === 'test') {
       const delivered = result?.ok === true && result?.code === 'delivered' && result?.delivered === true
@@ -138,9 +115,12 @@ async function act(action, payload = {}) {
       notice.value = '操作后的通知状态未确认，请重新读取状态；不会自动重复操作。'
     }
   } catch (error) {
-    if (disposed || id !== sequence) return
+    if (disposed) return
     const fixed = errorMessages[error?.result?.code]
-    if (action === 'test') {
+    if (reading) {
+      noticeKind.value = 'warning'
+      notice.value = '通知状态读取失败，暂不保存或发送。请重新读取状态。'
+    } else if (action === 'test') {
       testKind.value = 'warning'
       testNotice.value = fixed || '测试结果未确认，请先查看接收会话，再重新读取状态；不会自动重发。'
     } else {
@@ -149,8 +129,8 @@ async function act(action, payload = {}) {
     }
     saved.value = null
   } finally {
-    if (!disposed && id === sequence) {
-      wipeDrafts()
+    if (!disposed) {
+      if (!reading) wipeDrafts()
       busy.value = ''
     }
   }
@@ -185,7 +165,7 @@ function clearSettings() {
 }
 
 onMounted(readSettings)
-onBeforeUnmount(() => { disposed = true; ++sequence; wipeDrafts() })
+onBeforeUnmount(() => { disposed = true; wipeDrafts() })
 </script>
 
 <template>

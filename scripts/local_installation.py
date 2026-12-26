@@ -17,7 +17,9 @@ _RELATIVE = {
     "model": "assets/models/faster-whisper-small", "cache": "state/cache",
 }
 _FIELDS = set(_RELATIVE) | {"schema", "kind", "browser", "dll_directories", "ports"}
-_CONTEXT_PATHS = ("root", "config", "data", "roster", "dist", "python", "profile")
+_CLI_PATHS = ("root", "config", "data", "roster", "dist", "python")
+_CONTEXT_PATHS = (*_CLI_PATHS, "profile")
+_PORTS = ("port", "cdp_port")
 
 
 class InstallationError(ValueError):
@@ -159,16 +161,15 @@ def installed_launcher_command(context, action="run", *, windowed=True):
         return None
     if action != "run" or not isinstance(context, dict):
         raise InstallationError("installation_context_mismatch")
-    for name in ("root", "config", "data", "roster", "dist", "python"):
+    for name in _CLI_PATHS:
         if name not in context or not _same(context[name], layout[name]):
             raise InstallationError("installation_context_mismatch")
-    if any(type(context.get(name)) is not int or context[name] != layout[name]
-           for name in ("port", "cdp_port")):
+    if any(type(context.get(name)) is not int or context[name] != layout[name] for name in _PORTS):
         raise InstallationError("installation_context_mismatch")
     executable = _absolute(layout["install"] / "entry" /
                            ("CustomerLauncherW.exe" if windowed else "CustomerLauncher.exe"))
     command = [str(executable), action, "--target", str(layout["install"])]
-    for name in ("root", "config", "data", "roster", "dist", "python", "port", "cdp_port"):
+    for name in (*_CLI_PATHS, *_PORTS):
         command.extend(["--" + name.replace("_", "-"), str(context[name])])
     return command
 
@@ -186,7 +187,7 @@ def _context_valid(context, layout):
     return (isinstance(context, dict) and set(context) == set(expected)
         and type(context.get("schema")) is int and context["schema"] == 1
         and all(isinstance(context.get(key), str) and _same(context[key], expected[key]) for key in _CONTEXT_PATHS)
-        and all(type(context.get(key)) is int and context[key] == expected[key] for key in ("port", "cdp_port"))
+        and all(type(context.get(key)) is int and context[key] == expected[key] for key in _PORTS)
         and context.get("instance_id") == expected["instance_id"])
 
 
@@ -199,20 +200,13 @@ def validate_installed_context(context):
 def _environment(layout, base):
     if any(not isinstance(key, str) or not isinstance(value, str) for key, value in base.items()):
         raise InstallationError("installation_environment_invalid")
-    env = dict(base)
-    remove = {"PYTHONHOME", "PYTHONPATH", "PYTHONUSERBASE", "PYTHONSTARTUP", "PYTHONINSPECT", "NODE_OPTIONS", "NODE_PATH", "CDP_TARGET", "CDP_TARGET_URL"}
-    owned = {"WATCH_NODE", "NODE_BIN", "WATCH_CDP", "CDP_SCRIPT", "WB_ASR_MODEL", "FFMPEG_PATH", "HF_HOME", "WATCH_CHROME",
-             "HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE", "TRANSFORMERS_CACHE", "HF_ASSETS_CACHE", "HUGGINGFACE_ASSETS_CACHE", "HF_XET_CACHE",
-             "WATCH_BROWSER", "CDP_PORT", "WATCH_DEBUG_PORT", "WATCH_BROWSER_PROFILE", "DOUYIN_OUTPUT_DIR", "WB_RECORD_PY",
-             "PYTHONUTF8", "PYTHONDONTWRITEBYTECODE", "PATH", "DY_CUSTOMER_CONTEXT"}
-    for key in tuple(env):
-        if key.upper() in remove | owned:
-            env.pop(key)
+    remove = {"PYTHONHOME", "PYTHONPATH", "PYTHONUSERBASE", "PYTHONSTARTUP", "PYTHONINSPECT",
+              "NODE_OPTIONS", "NODE_PATH", "CDP_TARGET", "CDP_TARGET_URL", "DY_CUSTOMER_CONTEXT"}
     system_values = {value for key, value in base.items() if key.upper() == "SYSTEMROOT"}
     if len(system_values) > 1:
         raise InstallationError("installation_environment_invalid")
     system = Path(next(iter(system_values), "C:/Windows"))
-    env.update(WATCH_NODE=str(layout["node"]), NODE_BIN=str(layout["node"]),
+    owned = dict(WATCH_NODE=str(layout["node"]), NODE_BIN=str(layout["node"]),
         WATCH_CDP=str(layout["root"] / "scripts/cdp.mjs"), CDP_SCRIPT=str(layout["root"] / "scripts/cdp.mjs"),
         WB_ASR_MODEL=str(layout["model"]), FFMPEG_PATH=str(layout["ffmpeg"]), HF_HOME=str(layout["cache"] / "hf"),
         HF_HUB_CACHE=str(layout["cache"] / "hf/hub"), HUGGINGFACE_HUB_CACHE=str(layout["cache"] / "hf/hub"),
@@ -226,15 +220,14 @@ def _environment(layout, base):
         PATH=os.pathsep.join(map(str, (layout["node"].parent, layout["python"].parent, system / "System32", system))))
     sources = {value for key, value in base.items() if key.upper() == "DY_CUSTOMER_CONTEXT"}
     source = next(iter(sources)) if len(sources) == 1 else None
-    valid = False
     if source:
         try:
-            valid = _same(source, layout["context_file"]) and _context_valid(_read(layout["context_file"]), layout)
+            if _same(source, layout["context_file"]) and _context_valid(_read(layout["context_file"]), layout):
+                owned["DY_CUSTOMER_CONTEXT"] = str(layout["context_file"])
         except (OSError, ValueError):
             pass
-    if valid:
-        env["DY_CUSTOMER_CONTEXT"] = str(layout["context_file"])
-    return env
+    remove.update(owned)
+    return {key: value for key, value in base.items() if key.upper() not in remove} | owned
 
 
 def bootstrap_installed():

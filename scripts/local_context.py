@@ -11,8 +11,17 @@ import tempfile
 import time
 
 _ROOT = Path(__file__).resolve().parents[1]
-_PATHS = {"root", "config", "data", "roster", "dist", "python", "profile"}
-_FIELDS = _PATHS | {"schema", "port", "cdp_port", "instance_id"}
+CONTEXT_PATHS = ("root", "data", "config", "roster", "dist", "python", "profile")
+CONTEXT_FIELDS = {*CONTEXT_PATHS, "schema", "port", "cdp_port", "instance_id"}
+
+
+def valid_instance(value):
+    return isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_-]{8,128}", value) is not None
+
+
+def valid_ports(context):
+    return (all(type(context[name]) is int and 1 <= context[name] <= 65535 for name in ("port", "cdp_port"))
+            and context["port"] != context["cdp_port"])
 
 
 def _read_json(path, limit):
@@ -35,21 +44,19 @@ def load_customer_context(path=None):
     if not source.is_absolute():
         raise ValueError("customer context path must be absolute")
     raw = _read_json(source, 65536)
-    if (not isinstance(raw, dict) or set(raw) != _FIELDS
+    if (not isinstance(raw, dict) or set(raw) != CONTEXT_FIELDS
             or type(raw.get("schema")) is not int or raw["schema"] != 1):
         raise ValueError("invalid customer context fields")
-    for name in _PATHS:
+    for name in CONTEXT_PATHS:
         value = raw[name]
         if not isinstance(value, str) or not value or not Path(value).is_absolute():
             raise ValueError("customer paths must be explicit and absolute")
         raw[name] = str(Path(value).resolve())
     if Path(raw["root"]) != _ROOT.resolve():
         raise ValueError("customer application root does not own this code")
-    if (not isinstance(raw["instance_id"], str)
-            or not re.fullmatch(r"[A-Za-z0-9_-]{8,128}", raw["instance_id"])):
+    if not valid_instance(raw["instance_id"]):
         raise ValueError("invalid customer instance identity")
-    if any(type(raw[name]) is not int or not 1 <= raw[name] <= 65535
-           for name in ("port", "cdp_port")) or raw["port"] == raw["cdp_port"]:
+    if not valid_ports(raw):
         raise ValueError("invalid customer ports")
     validate_installed_context(raw)
     return raw

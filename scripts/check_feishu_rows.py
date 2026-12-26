@@ -33,6 +33,7 @@ import queue
 import shutil
 import sys
 import threading
+import time
 
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, _ROOT)
@@ -55,16 +56,32 @@ EXPECTED_KEYS = {
     "active_users_visible", "active_top_cap", "active_users_capped",
     "active_top", "top_words",
 }
-INT_KEYS = {
-    "ts", "cum_window_start_ts", "cum_window_sec", "since_prev_sec", "cum_reset",
-    "danmaku_cum", "enter_cum", "like_cum", "gift_cum", "total_records_cum",
-    "danmaku_delta", "enter_delta", "like_delta", "gift_delta",
-    "total_records_delta",
-    "is_cold", "cold_window_sec", "cold_count_in_window",
-    "new_cold_events", "latest_cold_ts",
-    "active_users_visible", "active_top_cap", "active_users_capped",
-}
+INT_KEYS = EXPECTED_KEYS - {"date", "room_id", "platform", "cold_threshold_enter",
+                            "cold_threshold_exit", "cold_mode", "active_top", "top_words"}
 NONNEG_KEYS = INT_KEYS - {"since_prev_sec", "cum_window_start_ts", "ts"}
+
+
+def replay_snapshots(data_path, cfg, on_snapshot, *, name, maxsize, interval, timeout,
+                     chunk=0, pause=0):
+    q: "queue.Queue" = queue.Queue(maxsize=maxsize)
+    th = threading.Thread(
+        target=run_analyzer, args=(q, cfg),
+        kwargs={"on_snapshot": on_snapshot, "snapshot_interval_seconds": interval},
+        name=name, daemon=True,
+    )
+    th.start()
+    count = 0
+    with open(data_path, encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if line:
+                q.put(json.loads(line))
+                count += 1
+                if chunk and count % chunk == 0:
+                    time.sleep(pause)
+    q.put(None)
+    th.join(timeout=timeout)
+    return th
 
 
 def main(data_path: str = DEFAULT_DATA, keep: bool = False) -> int:
@@ -95,7 +112,6 @@ def main(data_path: str = DEFAULT_DATA, keep: bool = False) -> int:
                       active_top_cap=analyzer_cfg.active_top_n)
     print(f"规则层 active_top_n={analyzer_cfg.active_top_n}"
           f"（> 透传给 sink 作为 active_top 的截断上限）")
-    q: "queue.Queue" = queue.Queue(maxsize=2000)
     rows: list = []
 
     def on_snapshot(snap: dict) -> None:
@@ -103,21 +119,8 @@ def main(data_path: str = DEFAULT_DATA, keep: bool = False) -> int:
         rows.append(row)
         sink.send(row)          # 走完 main.py 里 _push_feishu 之后的整条发送链路
 
-    th = threading.Thread(
-        target=run_analyzer,
-        args=(q, analyzer_cfg),
-        kwargs={"on_snapshot": on_snapshot, "snapshot_interval_seconds": 0},
-        name="e2e-analyzer", daemon=True,
-    )
-    th.start()
-
-    with open(data_path, encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
-            if line:
-                q.put(json.loads(line))
-    q.put(None)
-    th.join(timeout=60)
+    th = replay_snapshots(data_path, analyzer_cfg, on_snapshot, name="e2e-analyzer",
+                          maxsize=2000, interval=0, timeout=60)
     assert not th.is_alive(), "analyzer 线程未在超时内退出"
 
     # ---- 校验 1：条数与字段 ----
@@ -151,11 +154,12 @@ def main(data_path: str = DEFAULT_DATA, keep: bool = False) -> int:
     #      首行 _cum + 后续各行 _delta 之和 == 末行 _cum（无重置时）
     print("\n[6] delta 守恒性（首行 cum + Σdelta == 末行 cum）")
     for k in ("danmaku", "enter", "like", "gift", "total_records"):
-        recon = rows[0][f"{k}_cum"] + sum(r[f"{k}_delta"] for r in rows[1:])
+        first = rows[0][f"{k}_cum"]
+        delta = sum(r[f"{k}_delta"] for r in rows[1:])
+        recon = first + delta
         last = rows[-1][f"{k}_cum"]
         ok = recon == last
-        print(f"    {k:14s} 首行={rows[0][f'{k}_cum']:>6d} + Σdelta="
-              f"{sum(r[f'{k}_delta'] for r in rows[1:]):>6d} = {recon:>6d}  "
+        print(f"    {k:14s} 首行={first:>6d} + Σdelta={delta:>6d} = {recon:>6d}  "
               f"末行={last:>6d}  {'OK' if ok else 'FAIL'}")
         assert ok, f"{k} 的 delta 与 cum 不守恒"
 

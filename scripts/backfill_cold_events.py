@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import glob
+from itertools import islice
 import json
 import os
 import re
@@ -42,20 +43,23 @@ def _today_str() -> str:
     return _t.strftime("%Y-%m-%d")
 
 
+def _records(path, limit=None):
+    with open(path, encoding="utf-8", errors="replace") as source:
+        for line in islice(source, limit):
+            line = line.strip()
+            if line:
+                try:
+                    yield json.loads(line)
+                except ValueError:
+                    continue
+
+
 def _first_room_id(path: Path) -> str:
     """从弹幕文件里取平台房间号（第一行有 room_id 的）。"""
     try:
-        with open(path, "r", encoding="utf-8", errors="replace") as f:
-            for _, line in zip(range(200), f):
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    rid = json.loads(line).get("room_id")
-                except ValueError:
-                    continue
-                if rid:
-                    return str(rid)
+        for rec in _records(path, 200):
+            if rec.get("room_id"):
+                return str(rec["room_id"])
     except OSError:
         pass
     return ""
@@ -94,19 +98,9 @@ def backfill_one(data_dir: Path, tag: str, date: str,
         log.close()
 
     # 数一下写进去多少段（cold_start 行数）
-    sessions = 0
-    if out.exists():
-        with open(out, "r", encoding="utf-8", errors="replace") as f:
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    rec = json.loads(line)
-                except ValueError:
-                    continue
-                if rec.get("room_tag") == tag and rec.get("event") == "cold_start":
-                    sessions += 1
+    records = _records(out) if out.exists() else ()
+    sessions = sum(rec.get("room_tag") == tag and rec.get("event") == "cold_start"
+                   for rec in records)
     return {"status": "done", "tag": tag, "date": date,
             "sessions": sessions, "room_id": room_id}
 

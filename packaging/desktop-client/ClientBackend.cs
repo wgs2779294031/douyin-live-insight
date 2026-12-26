@@ -17,6 +17,11 @@ namespace LiveMonitorDesktop
     internal sealed class ClientError : Exception
     {
         public ClientError(string message) : base(message) { }
+
+        public static string Explain(Exception error, string fallback)
+        {
+            return error is ClientError ? error.Message : fallback;
+        }
     }
 
     internal sealed class NativeResult
@@ -35,22 +40,25 @@ namespace LiveMonitorDesktop
             get { return ExitCode == 0 && Flag(Output, "ok") && Text(Output, "state") == "stopped"; }
         }
 
-        public static bool Flag(Dictionary<string, object> map, string key)
+        internal static object Field(Dictionary<string, object> map, string key)
         {
             object result;
-            return map != null && map.TryGetValue(key, out result) && result is bool && (bool)result;
+            return map != null && map.TryGetValue(key, out result) ? result : null;
+        }
+
+        public static bool Flag(Dictionary<string, object> map, string key)
+        {
+            return (Field(map, key) as bool?) == true;
         }
 
         public static string Text(Dictionary<string, object> map, string key)
         {
-            object result;
-            return map != null && map.TryGetValue(key, out result) ? result as string : null;
+            return Field(map, key) as string;
         }
 
         public static Dictionary<string, object> Object(Dictionary<string, object> map, string key)
         {
-            object result;
-            return map != null && map.TryGetValue(key, out result) ? result as Dictionary<string, object> : null;
+            return Field(map, key) as Dictionary<string, object>;
         }
 
         public string Signal
@@ -86,10 +94,7 @@ namespace LiveMonitorDesktop
                     slashes++;
                     continue;
                 }
-                if (value == '"')
-                    text.Append('\\', 2 * slashes + 1);
-                else
-                    text.Append('\\', slashes);
+                text.Append('\\', value == '"' ? 2 * slashes + 1 : slashes);
                 slashes = 0;
                 text.Append(value);
             }
@@ -263,13 +268,17 @@ namespace LiveMonitorDesktop
         public static readonly string HelperName = "直播监控.exe";
         public static readonly string HomeName = "LiveMonitorDesktop";
 
+        public static bool ValidId(string id)
+        {
+            Guid parsed;
+            return Guid.TryParseExact(id, "D", out parsed) && id == parsed.ToString("D");
+        }
+
         public static string Owner(string target, string expectedId)
         {
             var owner = Native.ReadDocument(Path.Combine(target, "owner.json"));
             string id = NativeResult.Text(owner, "install_id");
-            Guid parsed;
-            if (NativeResult.Text(owner, "kind") != "customer_installation_owner" ||
-                !Guid.TryParseExact(id, "D", out parsed) || !string.Equals(id, parsed.ToString("D"), StringComparison.Ordinal) ||
+            if (NativeResult.Text(owner, "kind") != "customer_installation_owner" || !ValidId(id) ||
                 !Paths.Same(NativeResult.Text(owner, "target"), target) ||
                 (expectedId != null && id != expectedId))
                 throw new ClientError("无法确认这个安装目录的身份。请通过原安装包检查或联系部署人员。");
@@ -300,11 +309,18 @@ namespace LiveMonitorDesktop
                     throw new ClientError("安装位置必须与当前用户的桌面、开始菜单和启动助手目录分开。");
         }
 
-        public static string Run(string target, string assemblyPath)
+        internal static string CheckedLocalAppData(string target)
         {
-            SeparateShortcutLocations(target, Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            string local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            SeparateShortcutLocations(target, local,
                 Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory),
                 Environment.GetFolderPath(Environment.SpecialFolder.Programs));
+            return local;
+        }
+
+        public static string Run(string target, string assemblyPath)
+        {
+            CheckedLocalAppData(target);
             string outside = Path.GetDirectoryName(assemblyPath);
             Paths.Separate(outside, target);
             string setup = Path.Combine(outside, "安装文件", "CustomerSetup.exe");
@@ -320,21 +336,17 @@ namespace LiveMonitorDesktop
 
     internal static class Shortcut
     {
-        private static string ConflictName(string name, string id)
-        {
-            return name + " (" + id.Substring(0, 8) + ")";
-        }
-
         internal static string CopyHelper(string actual, string localAppData, string id)
         {
             Paths.OrdinaryFile(actual);
             Paths.OrdinaryDirectory(localAppData);
-            string home = Path.Combine(localAppData, Install.HomeName);
-            Directory.CreateDirectory(home);
-            Paths.OrdinaryDirectory(home);
-            string directory = Path.Combine(home, id);
-            Directory.CreateDirectory(directory);
-            Paths.OrdinaryDirectory(directory);
+            string directory = localAppData;
+            foreach (string part in new[] { Install.HomeName, id })
+            {
+                directory = Path.Combine(directory, part);
+                Directory.CreateDirectory(directory);
+                Paths.OrdinaryDirectory(directory);
+            }
             string output = Path.Combine(directory, Install.HelperName);
             if (!File.Exists(output))
             {
@@ -399,7 +411,7 @@ namespace LiveMonitorDesktop
                 throw new ClientError("Windows 的快捷方式目录当前不可用。");
             Paths.OrdinaryDirectory(folder);
             string args = Native.Arguments(mode, "--target", target, "--install-id", id);
-            foreach (string label in new[] { name, ConflictName(name, id) })
+            foreach (string label in new[] { name, name + " (" + id.Substring(0, 8) + ")" })
             {
                 string file = Path.Combine(folder, label + ".lnk");
                 if (TryWrite(file, helper, args, name))
@@ -524,26 +536,25 @@ namespace LiveMonitorDesktop
 
     internal static class DesktopAction
     {
-        private static readonly HashSet<string> StartWaiting = new HashSet<string>
+        private static readonly HashSet<string> StopWaiting = new HashSet<string>
         {
-            "startup_timeout", "starting", "running", "waiting", "starting_or_identity_unknown",
-            "stopping", "board_unavailable", "board_identity_unavailable", "gate_busy", "stopped"
+            "stopping", "running", "waiting", "gate_busy"
+        };
+        private static readonly HashSet<string> StartWaiting = new HashSet<string>(StopWaiting)
+        {
+            "startup_timeout", "starting", "starting_or_identity_unknown",
+            "board_unavailable", "board_identity_unavailable", "stopped"
         };
 
         internal static NativeResult Observe(string action, Func<string, NativeResult> invoke, Action wait,
             Func<bool> more, out bool reachedLater)
         {
             NativeResult result = invoke(action);
-            var ready = action == "open" ? new Func<NativeResult, bool>(value => value.Ready)
-                : value => value.Stopped;
+            bool opening = action == "open";
+            var waiting = opening ? StartWaiting : StopWaiting;
             reachedLater = false;
-            while (!ready(result) && more())
+            while (!(opening ? result.Ready : result.Stopped) && more() && waiting.Contains(result.Signal))
             {
-                bool unsettled = action == "open"
-                    ? StartWaiting.Contains(result.Signal)
-                    : result.Signal == "stopping" || result.Signal == "running" || result.Signal == "waiting" || result.Signal == "gate_busy";
-                if (!unsettled)
-                    break;
                 wait();
                 result = invoke("status");
                 reachedLater = true;
@@ -556,10 +567,9 @@ namespace LiveMonitorDesktop
             var layout = Native.ReadDocument(Path.Combine(target, "installation.json"));
             var ports = NativeResult.Object(layout, "ports");
             var context = NativeResult.Object(result.Output, "context");
-            object board, reported;
-            if (ports == null || !ports.TryGetValue("board", out board) || !(board is int) ||
-                (int)board < 1 || (int)board > 65535 || context == null ||
-                !context.TryGetValue("port", out reported) || !(reported is int) || (int)board != (int)reported)
+            object board = NativeResult.Field(ports, "board");
+            object reported = NativeResult.Field(context, "port");
+            if (!(board is int) || (int)board < 1 || (int)board > 65535 || !board.Equals(reported))
                 throw new ClientError("看板已就绪，但无法确认它的本机端口。请联系部署人员。");
             return (int)board;
         }

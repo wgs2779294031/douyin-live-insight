@@ -38,7 +38,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Union
 
 from file_lock import file_lock
-from llm_client import (LLMClient, LLMRouter, MetricsCallback, canonical_llm_source,
+from llm_client import (LLMClient, LLMRouter, MetricsCallback, canonical_llm_source, provider_settings,
                         source_secret_set, validate_llm_metadata, remember_llm_secrets)
 
 logger = logging.getLogger("llm")
@@ -60,8 +60,8 @@ _LEGACY_DEFAULT_MODEL = "doubao-seed-2-1-turbo-260628"
 _DEFAULT_PROVIDERS: Dict[str, Dict[str, str]] = {
     "doubao": {
         "api_key": "",
-        "base_url": "https://ark.cn-beijing.volces.com/api/v3",
-        "model": "doubao-seed-2-1-turbo-260628",
+        "base_url": _LEGACY_DEFAULT_BASE_URL,
+        "model": _LEGACY_DEFAULT_MODEL,
     },
     "deepseek": {
         "api_key": "",
@@ -69,6 +69,18 @@ _DEFAULT_PROVIDERS: Dict[str, Dict[str, str]] = {
         "model": "deepseek-chat",
     },
 }
+
+
+# Keep the first invalid field and its exact comparison/message stable for old configurations.
+_NUMERIC_RULES = (
+    (("timeout_seconds", "portrait_interval_seconds", "coldline_timeout_seconds", "probe_timeout_seconds"),
+     lambda value: value <= 0, "必须为正整数"),
+    (("coldline_min_interval_seconds",), lambda value: value < 0, "不能为负"),
+    (("coldline_repeat_seconds",), lambda value: value < 0, "不能为负（0=关闭冷场续播）"),
+    (("provider_failover_threshold", "provider_probe_interval_seconds", "provider_fail_count_reset_seconds"),
+     lambda value: value < 1, "必须 >=1"),
+    (("portrait_min_danmaku", "daily_token_budget"), lambda value: value < 0, "不能为负"),
+)
 
 
 @dataclass
@@ -124,71 +136,24 @@ class LLMConfig:
     daily_token_budget: int = 1_000_000
     # 备用 provider 各自的日账（免费额度的 90% 等）。没配的备用不设限
     # （如官方 DeepSeek 按量计费，没有「免费额度百分比」概念）。
-    backup_daily_token_budgets: Dict[str, int] = field(default_factory=lambda: {})
+    backup_daily_token_budgets: Dict[str, int] = field(default_factory=dict)
     # Bound only by the trusted local loader, never accepted from JSON/HTTP.
     _source_path: str = field(default="", init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         # providers 校验与规范化
-        if not isinstance(self.providers, dict) or not self.providers:
-            self.providers = dict(_DEFAULT_PROVIDERS)
-        else:
-            norm: Dict[str, Dict[str, str]] = {}
-            for name, cfg in self.providers.items():
-                if not isinstance(cfg, dict):
-                    continue
-                norm[name] = {
-                    "api_key": str(cfg.get("api_key") or "").strip(),
-                    "base_url": str(cfg.get("base_url") or "").strip(),
-                    "model": str(cfg.get("model") or "").strip(),
-                    "protocol": str(cfg.get("protocol") or "").strip(),
-                }
-            self.providers = norm or dict(_DEFAULT_PROVIDERS)
+        providers = self.providers if isinstance(self.providers, dict) else {}
+        self.providers = {name: provider_settings(cfg) for name, cfg in providers.items()
+                          if isinstance(cfg, dict)} or dict(_DEFAULT_PROVIDERS)
         # active_provider 必须在 providers 中（否则退化到第一个 key）
         if self.active_provider not in self.providers:
             self.active_provider = next(iter(self.providers), "doubao")
         # 数值字段校验
-        if self.timeout_seconds <= 0:
-            raise LLMConfigError(
-                f"timeout_seconds 必须为正整数，当前值={self.timeout_seconds}")
-        if self.portrait_interval_seconds <= 0:
-            raise LLMConfigError(
-                "portrait_interval_seconds 必须为正整数，"
-                f"当前值={self.portrait_interval_seconds}")
-        if self.coldline_timeout_seconds <= 0:
-            raise LLMConfigError(
-                "coldline_timeout_seconds 必须为正整数，"
-                f"当前值={self.coldline_timeout_seconds}")
-        if self.probe_timeout_seconds <= 0:
-            raise LLMConfigError(
-                "probe_timeout_seconds 必须为正整数，"
-                f"当前值={self.probe_timeout_seconds}")
-        if self.coldline_min_interval_seconds < 0:
-            raise LLMConfigError(
-                "coldline_min_interval_seconds 不能为负，"
-                f"当前值={self.coldline_min_interval_seconds}")
-        if self.coldline_repeat_seconds < 0:
-            raise LLMConfigError(
-                "coldline_repeat_seconds 不能为负（0=关闭冷场续播），"
-                f"当前值={self.coldline_repeat_seconds}")
-        if self.provider_failover_threshold < 1:
-            raise LLMConfigError(
-                "provider_failover_threshold 必须 >=1，"
-                f"当前值={self.provider_failover_threshold}")
-        if self.provider_probe_interval_seconds < 1:
-            raise LLMConfigError(
-                "provider_probe_interval_seconds 必须 >=1，"
-                f"当前值={self.provider_probe_interval_seconds}")
-        if self.provider_fail_count_reset_seconds < 1:
-            raise LLMConfigError(
-                "provider_fail_count_reset_seconds 必须 >=1，"
-                f"当前值={self.provider_fail_count_reset_seconds}")
-        if self.portrait_min_danmaku < 0:
-            raise LLMConfigError(
-                f"portrait_min_danmaku 不能为负，当前值={self.portrait_min_danmaku}")
-        if self.daily_token_budget < 0:
-            raise LLMConfigError(
-                f"daily_token_budget 不能为负，当前值={self.daily_token_budget}")
+        for names, invalid, message in _NUMERIC_RULES:
+            for name in names:
+                value = getattr(self, name)
+                if invalid(value):
+                    raise LLMConfigError(f"{name} {message}，当前值={value}")
         if not isinstance(self.backup_daily_token_budgets, dict):
             raise LLMConfigError(
                 "backup_daily_token_budgets 必须是对象（provider 名 → 日预算）")
@@ -201,14 +166,9 @@ class LLMConfig:
     @property
     def is_active(self) -> bool:
         """该配置快照的默认许可与 key 状态；不代表实时总控或 worker 存活。"""
-        if not self.enabled:
+        if not self.enabled or not self.providers:
             return False
-        if not self.providers:
-            return False
-        return any(
-            bool(str(p.get("api_key") or "").strip())
-            for p in self.providers.values()
-        )
+        return any(str(p.get("api_key") or "").strip() for p in self.providers.values())
 
     def build_router(self,
                      on_metrics: Optional[MetricsCallback] = None,
@@ -262,27 +222,33 @@ class LLMConfig:
         if not isinstance(raw, dict):
             raw = {}
         # 兼容旧平铺结构（v1）：api_key/base_url/model 直接在 llm 节下
-        is_legacy_flat = any(
-            k in raw for k in ("api_key", "base_url", "model")
-        ) and "providers" not in raw
+        legacy_defaults = {"api_key": "", "base_url": _LEGACY_DEFAULT_BASE_URL,
+                           "model": _LEGACY_DEFAULT_MODEL}
+        is_legacy_flat = "providers" not in raw and any(key in raw for key in legacy_defaults)
         if is_legacy_flat:
             logger.warning(
                 "检测到 v1 平铺 llm 配置（api_key/base_url/model 直接在 llm 节下），"
                 "自动迁移为 providers.doubao；请尽快更新 config.json 为 providers 嵌套结构"
             )
-            legacy_provider = {
-                "api_key": str(raw.get("api_key", "")),
-                "base_url": str(raw.get("base_url", _LEGACY_DEFAULT_BASE_URL)),
-                "model": str(raw.get("model", _LEGACY_DEFAULT_MODEL)),
-            }
-            raw = {k: v for k, v in raw.items()
-                   if k not in ("api_key", "base_url", "model")}
+            legacy_provider = {key: str(raw.get(key, default))
+                               for key, default in legacy_defaults.items()}
+            raw = {k: v for k, v in raw.items() if k not in legacy_defaults}
             raw["providers"] = {"doubao": legacy_provider}
             raw.setdefault("active_provider", "doubao")
         known = {k: v for k, v in raw.items()
                  if k in cls.__dataclass_fields__ and cls.__dataclass_fields__[k].init
                  and not k.startswith("_")}
         return cls(**known)
+
+    @classmethod
+    def from_source_section(cls, section, secrets, identities=()):
+        """Record legacy secrets before normalizing and checking public metadata."""
+        remember_llm_secrets(section, secrets)
+        cfg = cls.from_dict(section)
+        if validate_llm_metadata(cfg.providers, cfg.active_provider,
+                                 known_secrets=secrets, identities=identities):
+            return cfg
+        return None
 
 
 def load_llm_config(path: str = DEFAULT_CONFIG_PATH) -> LLMConfig:
@@ -309,10 +275,8 @@ def load_llm_config(path: str = DEFAULT_CONFIG_PATH) -> LLMConfig:
         logger.warning("config.json 的 llm 节不是对象，LLM 层按关闭处理")
         return bound(LLMConfig())
     try:
-        remember_llm_secrets(section, source_secret_set(path))
-        cfg = LLMConfig.from_dict(section)
-        if not validate_llm_metadata(cfg.providers, cfg.active_provider,
-                                     known_secrets=source_secret_set(path)):
+        cfg = LLMConfig.from_source_section(section, source_secret_set(path))
+        if cfg is None:
             logger.warning("LLM 配置元数据含凭据，按关闭处理")
             return bound(LLMConfig())
         return bound(cfg)
@@ -338,6 +302,10 @@ _SCRUB_KEYS = {"user_id"}
 def _strip_fence(text: str) -> str:
     m = _FENCE_RE.match(text)
     return m.group(1).strip() if m else text.strip()
+
+
+def _clean_numbered_line(value):
+    return _INDEX_PREFIX_RE.sub("", str(value)).strip().strip("\"'“”‘’")
 
 
 def _loads_json(text: str) -> Optional[Any]:
@@ -370,17 +338,15 @@ def _as_str_list(value: Any, limit: int) -> List[str]:
     """安全转字符串列表：非 list 返空，元素 str() 化后去空白、去重保序、限量。"""
     if not isinstance(value, list):
         return []
-    out: List[str] = []
-    seen = set()
+    unique = {}
     for item in value:
         text = str(item).strip()
-        if not text or text in seen:
+        if not text:
             continue
-        seen.add(text)
-        out.append(text)
-        if len(out) >= limit:
+        unique[text] = None
+        if len(unique) >= limit:
             break
-    return out
+    return list(unique)
 
 
 def _as_question_topics(value: Any, limit: int) -> List[Dict[str, Any]]:
@@ -601,15 +567,10 @@ def load_products(path: str) -> List[Dict[str, Any]]:
         return []
 
     # 兼容顶层对象 {"products": [...]} 或顶层数组 [...]
-    if isinstance(data, dict):
-        products_raw = data.get("products")
-        if not isinstance(products_raw, list):
-            logger.warning("商品文件顶层对象缺少 products 数组: %s", path)
-            return []
-    elif isinstance(data, list):
-        products_raw = data
-    else:
-        logger.warning("商品文件顶层既不是对象也不是数组: %s", path)
+    products_raw = data.get("products") if isinstance(data, dict) else data
+    if not isinstance(products_raw, list):
+        logger.warning("商品文件顶层对象缺少 products 数组: %s" if isinstance(data, dict)
+                       else "商品文件顶层既不是对象也不是数组: %s", path)
         return []
 
     out: List[Dict[str, Any]] = []
@@ -619,38 +580,18 @@ def load_products(path: str) -> List[Dict[str, Any]]:
         name = item.get("name")
         if not isinstance(name, str) or not name.strip():
             continue
-        name = name.strip()
-
         # product_id: 缺失时用 1 起始序号
         product_id = item.get("product_id")
-        if product_id is None or product_id == "":
-            product_id = str(idx + 1)
-        else:
-            product_id = str(product_id)
-
-        category = item.get("category")
-        category = str(category) if category is not None else ""
-
-        desc = item.get("desc")
-        desc = str(desc) if desc is not None else ""
-
-        price = item.get("price")
+        tags = item.get("tags")
         # price: 数字或数字字符串保留原样，其他值原样透传
         # 这里不做强制类型转换，直接保留原值
-
-        tags = item.get("tags")
-        if isinstance(tags, list):
-            tags = [str(t) for t in tags]
-        else:
-            tags = []
-
         out.append({
-            "product_id": product_id,
-            "name": name,
-            "category": category,
-            "price": price,
-            "tags": tags,
-            "desc": desc,
+            "product_id": str(idx + 1 if product_id in (None, "") else product_id),
+            "name": name.strip(),
+            "category": "" if item.get("category") is None else str(item["category"]),
+            "price": item.get("price"),
+            "tags": [str(t) for t in tags] if isinstance(tags, list) else [],
+            "desc": "" if item.get("desc") is None else str(item["desc"]),
         })
 
     return out
@@ -678,21 +619,14 @@ def load_anchor_profile(profile_dir: str,
     if not room_tag and not room_id:
         return None, "room_tag 与 room_id 都为空"
 
-    candidates = []
-    if room_tag:
-        candidates.append(os.path.join(profile_dir, "%s.json" % room_tag))
-    if room_id:
-        candidates.append(os.path.join(profile_dir, "%s.json" % room_id))
-
+    candidates = (os.path.join(profile_dir, "%s.json" % key)
+                  for key in (room_tag, room_id, "default") if key)
     path = next((p for p in candidates if os.path.exists(p)), None)
     if path is None:
-        default_path = os.path.join(profile_dir, "default.json")
-        if not os.path.exists(default_path):
-            # 目录在、只是这一路没配人设 → 正常（8 路里本来就可能只有几路有）
-            if os.path.isdir(profile_dir):
-                return None, None
-            return None, "人设目录不存在：%s" % profile_dir
-        path = default_path
+        # 目录在、只是这一路没配人设 → 正常（8 路里本来就可能只有几路有）
+        if os.path.isdir(profile_dir):
+            return None, None
+        return None, "人设目录不存在：%s" % profile_dir
     try:
         with open(path, "r", encoding="utf-8") as f:
             data = json.load(f)
@@ -701,28 +635,14 @@ def load_anchor_profile(profile_dir: str,
     if not isinstance(data, dict):
         return None, f"人设 JSON 不是对象: {path}"
 
-    def _str_list(value: Any) -> List[str]:
-        if not isinstance(value, list):
-            return []
-        out = []
-        for item in value:
-            text = str(item).strip()
-            if text and text not in out:
-                out.append(text)
-        return out
-
-    profile = {
-        "name": str(data.get("name") or "").strip(),
-        "category": str(data.get("category") or "").strip(),
-        "style": str(data.get("style") or "").strip(),
-        "catchphrases": _str_list(data.get("catchphrases")),
-        "fan_call": str(data.get("fan_call") or "").strip(),
-        "audience": str(data.get("audience") or "").strip(),
-        "interaction_preference": _str_list(data.get("interaction_preference")),
-        "forbidden_topics": _str_list(data.get("forbidden_topics")),
-    }
-    if not (profile["name"] or profile["category"] or profile["style"]
-            or profile["catchphrases"]):
+    profile = {}
+    for key in _INJECT_FIELD_ORDER:
+        value = data.get(key)
+        if key in ("catchphrases", "interaction_preference", "forbidden_topics"):
+            profile[key] = _as_str_list(value, len(value)) if isinstance(value, list) else []
+        else:
+            profile[key] = str(value or "").strip()
+    if _is_empty_profile(profile):
         return None, None  # 全空字段 = 等同无人设
     return profile, None
 
@@ -755,7 +675,7 @@ def _trim_profile(profile: Dict[str, Any],
     trimmed_fields: List[str] = []
     kept: Dict[str, Any] = {}
     total = 0
-    for field in _INJECT_FIELD_ORDER:
+    for index, field in enumerate(_INJECT_FIELD_ORDER):
         value = profile.get(field)
         if field == "catchphrases" and isinstance(value, list) and len(value) > 3:
             value = value[:3]
@@ -778,24 +698,14 @@ def _trim_profile(profile: Dict[str, Any],
                     break
             if trunc:
                 kept[field] = trunc
-            trimmed_fields.append(field)
         else:
-            overhead = _field_json_len(field, "")
-            avail = budget - overhead
+            avail = budget - _field_json_len(field, "")
             if avail >= 2:
-                trunc_text = str(value)[:avail]
-                kept[field] = trunc_text
-            trimmed_fields.append(field)
+                kept[field] = str(value)[:avail]
+        trimmed_fields.append(field)
+        # 记录因超限被整段放弃的字段（在被截断字段之后）
+        trimmed_fields.extend(key for key in _INJECT_FIELD_ORDER[index + 1:] if profile.get(key))
         break  # 更低优先级字段全部放弃
-    # 记录因超限被整段放弃的字段（在被截断字段之后）
-    stopped = False
-    for field in _INJECT_FIELD_ORDER:
-        if field in kept or field in trimmed_fields:
-            if field in trimmed_fields:
-                stopped = True
-            continue
-        if stopped and profile.get(field):
-            trimmed_fields.append(field)
     return kept, trimmed_fields
 
 
@@ -870,21 +780,20 @@ def _build_coldline_system(profile: Dict[str, Any]) -> str:
     :param profile: 裁剪后的注入用人设（_trim_profile 产物）
     """
     desc = []
-    if profile.get("category"):
-        desc.append(f"主播是{profile['category']}主播")
-    if profile.get("style"):
-        desc.append(f"风格{profile['style']}")
-    if profile.get("catchphrases"):
-        desc.append("口头禅："
-                    + json.dumps(profile["catchphrases"], ensure_ascii=False))
-    if profile.get("fan_call"):
-        desc.append(f"对粉丝的称呼是\"{profile['fan_call']}\"")
-    if profile.get("audience"):
-        desc.append(f"受众主要是{profile['audience']}")
-    if profile.get("interaction_preference"):
-        desc.append("偏好的互动方式："
-                    + json.dumps(profile["interaction_preference"],
-                                 ensure_ascii=False))
+    for key, template in (
+        ("category", "主播是{}主播"),
+        ("style", "风格{}"),
+        ("catchphrases", "口头禅：{}"),
+        ("fan_call", '对粉丝的称呼是"{}"'),
+        ("audience", "受众主要是{}"),
+        ("interaction_preference", "偏好的互动方式：{}"),
+    ):
+        value = profile.get(key)
+        if not value:
+            continue
+        if key in ("catchphrases", "interaction_preference"):
+            value = json.dumps(value, ensure_ascii=False)
+        desc.append(template.format(value))
     head = f"你是主播\"{profile.get('name') or ''}\"的直播间救场助手。"
     if desc:
         head += "，".join(desc) + "。"
@@ -1036,19 +945,12 @@ class PortraitService:
         al = al if isinstance(al, dict) else {}
 
         # 情感比例：clamp 后归一化，保证三项之和为 1；全 0 时按完全中性处理
-        pos = _to_ratio((data.get("sentiment") or {}).get("positive")
-                        if isinstance(data.get("sentiment"), dict) else 0)
-        neu = _to_ratio((data.get("sentiment") or {}).get("neutral")
-                        if isinstance(data.get("sentiment"), dict) else 0)
-        neg = _to_ratio((data.get("sentiment") or {}).get("negative")
-                        if isinstance(data.get("sentiment"), dict) else 0)
-        total = pos + neu + neg
+        raw = data.get("sentiment")
+        raw = raw if isinstance(raw, dict) else {}
+        ratios = {key: _to_ratio(raw.get(key)) for key in ("positive", "neutral", "negative")}
+        total = ratios["positive"] + ratios["neutral"] + ratios["negative"]
         if total > 0:
-            sentiment = {
-                "positive": round(pos / total, 3),
-                "neutral": round(neu / total, 3),
-                "negative": round(neg / total, 3),
-            }
+            sentiment = {key: round(value / total, 3) for key, value in ratios.items()}
             # 修正 round 后的舍入误差，挂到 neutral 上
             drift = round(1 - sum(sentiment.values()), 3)
             sentiment["neutral"] = round(sentiment["neutral"] + drift, 3)
@@ -1065,11 +967,8 @@ class PortraitService:
                 "level": level,
                 "keywords": _as_str_list(ci.get("keywords"), 10),
             },
-            "activity_layers": {
-                "high": _as_str_list(al.get("high"), 10),
-                "mid": _as_str_list(al.get("mid"), 10),
-                "low": _as_str_list(al.get("low"), 10),
-            },
+            "activity_layers": {key: _as_str_list(al.get(key), 10)
+                                for key in ("high", "mid", "low")},
             "sentiment": sentiment,
             "suggestions": _as_str_list(data.get("suggestions"), 5),
         }
@@ -1100,10 +999,8 @@ class ColdlineService:
                  profile: Optional[Dict[str, Any]] = None,
                  latest_portrait: Optional[Dict[str, Any]] = None,
                  ) -> "tuple[List[str], Dict[str, Any]]":
-        empty_stats = {"anchor_used": False, "anchor_name": "",
-                       "catchphrase_hit_count": 0,
-                       "forbidden_filtered_count": 0}
-        if _is_empty_profile(profile):
+        unprofiled = _is_empty_profile(profile)
+        if unprofiled:
             # v2.2 原样路径。**2026-10-25 起这里不再是逐字符一致**：原先 user 里
             # 只有 cold_event + recent_topics，模型只能靠 top_words 编"扣1/点关注"，
             # 而画像里明明有"观众在问色弱能不能报电子信息"这种可直接接话的素材
@@ -1113,29 +1010,23 @@ class ColdlineService:
                 "cold_event": cold_event,
                 "recent_topics": recent_topics,
             }, ensure_ascii=False) + _portrait_block(latest_portrait)
-            raw = self.client.chat(
-                COLDLINE_SYSTEM, user, temperature=0.8,
-                timeout_override=self.timeout_seconds, purpose="realtime",
-            )
-            if raw is None:
-                return [], dict(empty_stats)
-            return self._parse_lines(raw), dict(empty_stats)
-
-        # ---- 有人设路径 ----
-        inject, _ = _trim_profile(profile)
-        system = _build_coldline_system(inject)
-        user = _build_coldline_user(cold_event, recent_topics, latest_portrait)
+            system = COLDLINE_SYSTEM
+        else:
+            # ---- 有人设路径 ----
+            inject, _ = _trim_profile(profile)
+            system = _build_coldline_system(inject)
+            user = _build_coldline_user(cold_event, recent_topics, latest_portrait)
         raw = self.client.chat(
             system, user, temperature=0.8,
             timeout_override=self.timeout_seconds, purpose="realtime",
         )
         lines = self._parse_lines(raw) if raw else []
+        if unprofiled:
+            return lines, {"anchor_used": False, "anchor_name": "",
+                           "catchphrase_hit_count": 0, "forbidden_filtered_count": 0}
         # 禁区硬过滤（用完整版 forbidden_topics，不依赖注入裁剪结果）
         forbidden = [kw for kw in (profile.get("forbidden_topics") or []) if kw]
-        filtered_count = 0
-        if forbidden:
-            before = len(lines)
-            lines, filtered_count = _filter_forbidden(lines, forbidden)
+        lines, filtered_count = _filter_forbidden(lines, forbidden)
         # 口头禅校验（软约束：不丢弃，只统计；用完整版 catchphrases/fan_call）
         hits = _check_catchphrase(
             lines,
@@ -1161,7 +1052,7 @@ class ColdlineService:
             # 兜底：模型没给 JSON 数组，按行/分号拆裸文本
             candidates = _LINE_SPLIT_RE.split(_strip_fence(raw))
         for item in candidates:
-            text = _INDEX_PREFIX_RE.sub("", str(item)).strip().strip("\"'“”‘’")
+            text = _clean_numbered_line(item)
             if not text:
                 continue
             lines.append(_clamp_line(text))
@@ -1208,13 +1099,8 @@ class RecommendService:
         if not isinstance(parsed, list):
             logger.warning("[推荐] 模型返回无法解析为 JSON 数组，本次跳过")
             return []
-        reasons: List[str] = []
-        for i in range(len(product_list)):
-            reason = ""
-            if i < len(parsed):
-                reason = _INDEX_PREFIX_RE.sub("", str(parsed[i])).strip().strip("\"'“”‘’")
-            reasons.append(reason[:40])
-        return reasons
+        return [_clean_numbered_line(parsed[i])[:40] if i < len(parsed) else ""
+                for i in range(len(product_list))]
 
 
 # ================================================================ 落盘
@@ -1438,28 +1324,28 @@ def run_llm_worker(q: "queue.Queue", cfg: LLMConfig,
     router = cfg.build_router(on_metrics=_on_metrics, tag=room_tag, automatic=True,
                              control_epoch=control_epoch, stop_event=stop_event,
                              control_data_dir=output_dir, request_guard=request_guard)
-    def close_resource(resource, label, optional=False):
-        if resource is None:
-            return True
-        try:
-            close = getattr(resource, "close", None)
-            if optional and not callable(close):
-                return True  # Trusted legacy in-memory router compatibility.
-            close()
-        except Exception:
-            logger.error("LLM worker 资源清理失败（%s）", label)
-            return False
-        return True
 
-    def close_router():
-        return close_resource(router, "router", optional=True)
+    def close_resources(writers):
+        success = True
+        for label, resource in [*writers.items(), ("metrics", metrics_writer), ("router", router)]:
+            if resource is None:
+                continue
+            try:
+                close = getattr(resource, "close", None)
+                if label == "router" and not callable(close):
+                    continue  # Trusted legacy in-memory router compatibility.
+                close()
+            except Exception:
+                logger.error("LLM worker 资源清理失败（%s）", label)
+                success = False
+        return success
+
     if router is None or not router.is_available:
         logger.error(
             "LLM worker 启动失败：无可用 provider（请检查 config.json 的 "
             "llm.providers 是否填了 api_key）"
         )
-        close_resource(metrics_writer, "metrics")
-        close_router()
+        close_resources({})
         notify_final("error")
         return
 
@@ -1475,6 +1361,10 @@ def run_llm_worker(q: "queue.Queue", cfg: LLMConfig,
         "coldline": DailyJsonlWriter(output_dir, "coldline"),
         "recommend": DailyJsonlWriter(output_dir, "recommend"),
     }
+
+    def write_result(kind, **fields):
+        writers[kind].write({"ts": int(time.time()), "room_id": room_id, **fields})
+
     last_snapshot: Optional[Dict[str, Any]] = None
     last_portrait: Optional[Dict[str, Any]] = None
     # 冷场台词防抖：上次成功产出台词的处理时刻；<coldline_min_interval_seconds 跳过
@@ -1517,13 +1407,11 @@ def run_llm_worker(q: "queue.Queue", cfg: LLMConfig,
             logger.warning("[人设] 加载失败（本场不再重试）: %s", err)
             anchor_failed_room = key
             return None
-        loaded_room = key
+        loaded_room, loaded_profile = key, profile
         if profile is None:
             # 没配/config 空模板等全空字段：等同无人设（正常路径，不打 WARNING）
             logger.info("[人设] tag=%s 未配置人设卡，按无人设模式运行", key)
-            loaded_profile = None
         else:
-            loaded_profile = profile
             # 注入长度预检：超 300 中文字符时 WARNING 记录被裁字段
             _, trimmed_fields = _trim_profile(profile)
             if trimmed_fields:
@@ -1571,12 +1459,7 @@ def run_llm_worker(q: "queue.Queue", cfg: LLMConfig,
             logger.warning("[画像] 本次画像生成失败或 API 降级，跳过落盘")
             return
         last_portrait = portrait
-        writers["portrait"].write({
-            "ts": int(time.time()),
-            "room_id": room_id,
-            "room_tag": room_tag,
-            "portrait": portrait,
-        })
+        write_result("portrait", room_tag=room_tag, portrait=portrait)
         logger.info(
             "[画像] 已产出并落盘：兴趣=%s 消费意向=%s 情感=%s 建议=%s条",
             "/".join(portrait["interest_topics"][:5]) or "(无)",
@@ -1592,11 +1475,7 @@ def run_llm_worker(q: "queue.Queue", cfg: LLMConfig,
                 if reason
             ]
             if items:
-                writers["recommend"].write({
-                    "ts": int(time.time()),
-                    "room_id": room_id,
-                    "items": items,
-                })
+                write_result("recommend", items=items)
                 logger.info("[推荐] 已产出 %s 条商品推荐理由并落盘", len(items))
 
     def _produce_coldline(event: Dict[str, Any], event_name: str) -> None:
@@ -1622,35 +1501,21 @@ def run_llm_worker(q: "queue.Queue", cfg: LLMConfig,
         anchor_used = bool(stats["anchor_used"])
         # 口头禅连续零命中降级：仅 anchor_used=true 轮次计数
         if anchor_used:
-            if stats["catchphrase_hit_count"] > 0:
-                consecutive_zero_hits = 0
-            else:
-                consecutive_zero_hits += 1
-                if consecutive_zero_hits >= 5:
-                    session_anchor_disabled = True
-                    logger.warning(
-                        "[人设] 连续 %s 轮口头禅零命中，本场剩余时间不再注入人设"
-                        "（可能是口头禅过于特殊导致 LLM 难以命中，"
-                        "建议运营调整人设卡）", consecutive_zero_hits)
-        writers["coldline"].write({
-            "ts": int(time.time()),
-            "room_id": room_id,
-            # room_tag 是复盘页唯一可靠的归属键：danmu/stats 落的是平台房间号
-            # （如 7700495043394439936），coldline 落的是 web_rid（如 277671499254），
-            # 两者不相等 → 复盘页按 room_id 过滤冷场会永远是 0（2026-10-25 定位）。
-            "room_tag": room_tag,
-            "event": event_name,
-            "lines": lines,
-            "anchor_used": anchor_used,
-            "anchor_name": stats["anchor_name"],
-            "catchphrase_hit_count": stats["catchphrase_hit_count"],
-            "forbidden_filtered_count": stats["forbidden_filtered_count"],
-        })
+            consecutive_zero_hits = 0 if stats["catchphrase_hit_count"] > 0 else consecutive_zero_hits + 1
+            if consecutive_zero_hits >= 5:
+                session_anchor_disabled = True
+                logger.warning(
+                    "[人设] 连续 %s 轮口头禅零命中，本场剩余时间不再注入人设"
+                    "（可能是口头禅过于特殊导致 LLM 难以命中，"
+                    "建议运营调整人设卡）", consecutive_zero_hits)
+        counts = {key: stats[key] for key in ("catchphrase_hit_count", "forbidden_filtered_count")}
+        # room_tag 是复盘页唯一可靠的归属键：danmu/stats 落的是平台房间号
+        # （如 7700495043394439936），coldline 落的是 web_rid（如 277671499254），
+        # 两者不相等 → 复盘页按 room_id 过滤冷场会永远是 0（2026-10-25 定位）。
+        write_result("coldline", room_tag=room_tag, event=event_name, lines=lines,
+                     anchor_used=anchor_used, anchor_name=stats["anchor_name"], **counts)
         # metrics 冷场行附加人设计数（论文"人设注入有效性"量化数据源）
-        _flush_metrics({
-            "catchphrase_hit_count": stats["catchphrase_hit_count"],
-            "forbidden_filtered_count": stats["forbidden_filtered_count"],
-        })
+        _flush_metrics(counts)
         if lines:
             # 仅成功产出才更新 last_coldline_ts（防抖只锁成功产出，
             # 降级时下次冷场事件可立即重试）
@@ -1746,14 +1611,7 @@ def run_llm_worker(q: "queue.Queue", cfg: LLMConfig,
             except Exception as e:
                 logger.warning("处理 LLM 消息异常，已跳过: %s", e)
     finally:
-        cleanup_failed = False
-        for name, writer in writers.items():
-            if not close_resource(writer, name):
-                cleanup_failed = True
-        if not close_resource(metrics_writer, "metrics"):
-            cleanup_failed = True
-        if not close_router():
-            cleanup_failed = True
+        cleanup_failed = not close_resources(writers)
         notification_ok = False
         try:
             notification_ok = notify_final("error" if cleanup_failed else "stopped")

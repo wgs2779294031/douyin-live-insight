@@ -7,7 +7,6 @@ import json
 import os
 from pathlib import Path
 import subprocess
-import sys
 import zipfile
 
 from bundle_inputs import (PackagingError, ValidatedBundle, digest_file, disjoint,
@@ -39,13 +38,9 @@ def build(bundle, bundle_sha256, output_dir, *, compiler=None, run_harness=False
     backend = raw_sources["ClientBackend.cs"].decode("utf-8-sig")
     require(backend.count(MANIFEST_TOKEN) == backend.count(SETUP_TOKEN) == 1, "binding_template_invalid")
     with ValidatedBundle(bundle_path, bundle_sha256) as archive:
-        manifest_sha, setup_sha = archive.manifest_sha256, archive.setup_sha256
-        manifest_version, manifest_channel = archive.manifest["version"], archive.manifest["channel"]
-    bound = backend.replace(MANIFEST_TOKEN, manifest_sha).replace(SETUP_TOKEN, setup_sha).encode("utf-8")
-    receipt = {"schema": 1, "kind": "desktop_client_build", "ok": False,
-               "bundle_sha256": bundle_sha256, "bundle_manifest_sha256": manifest_sha,
-               "setup_sha256": setup_sha, "bundle_version": manifest_version,
-               "bundle_channel": manifest_channel,
+        binding = archive.binding()
+    bound = backend.replace(MANIFEST_TOKEN, binding["bundle_manifest_sha256"]).replace(SETUP_TOKEN, binding["setup_sha256"]).encode("utf-8")
+    receipt = {"schema": 1, "kind": "desktop_client_build", "ok": False, **binding,
                "compiler": {"name": compiler.name, "sha256": digest_file(compiler, allow_hardlinks=True)},
                "sources": {name: {"template_sha256": hashlib.sha256(raw).hexdigest()}
                            for name, raw in raw_sources.items()},

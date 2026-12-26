@@ -2,18 +2,30 @@
 from contextlib import contextmanager, ExitStack
 import ctypes
 import hashlib
-import json
 import math
 import os
 from pathlib import Path, PurePosixPath
+import re
 import stat
+import uuid
 
-from scripts import audio_cleanup, audio_segments as audio
+from scripts import audio_cleanup, audio_segments as audio, record_io
+from scripts.record_io import json_bytes
 
 CHUNK_BYTES = 65536
 MAX_LINE_BYTES = 131072
 MAX_FILE_BYTES = 32 * 1024 * 1024
 MAX_MANIFEST_BYTES = 2 * 1024 * 1024
+VERSION = re.compile(r"v_[0-9a-f]{32}\Z")
+FRESHNESS = "snapshot_at_build_raw_not_rechecked"
+REDACTION = {
+    "canonical": {"policy": "none", "applied": False},
+    "shared": {"policy": "legacy_url_email_phone", "actual_replacements": None, "original_row": None},
+}
+TIME_BASIS = {"canonical": "writer_wall_clock_plus_offset", "shared": "stored_record_timestamp_unverified"}
+VIEW_FORMATS = {"canonical": "canonical_records", "shared": "shared_projection"}
+COUNTS = ("canonical_records", "segment_associations", "current_success", "no_speech", "audio_cleaned",
+          "projection_pending", "incomplete", "failed", "legacy_unknown", "bad_intent", "blocked", "shared_records")
 
 
 class MaterialError(ValueError):
@@ -22,8 +34,34 @@ class MaterialError(ValueError):
         super().__init__(reason)
 
 
+def finite(value):
+    try:
+        return type(value) in (int, float) and math.isfinite(value)
+    except OverflowError:
+        return False
+
+
+def timestamp(value):
+    return value if finite(value) and value > 0 else None
+
+
+def version(value):
+    return value if isinstance(value, str) and VERSION.fullmatch(value) else None
+
+
+def valid_uuid(value):
+    try:
+        return isinstance(value, str) and len(value) == 36 and str(uuid.UUID(value)) == value
+    except ValueError:
+        return False
+
+
+def valid_lookup(request_id, service_id):
+    return (request_id is None and service_id is None) or (valid_uuid(request_id) and valid_uuid(service_id))
+
+
 def encode(value):
-    return (json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n").encode("utf-8")
+    return json_bytes(value) + b"\n"
 
 
 def seal(value):
@@ -155,20 +193,9 @@ def open_file(base, name, expected=None):
         raise MaterialError("material_unavailable") from None
 
 
-def _unique(pairs):
-    value = {}
-    for key, item in pairs:
-        if key in value:
-            raise MaterialError("material_record_invalid")
-        value[key] = item
-    return value
-
-
 def decode(raw):
-    def invalid(_value):
-        raise MaterialError("material_record_invalid")
     try:
-        return json.loads(raw.decode("utf-8"), object_pairs_hook=_unique, parse_constant=invalid)
+        return record_io.decode(raw.decode("utf-8"), MaterialError("material_record_invalid"))
     except (UnicodeError, ValueError) as error:
         raise MaterialError("material_record_invalid") from error
 

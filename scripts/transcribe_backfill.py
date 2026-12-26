@@ -38,6 +38,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from contextlib import suppress
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -72,10 +73,8 @@ def _fix_stdio() -> None:
     个别符号退化成 `?`；重定向到 utf-8 文件时行为不变。
     """
     for stream in (sys.stdout, sys.stderr):
-        try:
+        with suppress(AttributeError, ValueError, OSError):
             stream.reconfigure(errors="replace")   # type: ignore[attr-defined]
-        except (AttributeError, ValueError, OSError):
-            pass
 
 
 def _tee_log(path: Path) -> None:
@@ -97,18 +96,14 @@ def _tee_log(path: Path) -> None:
 
         def write(self, s: str) -> int:
             for st in self.streams:
-                try:
+                with suppress(Exception):
                     st.write(s)
-                except Exception:
-                    pass
             return len(s)
 
         def flush(self) -> None:
             for st in self.streams:
-                try:
+                with suppress(Exception):
                     st.flush()
-                except Exception:
-                    pass
 
         def isatty(self) -> bool:
             return False
@@ -179,16 +174,12 @@ def list_audio_dirs(tag: Optional[str] = None, date: Optional[str] = None) -> Li
             continue
         # audio_<tag>_<YYYY-MM-DD>
         try:
-            ddate = d.name[-10:]
+            dtag, ddate = dir_tag_date(d)
             datetime.strptime(ddate, "%Y-%m-%d")
         except Exception:
             continue
-        dtag = d.name[len("audio_"):-11]
-        if tag and dtag != tag:
-            continue
-        if date and ddate != date:
-            continue
-        out.append(d)
+        if (not tag or dtag == tag) and (not date or ddate == date):
+            out.append(d)
     return out
 
 
@@ -257,16 +248,15 @@ def load_model(model_arg: str, device: str = "cpu", compute_type: str = "int8", 
     local_source = ""
     if model_arg == "auto":
         if "WB_ASR_MODEL" in os.environ:
-            local_source = "WB_ASR_MODEL"
-            path = _local_model_directory(os.environ[local_source].strip(), local_source)
+            path, local_source = os.environ["WB_ASR_MODEL"].strip(), "WB_ASR_MODEL"
         elif CUSTOMER:
-            local_source = "customer local model"
-            path = _local_model_directory(str(LOCAL_MODEL), local_source)
+            path, local_source = str(LOCAL_MODEL), "customer local model"
         else:
             path = str(LOCAL_MODEL) if LOCAL_MODEL.exists() else "small"
     elif _is_explicit_local_model(model_arg):
         local_source = "--model"
-        path = _local_model_directory(model_arg, local_source)
+    if local_source:
+        path = _local_model_directory(path, local_source)
     from faster_whisper import WhisperModel
     log("加载模型 %s（%s/%s）…" % (path, device, compute_type))
     t0 = time.time()
@@ -304,11 +294,9 @@ def decode_audio_16k_mono(path: Path):
         for frame in container.decode(stream):
             for out in res.resample(frame):
                 pcm_parts.append(out.to_ndarray().reshape(-1))
-        try:
+        with suppress(Exception):
             for out in res.resample(None):
                 pcm_parts.append(out.to_ndarray().reshape(-1))
-        except Exception:
-            pass
     if not pcm_parts:
         raise RuntimeError("解不出音频帧")
     pcm = np.concatenate(pcm_parts)
@@ -430,6 +418,13 @@ def transcribe_dir(model, d: Path, ffmpeg: Optional[str], force: bool, model_nam
         lock.release()
 
 
+def _print_status(item, directory=None):
+    """The read-only commands share one public row and one completion rule."""
+    row = {key: value for key, value in item.items() if key != "closed"}
+    print(json.dumps(row if directory is None else dict(directory=directory, **row), ensure_ascii=False))
+    return bool(item.get("result_committed") and item.get("projection_ready") and item.get("current_result"))
+
+
 def verify_speech(tag: Optional[str], date: Optional[str]) -> int:
     """Read-only source/result/projection verification, never format-only success."""
     ok, known = True, set()
@@ -437,11 +432,9 @@ def verify_speech(tag: Optional[str], date: Optional[str]) -> int:
         folder_tag, folder_date = dir_tag_date(folder)
         known.add("speech_%s_%s.jsonl" % (folder_tag, folder_date))
         try:
-            status = _directory_status(folder)
-            for item in status:
-                print(json.dumps({key: value for key, value in item.items() if key != "closed"}, ensure_ascii=False))
-                ok = ok and bool(item.get("result_committed") and item.get("projection_ready")
-                                 and item.get("current_result"))
+            for item in _directory_status(folder):
+                if not _print_status(item):
+                    ok = False
         except (OSError, ValueError, durable.ResultError) as error:
             print("来源/结果无法验证：%s" % error)
             ok = False
@@ -484,9 +477,7 @@ def main() -> int:
                 log("无法列出来源/结果状态（材料保留）：%s" % exc)
                 return 1
             for item in status:
-                print(json.dumps(dict(directory=d.name, **{key: value for key, value in item.items() if key != "closed"}), ensure_ascii=False))
-                total_pending += not bool(item.get("result_committed") and item.get("projection_ready")
-                                          and item.get("current_result"))
+                total_pending += not _print_status(item, directory=d.name)
         print("未确认完成合计 %d 片（含来源未知/投影待恢复；不自动派发）" % total_pending)
         return 0
 

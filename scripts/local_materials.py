@@ -1,7 +1,6 @@
 """Explicit customer-local material publication and read-only query facade."""
 from contextlib import contextmanager, ExitStack
 import hashlib
-import math
 import os
 from pathlib import Path
 import re
@@ -12,30 +11,85 @@ from types import SimpleNamespace
 
 from scripts import audio_cleanup, audio_segments as audio
 from scripts import material_common as common
+from scripts.local_context import CONTEXT_PATHS, valid_instance
 
 MaterialError = common.MaterialError
-_VERSION = re.compile(r"v_[0-9a-f]{32}\Z")
+_VERSION = common.VERSION
 _HEX = re.compile(r"[0-9a-f]{64}\Z")
 MAX_TREE_ENTRIES = 16384
 MAX_GC_BYTES = 2 * 1024 * 1024 * 1024
-_ERRORS = {"", "material_build_failed", "material_gc_blocked", "material_publish_unconfirmed",
+REFRESH_ERRORS = {"", "material_build_failed", "material_gc_blocked", "material_publish_unconfirmed",
     "material_capacity", "material_scope_changed", "material_path_unconfirmed", "material_changed",
     "material_file_unconfirmed", "material_unavailable", "material_line_too_large", "material_truncated_line",
     "material_record_invalid", "material_checksum_mismatch", "shared_projection_failed", "evidence_unconfirmed", "material_gc_pending"}
 
 
-def _stamp(value):
+CORRUPT_ERRORS = {"material_record_invalid", "material_checksum_mismatch", "material_pointer_invalid",
+    "material_version_invalid", "material_owner_unconfirmed", "material_file_unconfirmed",
+    "material_line_too_large", "material_truncated_line", "material_corrupt"}
+
+
+def _bounded_hash(base, name, limit):
+    digest = hashlib.sha256()
+    with common.open_file(base, name) as stream:
+        size = common.identity(stream.fileno())["size"]
+        if size > limit:
+            raise MaterialError("material_capacity")
+        while raw := stream.read(common.CHUNK_BYTES):
+            digest.update(raw)
+    return digest.hexdigest(), size
+
+
+def is_ready(store, *, check_scope=False):
+    if store is None:
+        raise MaterialError("materials_unavailable")
     try:
-        return type(value) in (int, float) and math.isfinite(value) and value > 0
-    except OverflowError:
+        info = store.root.lstat()
+    except FileNotFoundError:
+        store._scope()  # Stat-only DATA binding; no discovery or initialization.
         return False
+    if not stat.S_ISDIR(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+        raise MaterialError("material_owner_unconfirmed")
+    # Only a checked owner plus absent current counts as not_ready. These
+    # create=False/private reads do not create owner, lock, or work dirs.
+    with common.guard_directory(store.root):
+        if check_scope:
+            store._scope()
+        try:
+            (store.root / "owner.json").lstat()
+        except FileNotFoundError:
+            raise MaterialError("material_owner_unconfirmed") from None
+        owner = store._owner(create=False)
+        return store._pointer(owner, missing=True) is not None
+
+
+def read_status(store, format_refresh, failure_code, *, check_scope=False):
+    """Read and finish one snapshot, applying the caller's public error policy."""
+    try:
+        if is_ready(store, check_scope=check_scope):
+            with store.snapshot() as snapshot:
+                manifest = snapshot.manifest
+                version = common.version(manifest.get("version"))
+                if version is None:
+                    raise MaterialError("material_record_invalid")
+                refresh = format_refresh(snapshot.status)
+                result = {"state": "ready", "code": None, "version": version,
+                          "generated_at": common.timestamp(manifest.get("generated_at")),
+                          "verified_at": common.timestamp(manifest.get("verified_at")),
+                          "refresh": refresh, "source_freshness": common.FRESHNESS}
+                snapshot.finish()
+                return result
+        code = "materials_not_ready"
+    except Exception as error:
+        code = failure_code(error)
+    state = {"materials_corrupt": "corrupt", "materials_not_ready": "not_ready"}.get(code, "unavailable")
+    return {"version": None, "generated_at": None, "verified_at": None, "refresh": None, "state": state, "code": code}
 
 
 class MaterialStore:
     def __init__(self, context, *, derived_root=None, wall_time=time.time):
         if (not isinstance(context, dict) or type(context.get("schema")) is not int or context["schema"] != 1
-                or not isinstance(context.get("instance_id"), str)
-                or not re.fullmatch(r"[A-Za-z0-9_-]{8,128}", context["instance_id"])
+                or not valid_instance(context.get("instance_id"))
                 or not isinstance(context.get("data"), str) or not isinstance(context.get("root"), str)
                 or Path(context.get("root", "")) != Path(__file__).resolve().parents[1]):
             raise MaterialError("customer_context_required")
@@ -102,7 +156,7 @@ class MaterialStore:
                 or not _VERSION.fullmatch(str(value.get("version", "")))
                 or not _HEX.fullmatch(str(value.get("manifest_sha256", "")))
                 or value.get("previous") is not None and not _VERSION.fullmatch(str(value["previous"]))
-                or not _stamp(value.get("generated_at"))):
+                or common.timestamp(value.get("generated_at")) is None):
             raise MaterialError("material_pointer_invalid")
         return value
 
@@ -213,15 +267,8 @@ class MaterialStore:
             # the in-directory marker. It is not ASR success evidence.
             hashes, hashed_bytes = {}, 0
             for name in files:
-                digest = hashlib.sha256()
-                with common.open_file(path, name) as stream:
-                    size = common.identity(stream.fileno())["size"]
-                    hashed_bytes += size
-                    if size > common.MAX_FILE_BYTES or hashed_bytes > MAX_GC_BYTES:
-                        raise MaterialError("material_capacity")
-                    while raw := stream.read(common.CHUNK_BYTES):
-                        digest.update(raw)
-                hashes[name] = digest.hexdigest()
+                hashes[name], size = _bounded_hash(path, name, min(common.MAX_FILE_BYTES, MAX_GC_BYTES - hashed_bytes))
+                hashed_bytes += size
                 if expected is not None and hashes[name] != expected[name]:
                     raise MaterialError("material_changed")
             if receipt is None:
@@ -252,12 +299,11 @@ class MaterialStore:
             if version in kept:
                 raise MaterialError("material_owner_unconfirmed")
             if not (self.root / "versions" / version).exists():
-                path = self.root / "gc" / name
                 receipt = self._receipt(owner, version)
                 common.delete_owned_file(self.root / "gc", name, hashlib.sha256(common.encode(receipt)).hexdigest())
 
     def _diagnostic(self, state, version, error="", *, last_success_at=None):
-        error = error if isinstance(error, str) and error in _ERRORS else "material_build_failed"
+        error = error if isinstance(error, str) and error in REFRESH_ERRORS else "material_build_failed"
         value = common.seal({"schema": 1, "kind": "material_refresh", "data_scope": self.scope,
             "state": state, "version": version, "updated_at": self.wall(), "last_success_at": last_success_at, "error": error})
         common.write_json(self.root / "refresh.json", value, 65536)
@@ -272,13 +318,8 @@ class MaterialStore:
                 if inspected > 128:
                     raise MaterialError("material_capacity")
                 if re.fullmatch(r"(?:owner|current|refresh)\.json\.[a-z0-9_]{8}\.tmp", entry.name):
-                    digest = hashlib.sha256()
-                    with common.open_file(self.root, entry.name) as stream:
-                        if common.identity(stream.fileno())["size"] > 65536:
-                            raise MaterialError("material_capacity")
-                        while raw := stream.read(common.CHUNK_BYTES):
-                            digest.update(raw)
-                    common.delete_owned_file(self.root, entry.name, digest.hexdigest())
+                    digest, _ = _bounded_hash(self.root, entry.name, 65536)
+                    common.delete_owned_file(self.root, entry.name, digest)
 
     def _validate_built(self, owner, version, path, manifest):
         from scripts.material_query import _manifest
@@ -363,13 +404,12 @@ class MaterialStore:
                     with common.guard_directory(path):
                         common.write_json(path / ".owner.json", marker, 65536)
                         self._diagnostic("building", previous, last_success_at=pointer.get("generated_at") if pointer else None)
-                        committed = False
                         try:
                             built = builder(self.data, path, material_version=version, generated_at=generated, expected_scope=self.scope)
                             self._scope()
                             manifest = common.seal(dict(built, schema=1, kind="local_materials", version=version,
                                 data_scope=self.scope, generated_at=generated, verified_at=generated,
-                                raw_freshness="snapshot_at_build_raw_not_rechecked"))
+                                raw_freshness=common.FRESHNESS))
                             self._validate_built(owner, version, path, manifest)
                             digest = common.write_json(path / "manifest.json", manifest)
                             marker = common.seal(dict({key: value for key, value in marker.items() if key != "checksum"},
@@ -380,7 +420,6 @@ class MaterialStore:
                                 "manifest_sha256": digest, "generated_at": generated})
                             try:
                                 common.write_json(self.root / "current.json", current, 65536)
-                                committed = True
                             except (OSError, ValueError):
                                 try:
                                     committed = self._pointer(owner) == current
@@ -439,9 +478,9 @@ class MaterialStore:
                 if (type(diagnostic.get("schema")) is int and diagnostic["schema"] == 1
                         and diagnostic.get("kind") == "material_refresh" and diagnostic.get("data_scope") == self.scope
                         and diagnostic.get("version") == pointer["version"] and diagnostic.get("state") in {"success", "failed"}
-                        and _stamp(diagnostic.get("updated_at"))
-                        and (diagnostic.get("last_success_at") is None or _stamp(diagnostic["last_success_at"]))
-                        and isinstance(diagnostic.get("error"), str) and diagnostic["error"] in _ERRORS):
+                        and common.timestamp(diagnostic.get("updated_at")) is not None
+                        and (diagnostic.get("last_success_at") is None or common.timestamp(diagnostic["last_success_at"]) is not None)
+                        and isinstance(diagnostic.get("error"), str) and diagnostic["error"] in REFRESH_ERRORS):
                     status.update({key: diagnostic.get(key) for key in ("state", "version", "updated_at", "last_success_at", "error")})
                     status["snapshot_stale"] = diagnostic["state"] != "success"
             except (OSError, ValueError):
@@ -472,7 +511,7 @@ def main(argv=None):
     import argparse
     import json
     from scripts.local_context import load_customer_context
-    from scripts.material_query import MaterialQueryError
+    from scripts.material_query import MaterialQueryError, STREAMS
     parser = argparse.ArgumentParser(description="Explicit local customer materials; reading never refreshes.")
     parser.add_argument("--context", default=os.environ.get("DY_CUSTOMER_CONTEXT"))
     commands = parser.add_subparsers(dest="command", required=True)
@@ -486,7 +525,7 @@ def main(argv=None):
         command.add_argument("--limit", type=int, default=50)
         command.add_argument("--cursor")
         if name == "query":
-            command.add_argument("--stream", action="append", choices=("watch", "room_meta", "stats", "danmu", "events", "speech"))
+            command.add_argument("--stream", action="append", choices=STREAMS)
             command.add_argument("--from", dest="time_from", type=float)
             command.add_argument("--until", dest="time_until", type=float)
     options = vars(parser.parse_args(argv))
@@ -497,7 +536,7 @@ def main(argv=None):
         # Reject remote path strings before the general context loader resolves
         # them; this entry point is local and never probes NAS paths.
         raw = common.read_json(common.local_path(source), 65536)
-        for key in ("root", "data", "config", "roster", "dist", "python", "profile"):
+        for key in CONTEXT_PATHS:
             common.local_path(raw.get(key, ""))
         context = load_customer_context(source)
         store = MaterialStore(context)

@@ -16,6 +16,7 @@
 不输出 api_key / cookie；不读取 coldline_compare_* 对比文件。
 """
 import argparse
+from contextlib import suppress
 import json
 import os
 import re
@@ -24,6 +25,7 @@ import sys
 import threading
 import time
 import webbrowser
+from collections import Counter
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
@@ -47,10 +49,8 @@ from board_usage import read_usage
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 # 启动横幅在输出被重定向时也要即时可见
-try:
+with suppress(Exception):
     sys.stdout.reconfigure(line_buffering=True)
-except Exception:
-    pass
 
 # 弹幕数据文件模板 → 平台标识（v2.6 起按文件名识别平台；record 自带 platform
 # 字段时优先用字段值。danmu_web_* 为旧版 B站落盘名，保留向后兼容）
@@ -80,7 +80,7 @@ def read_jsonl(path):
         return None
     sig = (st.st_mtime_ns, st.st_size)
     cached = _cache.get(path)
-    if cached is not None and cached[0] == sig[0] and cached[1] == sig[1]:
+    if cached is not None and cached[:2] == sig:
         return cached[2]
     rows = []
     try:
@@ -147,58 +147,39 @@ def build_danmu(data_dir, date):
     """
     merged = []
     metas = []
-    platforms = {}
+    platforms = Counter()
     for tpl, plat in DANMU_FILES:
         path = os.path.join(data_dir, tpl.format(date=date))
         metas.append(file_meta(path))
-        rows = read_jsonl(path)
-        if rows:
-            merged.extend(rows)
-            for r in rows:
-                p = r.get("platform") or plat
-                platforms[p] = platforms.get(p, 0) + 1
+        rows = read_jsonl(path) or []
+        merged.extend(rows)
+        platforms.update(r.get("platform") or plat for r in rows)
     merged.sort(key=lambda r: _num(r.get("ts")))
-    counts = {}
-    for r in merged:
-        t = r.get("type") or ""
-        counts[t] = counts.get(t, 0) + 1
-    latest = []
-    for r in merged[-50:]:
-        latest.append({
-            "ts": r.get("ts"),
-            "type": r.get("type", ""),
-            "uname": r.get("uname", ""),
-            "text": r.get("text", ""),
-        })
     return {
         "total": len(merged),
-        "counts": counts,
-        "platforms": platforms,
-        "latest": latest,
+        "counts": dict(Counter(r.get("type") or "" for r in merged)),
+        "platforms": dict(platforms),
+        "latest": [{"ts": r.get("ts"), "type": r.get("type", ""),
+                    "uname": r.get("uname", ""), "text": r.get("text", "")}
+                   for r in merged[-50:]],
     }, metas
 
 
 def build_portrait(data_dir, date):
     path = os.path.join(data_dir, PORTRAIT_FILE.format(date=date))
     rows = read_jsonl(path) or []
-    latest = None
-    series = []
-    if rows:
-        last = rows[-1]
-        latest = {
-            "ts": last.get("ts"),
-            "room_id": last.get("room_id", ""),
-            "portrait": last.get("portrait", {}),
-        }
-        for r in rows[-30:]:
-            p = r.get("portrait", {}) or {}
-            series.append({
-                "ts": r.get("ts"),
-                "portrait_ts": p.get("portrait_ts"),
-                "sentiment": p.get("sentiment", {}) or {},
-                "interest_topics": p.get("interest_topics", []) or [],
-            })
-    return {"latest": latest, "series": series}, file_meta(path)
+    if not rows:
+        return {"latest": None, "series": []}, file_meta(path)
+
+    def point(row):
+        portrait = row.get("portrait") or {}
+        return {"ts": row.get("ts"), "portrait_ts": portrait.get("portrait_ts"),
+                "sentiment": portrait.get("sentiment") or {},
+                "interest_topics": portrait.get("interest_topics") or []}
+
+    last = rows[-1]
+    latest = {"ts": last.get("ts"), "room_id": last.get("room_id", ""), "portrait": last.get("portrait", {})}
+    return {"latest": latest, "series": [point(row) for row in rows[-30:]]}, file_meta(path)
 
 
 def build_coldline(data_dir, date):
@@ -213,51 +194,39 @@ def build_metrics(data_dir, date):
     path = os.path.join(data_dir, METRICS_FILE.format(date=date))
     usage = read_usage(data_dir, date)
     calls = usage["calls"]
-    probes = usage["diagnostics"]["probe_records"]
-    success = usage["totals"]["successful_records"]
-    provider_counts = {}
-    model_counts = {}
-    for r in usage["by_provider"]:
-        p = r["provider"]
-        provider_counts[p] = provider_counts.get(p, 0) + r["metric_records"]
-        m = r["model"]
-        if m:
-            model_counts[m] = model_counts.get(m, 0) + r["metric_records"]
-    provider = max(provider_counts, key=provider_counts.get) if provider_counts else ""
-    last_provider = usage["by_provider"][-1]["provider"] if usage["by_provider"] else ""
+    totals, rows = usage["totals"], usage["by_provider"]
+    success = totals["successful_records"]
+    provider_counts, model_counts = Counter(), Counter()
+    for row in rows:
+        provider_counts[row["provider"]] += row["metric_records"]
+        if row["model"]:
+            model_counts[row["model"]] += row["metric_records"]
     metrics = {
         "calls": calls,
-        "probe_count": probes,
+        "probe_count": usage["diagnostics"]["probe_records"],
         "success": success,
         "success_rate": round(success / calls, 4) if calls else None,
-        "avg_latency_ms": round(usage["totals"]["latency_ms_total"] / usage["totals"]["latency_records"])
-            if usage["totals"]["latency_records"] else None,
-        "prompt_tokens": usage["prompt_tokens"],
-        "completion_tokens": usage["completion_tokens"],
-        "cost_cny": usage["cost_cny"],
+        "avg_latency_ms": round(totals["latency_ms_total"] / totals["latency_records"])
+            if totals["latency_records"] else None,
+        **{key: usage[key] for key in ("prompt_tokens", "completion_tokens", "cost_cny")},
         "usage": usage,
-        "provider": provider,
-        "last_provider": last_provider,
-        "providers": provider_counts,
-        "models": model_counts,
+        "provider": max(provider_counts, key=provider_counts.get, default=""),
+        "last_provider": rows[-1]["provider"] if rows else "",
+        "providers": dict(provider_counts),
+        "models": dict(model_counts),
     }
     return metrics, file_meta(path)
 
 
 def build_state(data_dir, date):
-    danmu, danmu_metas = build_danmu(data_dir, date)
-    portrait, portrait_meta = build_portrait(data_dir, date)
-    coldline, coldline_meta = build_coldline(data_dir, date)
-    metrics, metrics_meta = build_metrics(data_dir, date)
-
-    room_id = ""
-    if portrait.get("latest"):
-        room_id = portrait["latest"].get("room_id") or ""
-    if not room_id and coldline.get("latest"):
-        for r in reversed(coldline["latest"]):
-            if r.get("room_id"):
-                room_id = r["room_id"]
-                break
+    # 弹幕可能有 douyin/web 两个文件，其余各有一份元数据。
+    sections, files = {}, {}
+    for name, build in (("danmu", build_danmu), ("portrait", build_portrait),
+                        ("coldline", build_coldline), ("metrics", build_metrics)):
+        sections[name], files[name] = build(data_dir, date)
+    danmu = sections["danmu"]
+    room_id = (sections["portrait"].get("latest") or {}).get("room_id") or next(
+        (r["room_id"] for r in reversed(sections["coldline"].get("latest") or []) if r.get("room_id")), "")
 
     # v2.6：平台标识（有数据的平台按字母序 "+" 连接，如 douyin / bilibili / 两者）
     platforms = danmu.get("platforms") or {}
@@ -271,16 +240,8 @@ def build_state(data_dir, date):
         "now": time.time(),
         "room_id": room_id,
         "platform": platform,
-        "danmu": danmu,
-        "portrait": portrait,
-        "coldline": coldline,
-        "metrics": metrics,
-        "files": {
-            "danmu": danmu_metas,           # 弹幕可能有 douyin/web 两个文件
-            "portrait": portrait_meta,
-            "coldline": coldline_meta,
-            "metrics": metrics_meta,
-        },
+        **sections,
+        "files": files,
     }
 
 
@@ -295,53 +256,38 @@ def make_handler(data_dir, fixed_date):
             if args and isinstance(args[1], str) and args[1].startswith(("4", "5")):
                 sys.stderr.write("%s - %s\n" % (self.address_string(), fmt % args))
 
-        def _reply(self, code, body, content_type):
+        def _reply(self, code, body, content_type="text/plain"):
+            if isinstance(body, dict):
+                body = json.dumps(body, ensure_ascii=False)
+                content_type = "application/json"
             if isinstance(body, str):
                 body = body.encode("utf-8")
             self.send_response(code)
-            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Type", content_type + "; charset=utf-8")
             self.send_header("Cache-Control", "no-store")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
-            try:
+            with suppress(BrokenPipeError, ConnectionResetError):
                 self.wfile.write(body)
-            except (BrokenPipeError, ConnectionResetError):
-                pass
 
         def do_GET(self):
             parsed = urlparse(self.path)
             if parsed.path == "/":
-                self._serve_index()
-            elif parsed.path == "/api/state":
-                self._serve_state(parsed.query)
-            else:
-                self._reply(404, "Not Found", "text/plain; charset=utf-8")
+                page = getattr(self.server, "index_page", b"")
+                return self._reply(200, page, "text/html") if page else self._reply(500, "index.html 缺失")
+            if parsed.path != "/api/state":
+                return self._reply(404, "Not Found")
 
-        def _serve_index(self):
-            page = getattr(self.server, "index_page", b"")
-            if not page:
-                self._reply(500, "index.html 缺失",
-                            "text/plain; charset=utf-8")
-                return
-            self._reply(200, page, "text/html; charset=utf-8")
-
-        def _serve_state(self, query):
-            qs = parse_qs(query)
-            raw_date = (qs.get("date", [""])[0] or "").strip()
+            raw_date = parse_qs(parsed.query).get("date", [""])[0].strip()
             if raw_date and not DATE_RE.match(raw_date):
-                self._reply(400, json.dumps({"error": "bad date"}),
-                            "application/json; charset=utf-8")
-                return
+                return self._reply(400, {"error": "bad date"})
             date = raw_date or fixed_date or datetime.now().strftime("%Y-%m-%d")
             try:
                 state = build_state(data_dir, date)
             except Exception as e:  # 数据异常绝不能打挂看板
                 sys.stderr.write("build_state error: %r\n" % e)
-                self._reply(500, json.dumps({"error": "internal"}),
-                            "application/json; charset=utf-8")
-                return
-            self._reply(200, json.dumps(state, ensure_ascii=False),
-                        "application/json; charset=utf-8")
+                return self._reply(500, {"error": "internal"})
+            self._reply(200, state)
 
     return DashboardHandler
 
@@ -352,13 +298,11 @@ def port_in_use(host, port):
     Windows 上 SO_REUSEADDR 语义与 Linux 不同，允许重复绑定正在监听的端口，
     仅靠服务端 bind 会误判，故先显式探一次。
     """
-    probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    try:
-        probe.bind((host, port))
-    except OSError:
-        return True
-    finally:
-        probe.close()
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        try:
+            probe.bind((host, port))
+        except OSError:
+            return True
     return False
 
 

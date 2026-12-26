@@ -34,21 +34,45 @@ import time
 import uuid
 from datetime import date as CalendarDate
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
 
 import analyzer as az  # noqa: E402
+from backfill_tasks import DEFAULT_PARAMETERS  # noqa: E402
 from file_lock import file_lock  # noqa: E402
 from llm_service import (  # noqa: E402
     DailyJsonlWriter, LLMConfig, PortraitService, load_llm_config,
 )
 
-DEFAULT_EVERY = 120          # 画像点间隔（秒），对齐实时 portrait_interval_seconds
-DEFAULT_MIN_DANMAKU = 1      # 冷场窗口弹幕下限，对齐实时 portrait_min_danmaku
-DEFAULT_MAX_CALLS = 40       # 单任务generate上限，不代表HTTP尝试数
+DEFAULT_EVERY = DEFAULT_PARAMETERS["every"]  # 画像点间隔（秒），对齐实时 portrait_interval_seconds
+DEFAULT_MIN_DANMAKU = DEFAULT_PARAMETERS["min_danmaku"]  # 冷场窗口弹幕下限，对齐实时 portrait_min_danmaku
+DEFAULT_MAX_CALLS = DEFAULT_PARAMETERS["max_calls"]  # 单任务generate上限，不代表HTTP尝试数
+
+
+def _parse_records(text, *, legacy=False):
+    """旧入口先去空白，并保留其接受布尔值和非有限时间戳的历史行为。"""
+    records, invalid = [], 0
+    parse_errors = json.JSONDecodeError if legacy else (ValueError, TypeError)
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        try:
+            record = json.loads(stripped if legacy else line)
+        except parse_errors:
+            invalid += 1
+            continue
+        ts = record.get("ts") if isinstance(record, dict) else None
+        valid = isinstance(ts, (int, float)) if legacy else type(ts) in (int, float) and math.isfinite(ts)
+        if valid:
+            records.append(record)
+        else:
+            invalid += 1
+    records.sort(key=lambda item: item["ts"])
+    return records, invalid
 
 
 def _snapshot_input(data_dir: Path, tag: str, date: str):
@@ -59,21 +83,7 @@ def _snapshot_input(data_dir: Path, tag: str, date: str):
         missing = False
     except FileNotFoundError:
         raw, missing = b"", True
-    records, invalid = [], 0
-    for line in raw.decode("utf-8-sig", errors="replace").splitlines():
-        if not line.strip():
-            continue
-        try:
-            record = json.loads(line)
-        except (ValueError, TypeError):
-            invalid += 1
-            continue
-        ts = record.get("ts") if isinstance(record, dict) else None
-        if type(ts) not in (int, float) or not math.isfinite(ts):
-            invalid += 1
-            continue
-        records.append(record)
-    records.sort(key=lambda item: item["ts"])
+    records, invalid = _parse_records(raw.decode("utf-8-sig", errors="replace"))
     return records, {
         "input_ref": name, "captured_at": time.time(), "missing": missing,
         "sha256": hashlib.sha256(raw).hexdigest(), "bytes": len(raw),
@@ -83,20 +93,27 @@ def _snapshot_input(data_dir: Path, tag: str, date: str):
     }
 
 
-def _replay_windows(records, every):
-    analyzer = az.DanmuAnalyzer(az.AnalyzerConfig())
+def _window_ends(analyzer, records, every):
     last_snapshot = None
     for record in records:
         try:
             analyzer.feed(record)
         except Exception:
-            continue
+            continue  # 单条坏记录不影响整体重放
         ts = record["ts"]
         if last_snapshot is None:
-            last_snapshot = ts
-        elif ts - last_snapshot >= every:
-            last_snapshot = ts
-            yield ts, analyzer.get_snapshot()
+            last_snapshot = ts  # 首点只记起点，对齐实时「首窗不推」
+            continue
+        if ts - last_snapshot < every:
+            continue
+        last_snapshot = ts
+        yield ts
+
+
+def _replay_windows(records, every):
+    analyzer = az.DanmuAnalyzer(az.AnalyzerConfig())
+    for ts in _window_ends(analyzer, records, every):
+        yield ts, analyzer.get_snapshot()
 
 
 def _dates_for_tag(data_dir, tag):
@@ -116,21 +133,9 @@ def _dates_for_tag(data_dir, tag):
 
 def _read_records(path: Path) -> List[Dict[str, Any]]:
     """读弹幕 jsonl，按 ts 升序；坏行跳过。"""
-    records: List[Dict[str, Any]] = []
     if not path.exists():
-        return records
-    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            rec = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(rec, dict) and isinstance(rec.get("ts"), (int, float)):
-            records.append(rec)
-    records.sort(key=lambda r: r["ts"])
-    return records
+        return []
+    return _parse_records(path.read_text(encoding="utf-8", errors="replace"), legacy=True)[0]
 
 
 def backfill_tag(data_dir: Path, tag: str, date: str, svc: PortraitService,
@@ -153,9 +158,7 @@ def backfill_tag(data_dir: Path, tag: str, date: str, svc: PortraitService,
         return {"status": "no_danmu", "windows": 0, "ok": 0, "fail": 0,
                 "out_path": str(out_path)}
 
-    cfg = az.AnalyzerConfig()
-    az_analyzer = az.DanmuAnalyzer(cfg)
-    last_snap_ts: Optional[float] = None
+    az_analyzer = az.DanmuAnalyzer(az.AnalyzerConfig())
     calls = 0
     ok = fail = windows = 0
 
@@ -164,19 +167,8 @@ def backfill_tag(data_dir: Path, tag: str, date: str, svc: PortraitService,
     # 日志是空的、文件也不存在，等于「点了按钮什么也看不到」；真挂了还全丢。
     # 顺带把进度打出来，前端能拿日志末行当状态。
     with open(out_path, "a", encoding="utf-8") as fout:
-        for rec in records:
-            try:
-                az_analyzer.feed(rec)
-            except Exception:
-                continue  # 单条坏记录不影响整体重放
-            ts = rec["ts"]
-            if last_snap_ts is None:
-                last_snap_ts = ts          # 首点只记起点，对齐实时「首窗不推」
-                continue
-            if ts - last_snap_ts < every:
-                continue
+        for ts in _window_ends(az_analyzer, records, every):
             windows += 1
-            last_snap_ts = ts
             if calls >= max_calls:
                 break
             snap = az_analyzer.get_snapshot()
@@ -382,11 +374,6 @@ def execute_task(run, data_dir: Path, config_path: str) -> Dict[str, Any]:
             allowed = guarded()
             blocked = (stop_reason() if not allowed else getattr(router, "last_block_reason", ""))
             unresolved = context["pending"] and any(not stage["observed"] for stage in context["stages"])
-            if portrait is None and unresolved:
-                counts["unknown"] += 1
-                progress()
-                raise _TaskAbort("unknown", "task_state_unavailable" if context["reason"]
-                                 == "task_state_unavailable" else "request_result_unknown")
             if portrait is not None:
                 try:
                     start, end = _append_task_output(output_path, {
@@ -401,9 +388,10 @@ def execute_task(run, data_dir: Path, config_path: str) -> Dict[str, Any]:
                 if output_ref["byte_start"] is None:
                     output_ref["byte_start"] = start
                 output_ref["byte_end"] = end
-            elif not blocked:
+            elif not blocked and not unresolved:
                 counts["fail"] += 1
-            processed["processed_ts_end"] = ts
+            if portrait is not None or not unresolved:
+                processed["processed_ts_end"] = ts
             if unresolved:
                 counts["unknown"] += 1
                 progress()
@@ -463,8 +451,8 @@ def main(argv=None) -> int:
     ap.add_argument("--data-dir", default=str(REPO_ROOT / "data"))
     ap.add_argument("--config", default=str(REPO_ROOT / "config.json"))
     args = ap.parse_args(argv)
-    if args.task_id and (args.tag or args.date or args.all_dates or args.force
-                         or any(value is not None for value in (args.every, args.min_danmaku, args.max_calls))):
+    overrides = {key: value for key, value in vars(args).items() if key in DEFAULT_PARAMETERS and value is not None}
+    if args.task_id and (args.tag or args.date or args.all_dates or args.force or overrides):
         ap.error("子任务只允许从任务记录读取处理范围与参数")
     if not args.task_id and (not args.tag or bool(args.date) == bool(args.all_dates)):
         ap.error("请提供 --tag，并选择 --date 或 --all-dates")
@@ -478,14 +466,10 @@ def main(argv=None) -> int:
             print(json.dumps(result, ensure_ascii=False), flush=True)
             return 0 if result.get("state", result.get("status")) == "succeeded" else 2
         code = 0
-        parameters = {"every": args.every if args.every is not None else DEFAULT_EVERY,
-                      "min_danmaku": args.min_danmaku if args.min_danmaku is not None else DEFAULT_MIN_DANMAKU,
-                      "max_calls": args.max_calls if args.max_calls is not None else DEFAULT_MAX_CALLS}
+        parameters = dict(DEFAULT_PARAMETERS, **overrides)
         seen = set()
         for tag in dict.fromkeys(item.strip() for item in args.tag):
-            dates = list(args.date or [])
-            if args.all_dates:
-                dates = _dates_for_tag(data_dir, tag)
+            dates = _dates_for_tag(data_dir, tag) if args.all_dates else args.date
             for date in sorted(set(item.strip() for item in dates)):
                 physical = os.path.normcase(str(data_dir / f"portrait_{tag}_{date}.jsonl"))
                 if physical in seen:

@@ -317,6 +317,7 @@ def test_stop_keeps_real_login_http_inflight_until_transport_cleanup(local_board
         manager.login_owner = lambda: owner
         manager.login_browser_status = lambda: {"state": "stopping" if manager.stopping else "ready", "reason": "generated"}
         manager.roles, manager.manual = {}, {}
+        manager.asr = SimpleNamespace(drained=lambda: True)
         closes = []
         manager.browser = SimpleNamespace(close=lambda force=False: closes.append(force) or True)
         guide = manager.login = LoginGuide(manager)

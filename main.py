@@ -134,34 +134,33 @@ def _resolve_rooms(cfg, args):
     抛 ConfigError 表示配置层面就不该启动。
     """
     room_cfgs = load_room_configs(args.config)
+    if not room_cfgs:
+        # legacy 单房间
+        cfg.validate()
+        return [RoomConfig(room_id=cfg.web_rid, label="")], False
 
-    if room_cfgs and args.room:
+    if args.room:
         raise ConfigError(
             "config.json 里已配置 rooms 数组，不能再传 --room"
             "（--room 是单房间模式的入口，两者同时给会互相覆盖）"
         )
 
-    if room_cfgs:
-        if len(room_cfgs) > cfg.max_rooms:
-            raise ConfigError(
-                f"rooms 配置了 {len(room_cfgs)} 个房间，超过 max_rooms={cfg.max_rooms}。"
-                f"每个房间是一条独立的逆向长连，暴露面随房间数线性上升；"
-                f"确实要更多请显式调大 max_rooms"
+    if len(room_cfgs) > cfg.max_rooms:
+        raise ConfigError(
+            f"rooms 配置了 {len(room_cfgs)} 个房间，超过 max_rooms={cfg.max_rooms}。"
+            f"每个房间是一条独立的逆向长连，暴露面随房间数线性上升；"
+            f"确实要更多请显式调大 max_rooms"
+        )
+    # 多房间下顶层 web_rid 允许为空 → 跳过该项校验
+    cfg.validate(require_room=False)
+    for i, room in enumerate(room_cfgs):
+        if not room.label and not str(room.room_id).strip().isdigit():
+            logger.warning(
+                "rooms[%d] 的 room_id 不是纯数字（%s）且未填 label，"
+                "落盘文件名只能用 room%d_<hash>，建议补 label 以便人读",
+                i, room.room_id, i + 1,
             )
-        # 多房间下顶层 web_rid 允许为空 → 跳过该项校验
-        cfg.validate(require_room=False)
-        for i, room in enumerate(room_cfgs):
-            if not room.label and not str(room.room_id).strip().isdigit():
-                logger.warning(
-                    "rooms[%d] 的 room_id 不是纯数字（%s）且未填 label，"
-                    "落盘文件名只能用 room%d_<hash>，建议补 label 以便人读",
-                    i, room.room_id, i + 1,
-                )
-        return room_cfgs, True
-
-    # legacy 单房间
-    cfg.validate()
-    return [RoomConfig(room_id=cfg.web_rid, label="")], False
+    return room_cfgs, True
 
 
 def _wait_until_done(runtimes: List[RoomRuntime]) -> None:
@@ -261,8 +260,6 @@ def main() -> int:
     # ------------------------------------------------------------------ 装配
     # 落盘文件名是否带房间标识：单房间（legacy）不带，保持与 v3.0 完全一致，
     # 历史数据与既有脚本可无缝续用；多房间必须带，否则各房间会插花写同一文件。
-    name_in_file = multi
-
     runtimes: List[RoomRuntime] = []
     for i, room in enumerate(rooms):
         runtimes.append(RoomRuntime(
@@ -275,7 +272,7 @@ def main() -> int:
             source_name=source_name,
             platform=platform,
             index=i,
-            name_in_file=name_in_file,
+            name_in_file=multi,
         ))
 
     logger.info(

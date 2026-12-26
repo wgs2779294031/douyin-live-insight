@@ -6,41 +6,30 @@ request receipts.  MaterialStore remains the only publisher/CLI lock owner.
 """
 from collections import OrderedDict
 import copy
-from datetime import date
-import json
-import math
 import re
-import stat
 import threading
 import time
 from urllib.parse import parse_qsl
 import uuid
 
 from scripts import material_common as common
-from scripts.local_materials import MaterialStore
+from scripts.local_materials import CORRUPT_ERRORS, REFRESH_ERRORS, MaterialStore, is_ready, read_status
+from scripts.material_query import MaterialQueryError, _filters as validate_filters, _limit
 
 
 ROUTES = {"/api/materials/status", "/api/materials/groups", "/api/materials/query", "/api/materials/refresh"}
 MAX_BODY_BYTES = 512
 MAX_QUERY_BYTES = 8192
 TERMINAL_LIMIT = 32
-_VERSION = re.compile(r"v_[0-9a-f]{32}\Z")
 _NUMBER = re.compile(r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?\Z")
-_STREAMS = {"watch", "room_meta", "stats", "danmu", "events", "speech"}
-_SAFE_CODES = {
-    "material_build_failed", "material_build_invalid", "material_busy", "material_gc_blocked",
-    "material_gc_pending", "material_diagnostic_unavailable", "material_publish_unconfirmed",
-    "material_capacity", "discovery_capacity", "data_scope_changed", "material_scope_changed",
-    "material_path_unconfirmed", "material_changed", "material_file_unconfirmed", "material_unavailable",
-    "material_line_too_large", "material_truncated_line", "material_record_invalid", "material_checksum_mismatch",
-    "shared_projection_failed", "evidence_unconfirmed", "source_changed_during_build", "source_identity_mismatch",
+_SAFE_CODES = (REFRESH_ERRORS - {""}) | {
+    "material_build_invalid", "material_busy", "material_diagnostic_unavailable",
+    "discovery_capacity", "data_scope_changed", "source_changed_during_build", "source_identity_mismatch",
     "source_line_too_large", "source_record_invalid", "source_time_unconfirmed", "material_refresh_unconfirmed",
     "material_owner_unconfirmed", "material_pointer_invalid", "material_version_invalid", "material_lock_unconfirmed",
     "material_gc_cancel_unconfirmed", "material_unknown_artifact", "materials_unavailable",
 }
-_CORRUPT = {"material_corrupt", "material_record_invalid", "material_checksum_mismatch", "material_pointer_invalid",
-            "material_version_invalid", "material_owner_unconfirmed", "material_file_unconfirmed",
-            "material_line_too_large", "material_truncated_line", "manifest_capacity"}
+_CORRUPT = CORRUPT_ERRORS | {"manifest_capacity"}
 _CHANGED = {"material_changed", "material_version_changed", "material_scope_changed", "data_scope_changed"}
 
 
@@ -65,26 +54,6 @@ def error_body(code):
         "material_method_not_allowed": "不支持此材料操作。", "material_route_not_found": "材料接口不存在。",
     }
     return {"ok": False, "code": code, "error": messages.get(code, "本实例材料暂不可用。")}
-
-
-def _uuid(value):
-    if not isinstance(value, str) or len(value) != 36:
-        return False
-    try:
-        return str(uuid.UUID(value)) == value
-    except ValueError:
-        return False
-
-
-def _stamp(value):
-    try:
-        return value if type(value) in (int, float) and math.isfinite(value) and value > 0 else None
-    except OverflowError:
-        return None
-
-
-def _version(value):
-    return value if isinstance(value, str) and _VERSION.fullmatch(value) else None
 
 
 def _code(value, fallback):
@@ -120,26 +89,15 @@ def _filters(route, raw):
     if route == "/api/materials/query":
         allowed.update(("stream", "time_from", "time_until"))
     values = _query(raw, allowed, streams=route.endswith("/query"))
-    if values.get("view", "canonical") not in {"canonical", "shared"}:
-        raise MaterialAPIError(400, "invalid_filter")
-    if "room" in values and (len(values["room"]) > 128 or any(ord(char) < 32 or ord(char) == 127 for char in values["room"])):
-        raise MaterialAPIError(400, "invalid_filter")
-    if "platform" in values and values["platform"] not in {"douyin", "bilibili"}:
-        raise MaterialAPIError(400, "invalid_filter")
-    if "date" in values:
-        try:
-            valid = date.fromisoformat(values["date"]).isoformat() == values["date"]
-        except ValueError:
-            valid = False
-        if not valid:
-            raise MaterialAPIError(400, "invalid_filter")
-    if "stream" in values and any(value not in _STREAMS for value in values["stream"]):
-        raise MaterialAPIError(400, "invalid_filter")
-    if "limit" in values:
-        value = values["limit"]
-        if not re.fullmatch(r"[1-9][0-9]{0,2}", value) or not 1 <= int(value) <= 200:
-            raise MaterialAPIError(400, "invalid_limit")
-        values["limit"] = int(value)
+    try:
+        validate_filters(values.get("view", "canonical"), values.get("room"), values.get("date"),
+                         values.get("platform"), values.get("stream"))
+        if "limit" in values:
+            if not re.fullmatch(r"[1-9][0-9]{0,2}", values["limit"]):
+                raise MaterialAPIError(400, "invalid_limit")
+            values["limit"] = _limit(int(values["limit"]))
+    except MaterialQueryError as error:
+        raise MaterialAPIError(400, error.reason) from None
     if "cursor" in values and (len(values["cursor"]) > 2048 or not values["cursor"].isascii()
                                or not re.fullmatch(r"[A-Za-z0-9_-]+\.[0-9a-f]{64}", values["cursor"])):
         raise MaterialAPIError(400, "invalid_cursor")
@@ -149,7 +107,7 @@ def _filters(route, raw):
             if len(value) > 64 or not _NUMBER.fullmatch(value):
                 raise MaterialAPIError(400, "invalid_filter")
             number = float(value)
-            if not math.isfinite(number):
+            if not common.finite(number):
                 raise MaterialAPIError(400, "invalid_filter")
             values[key] = number
     if "time_from" in values and "time_until" in values and values["time_from"] >= values["time_until"]:
@@ -158,19 +116,11 @@ def _filters(route, raw):
 
 
 def _request_id(raw):
-    def unique(pairs):
-        result = {}
-        for key, value in pairs:
-            if key in result:
-                raise ValueError
-            result[key] = value
-        return result
     try:
         if not isinstance(raw, bytes) or len(raw) > MAX_BODY_BYTES:
             raise ValueError
-        value = json.loads(raw.decode("utf-8"), object_pairs_hook=unique,
-                           parse_constant=lambda _value: (_ for _ in ()).throw(ValueError()))
-        if not isinstance(value, dict) or set(value) != {"request_id"} or not _uuid(value["request_id"]):
+        value = common.decode(raw)
+        if not isinstance(value, dict) or set(value) != {"request_id"} or not common.valid_uuid(value["request_id"]):
             raise ValueError
         return value["request_id"]
     except (ValueError, UnicodeError, RecursionError):
@@ -189,30 +139,9 @@ class MaterialAPI:
 
     def _now(self):
         try:
-            return _stamp(self._wall())
+            return common.timestamp(self._wall())
         except Exception:
             return None
-
-    def _not_ready(self):
-        if self.store is None:
-            raise MaterialAPIError(503, "materials_unavailable")
-        try:
-            info = self.store.root.lstat()
-        except FileNotFoundError:
-            self.store._scope()  # Stat-only DATA binding; no discovery or initialization.
-            return True
-        if not stat.S_ISDIR(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
-            raise MaterialAPIError(503, "materials_corrupt")
-        # Only a checked owner plus absent current counts as not_ready.  These
-        # create=False/private reads do not create owner, lock, or work dirs.
-        with common.guard_directory(self.store.root):
-            self.store._scope()
-            try:
-                (self.store.root / "owner.json").lstat()
-            except FileNotFoundError:
-                raise MaterialAPIError(503, "materials_corrupt") from None
-            owner = self.store._owner(create=False)
-            return self.store._pointer(owner, missing=True) is None
 
     @staticmethod
     def _failure(error):
@@ -231,30 +160,15 @@ class MaterialAPI:
             return 404, "materials_not_ready"
         return 503, "materials_unavailable"
 
-    def _material(self):
-        empty = {"version": None, "generated_at": None, "verified_at": None, "refresh": None}
-        try:
-            if self._not_ready():
-                return dict(empty, state="not_ready", code="materials_not_ready")
-            with self.store.snapshot() as snapshot:
-                manifest, diagnostic = snapshot.manifest, snapshot.status
-                version = _version(manifest.get("version"))
-                if version is None:
-                    raise MaterialAPIError(503, "materials_corrupt")
-                refresh = {"state": diagnostic.get("state") if diagnostic.get("state") in {"success", "failed", "unconfirmed"} else "unconfirmed",
-                           "version": _version(diagnostic.get("version")), "updated_at": _stamp(diagnostic.get("updated_at")),
-                           "last_success_at": _stamp(diagnostic.get("last_success_at")),
-                           "error": _code(diagnostic.get("error"), "material_refresh_unconfirmed") if diagnostic.get("error") else None,
-                           "snapshot_stale": diagnostic.get("snapshot_stale") is not False}
-                result = {"state": "ready", "code": None, "version": version,
-                          "generated_at": _stamp(manifest.get("generated_at")), "verified_at": _stamp(manifest.get("verified_at")),
-                          "refresh": refresh, "source_freshness": "snapshot_at_build_raw_not_rechecked"}
-                snapshot.finish()
-                return result
-        except Exception as error:
-            _, code = self._failure(error)
-            state = "corrupt" if code == "materials_corrupt" else "not_ready" if code == "materials_not_ready" else "unavailable"
-            return dict(empty, state=state, code=code)
+    @staticmethod
+    def _refresh_status(diagnostic):
+        state, error = diagnostic.get("state"), diagnostic.get("error")
+        return {"state": state if state in {"success", "failed", "unconfirmed"} else "unconfirmed",
+                "version": common.version(diagnostic.get("version")),
+                "updated_at": common.timestamp(diagnostic.get("updated_at")),
+                "last_success_at": common.timestamp(diagnostic.get("last_success_at")),
+                "error": _code(error, "material_refresh_unconfirmed") if error else None,
+                "snapshot_stale": diagnostic.get("snapshot_stale") is not False}
 
     def _receipt(self, request_id=None, service_id=None):
         with self._lock:
@@ -271,17 +185,18 @@ class MaterialAPI:
         active, receipt, lookup = self._receipt(request_id, service_id)
         return {"ok": True, "service_id": self.service_id, "active_id": active, "operation": receipt, "lookup": lookup,
                 "retention": {"scope": "http_instance", "terminal_limit": TERMINAL_LIMIT, "persistent": False, "ttl_seconds": None},
-                "material": self._material(), "stopping": bool(self._stopping())}
+                "material": read_status(self.store, self._refresh_status, lambda exc: self._failure(exc)[1], check_scope=True),
+                "stopping": bool(self._stopping())}
 
     def get(self, route, raw_query):
         try:
             if route == "/api/materials/status":
                 values = _query(raw_query, {"request_id", "service_id"})
-                if values and (set(values) != {"request_id", "service_id"} or not all(_uuid(value) for value in values.values())):
+                if not common.valid_lookup(values.get("request_id"), values.get("service_id")):
                     raise MaterialAPIError(400, "invalid_parameters")
                 return 200, self.status(**values)
             filters = _filters(route, raw_query)
-            if self._not_ready():
+            if not is_ready(self.store, check_scope=True):
                 raise MaterialAPIError(404, "materials_not_ready")
             method = self.store.list_groups if route == "/api/materials/groups" else self.store.query
             return 200, method(**filters)
@@ -293,14 +208,14 @@ class MaterialAPI:
         if not isinstance(value, dict) or value.get("state") not in {"published", "failed", "unconfirmed", "busy"}:
             value = {"state": "unconfirmed"}
         state = value["state"]
-        version = _version(value.get("version"))
+        version = common.version(value.get("version"))
         if state == "published" and version is None:
             state = "unconfirmed"
         if state in {"unconfirmed", "busy"}:
             version = None
         code = None if state == "published" else _code(value.get("error"),
                    "material_busy" if state == "busy" else "material_publish_unconfirmed" if state == "unconfirmed" else "material_build_failed")
-        return {"state": state, "version": version, "previous": _version(value.get("previous")), "code": code,
+        return {"state": state, "version": version, "previous": common.version(value.get("previous")), "code": code,
                 "warning": _code(value.get("warning"), None), "finished_at": self._now()}
 
     def post(self, raw_query, raw_body):

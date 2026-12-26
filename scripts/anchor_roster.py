@@ -11,8 +11,7 @@ import os
 import re
 import shutil
 import sys
-import tempfile
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -20,7 +19,7 @@ from urllib.parse import urlsplit
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
-from file_lock import file_lock
+from file_lock import atomic_json, file_lock
 
 ROSTER_PATH = ROOT / "anchors.json"
 SEC_UID_PREFIX = "MS4wLjABAAAA"
@@ -146,24 +145,10 @@ def _save_unlocked(roster: dict, path) -> None:
         "anchors": [_normalize(a) for a in roster.get("anchors") or []],
     }
     p = Path(str(path))
-    try:
+    with suppress(OSError):
         if p.exists():
             shutil.copyfile(str(p), str(p) + ".bak")
-    except OSError:
-        pass
-    fd, tmp = tempfile.mkstemp(prefix=p.name + ".", suffix=".tmp", dir=str(p.parent))
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
-            f.write("\n")
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp, str(p))
-    finally:
-        try:
-            os.unlink(tmp)
-        except FileNotFoundError:
-            pass
+    atomic_json(p, data, indent=2, newline=True)
 
 
 def save(roster: dict, path=ROSTER_PATH) -> None:
@@ -201,11 +186,9 @@ def ensure(path=ROSTER_PATH) -> tuple:
             if not SEED and Path(str(path)).exists():
                 raise  # Never erase an existing customer roster by reseeding empty.
             p = Path(str(path))
-            try:
+            with suppress(OSError):
                 if p.exists():
                     os.replace(str(p), str(p) + ".broken-" + datetime.now().strftime("%Y%m%d%H%M%S"))
-            except OSError:
-                pass
             roster = {"version": 1, "updated_at": "",
                       "anchors": [_normalize(dict(a, llm=False, enabled=True, note="",
                                                   added_at=_today())) for a in SEED]}

@@ -1,6 +1,7 @@
 <script setup>
-import { computed, nextTick, onMounted, onUnmounted, reactive, watch } from 'vue'
-import { materialsAPI, useBoard } from '../store'
+import { computed, nextTick, onUnmounted, reactive, watch } from 'vue'
+import { materialsAPI, useBoard, useInterval } from '../store'
+import { fmtCount as count } from '../utils'
 import { createMaterialsController, createMaterialsState, materialsPageExport, materialsReason } from '../materials'
 
 const board = useBoard(), model = reactive(createMaterialsState())
@@ -10,7 +11,6 @@ const controller = createMaterialsController({ api: materialsAPI, state: model, 
 if (!session) model.storageWarning = '无法保存本页找回标识；离开页面后可能无法找回本次回执。'
 const form = reactive({ view: 'canonical', room: '', date: '', platform: '', stream: '', from: '', until: '' })
 const urls = new Set(), timers = new Set()
-let poll = null
 const canRead = computed(() => model.connected && model.statusFresh && model.material?.state === 'ready')
 const canUpdate = computed(() => model.connected && model.statusFresh && !model.posting && !model.activeId && !model.stopping)
 const labels = {
@@ -29,7 +29,6 @@ const factNames = { current_success: '当前成功片', no_speech: '空语音成
 const statusLabels = { available: '可读取', no_speech: '空语音成功', unavailable: '暂无规范正文', empty: '未观察到此投影正文', unsupported_tag: '旧共享格式不支持此房间标识',
   unknown: '完整性未知', partial: '仅部分材料', current_at_build: '整理时已核准' }
 const groupInfo = (group) => group.view === form.view && group.view_info ? group.view_info : {}
-const count = (value) => Number.isSafeInteger(value) && value >= 0 ? value.toLocaleString('zh-CN') : '未知'
 const shortVersion = (value) => value ? value.slice(0, 10) + '…' : '待确认'
 const pretty = (value) => JSON.stringify(value, null, 2)
 function dateTime(value) {
@@ -61,9 +60,9 @@ watch(() => [board.accessMode, board.accessState, board.conn], ([mode, access, c
   if (mode === 'local' && access === 'ready' && connection === 'open') controller.connect()
   else controller.disconnect()
 }, { immediate: true, flush: 'sync' })
-onMounted(() => { poll = setInterval(() => { if (controller.needsPoll() && !model.statusReading) void controller.readStatus(false) }, 2000) })
+useInterval(() => { if (controller.needsPoll() && !model.statusReading) void controller.readStatus(false) }, 2000)
 onUnmounted(() => {
-  clearInterval(poll); controller.dispose()
+  controller.dispose()
   for (const timer of timers) clearTimeout(timer)
   for (const url of urls) URL.revokeObjectURL(url)
   timers.clear(); urls.clear()

@@ -2,6 +2,7 @@
 import { ref, computed, onMounted } from 'vue'
 import { useRoute } from 'vue-router'
 import { useBoard, initializeAccess, login, logout, startSSE } from './store'
+import { fmtTime } from './utils'
 
 const route = useRoute()
 const board = useBoard()
@@ -19,19 +20,11 @@ const navs = [
   { to: '/settings', label: '设置', ico: '⚙' }
 ]
 
-function fmtTime(ts) {
-  if (!ts) return '—'
-  return new Date(ts * 1000).toTimeString().slice(0, 8)
-}
-
 const connText = computed(() => ({
   open: '已连接',
   error: '断开重连中',
   idle: '未连接'
 }[board.conn] || ''))
-
-const snapshotAt = computed(() => board.snapshot ? fmtTime(board.snapshot.now_ts) : '—')
-const snapshotDate = computed(() => board.snapshot ? board.snapshot.date : '')
 
 async function doLogin() {
   if (busy.value) return
@@ -46,10 +39,6 @@ async function doLogin() {
   } finally {
     busy.value = false
   }
-}
-
-async function doLogout() {
-  await logout()
 }
 
 async function connect() {
@@ -120,11 +109,11 @@ onMounted(connect)
           <span class="dot" :class="board.conn === 'open' ? 'on' : (board.conn === 'error' ? 'off' : 'wait')"></span>
           {{ connText }}
         </span>
-        <span class="meta" v-if="snapshotDate">日期 {{ snapshotDate }} · 快照 {{ snapshotAt }}</span>
+        <span class="meta" v-if="board.snapshot?.date">日期 {{ board.snapshot.date }} · 快照 {{ fmtTime(board.snapshot.now_ts) }}</span>
         <span class="spacer"></span>
         <span class="meta" v-if="board.accessMode === 'local'" data-testid="local-mode">本地模式 · 无需看板账号</span>
         <span class="meta" v-else-if="board.role">{{ board.user }}（{{ board.role }}）</span>
-        <button v-if="board.accessMode === 'account'" class="btn ghost" @click="doLogout">退出</button>
+        <button v-if="board.accessMode === 'account'" class="btn ghost" @click="logout">退出</button>
       </div>
       <div class="content">
         <router-view />

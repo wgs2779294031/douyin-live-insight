@@ -189,6 +189,44 @@ def test_finite_retry_survives_restart_and_wall_clock_jumps(tmp_path):
         engine.close()
 
 
+@pytest.mark.parametrize("schema", [1, 2])
+def test_legacy_cooldown_without_error_does_not_block_another_segment(tmp_path, schema):
+    from scripts.asr_sweep import _sealed
+
+    clock, calls = Clock(), []
+    first = closed(tmp_path, "A")
+
+    def recognize(path):
+        calls.append((path.parent, path.name))
+        if calls[-1] == first:
+            raise ValueError("generated failure")
+        return recognized(path)
+
+    engine = make(tmp_path, clock, recognize=recognize)
+    try:
+        pump(engine, clock, lambda: len(calls) == 1)
+    finally:
+        engine.close()
+    record = audio.read_json(engine.path)
+    record.pop("checksum")
+    record["schema"] = schema
+    if schema == 1:
+        record.pop("cleanup")
+    for entry in record["entries"].values():
+        entry.pop("last_error")
+    audio.atomic_json(engine.path, _sealed(record))
+
+    second = closed(tmp_path, "B")
+    engine = make(tmp_path, clock, recognize=recognize)
+    try:
+        pump(engine, clock, lambda: second in calls, maximum=20)
+        assert calls == [first, second]
+        clock.advance(30)
+        pump(engine, clock, lambda: calls.count(first) == 2)
+    finally:
+        engine.close()
+
+
 def test_global_model_failure_has_one_budget_and_projection_still_completes(tmp_path):
     sources = [closed(tmp_path, "A"), closed(tmp_path, "B")]
     projected = closed(tmp_path, "C")

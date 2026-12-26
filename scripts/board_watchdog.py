@@ -31,6 +31,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import suppress
 import os
 import signal
 import subprocess
@@ -61,6 +62,7 @@ LAUNCH_POLL = 2.0            # 复探轮询间隔（秒）
 FAIL_LIMIT = 3               # 连续拉起失败多少次告警
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from process_info import pid_alive  # noqa: E402
 try:                          # 告警是尽力而为：notify 挂掉不能让看护瘫痪
     import notify  # noqa: E402
 except Exception:             # pragma: no cover - 环境异常兜底
@@ -72,42 +74,11 @@ _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 def log(msg: str) -> None:
     """打控制台 + 追加 data/board_watchdog.log（隐藏运行下文件日志是排查主渠道）。"""
-    try:
+    with suppress(Exception):
         print("[看板看护 %s] %s" % (time.strftime("%H:%M:%S"), msg), flush=True)
-    except Exception:
-        pass
-    try:
+    with suppress(Exception):
         with open(LOG_PATH, "a", encoding="utf-8") as f:
             f.write(time.strftime("[%Y-%m-%d %H:%M:%S] ") + msg + "\n")
-    except Exception:
-        pass
-
-
-def pid_alive(pid: int) -> bool:
-    """⚠️ 绝不能用 os.kill(pid, 0) 判活：Windows 上 os.kill 对 0 号信号会直接
-    TerminateProcess，把正在跑的实例杀掉（本项目踩过，实现抄 stream_recorder）。"""
-    if pid <= 0:
-        return False
-    if os.name != "nt":
-        try:
-            os.kill(pid, 0)
-            return True
-        except Exception:
-            return False
-    import ctypes
-    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-    STILL_ACTIVE = 259
-    k32 = ctypes.windll.kernel32
-    h = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
-    if not h:
-        return False
-    try:
-        code = ctypes.c_ulong()
-        if not k32.GetExitCodeProcess(h, ctypes.byref(code)):
-            return False
-        return code.value == STILL_ACTIVE
-    finally:
-        k32.CloseHandle(h)
 
 
 # ---------------------------------------------------------------- 探活 / 拉起
@@ -124,11 +95,9 @@ def board_alive(timeout: float = PROBE_TIMEOUT,
 
 def resolve_python() -> str:
     """跑看板用的解释器：优先仓内 venv（六路同一套依赖），否则当前解释器。"""
-    try:
+    with suppress(Exception):
         if VENV_PY.exists():
             return str(VENV_PY)
-    except Exception:
-        pass
     return sys.executable
 
 
@@ -149,11 +118,9 @@ def launch_board(python_exe: Optional[str] = None,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     finally:
-        try:
+        with suppress(Exception):
             if hasattr(fh, "close"):
                 fh.close()                            # Popen 已复制句柄给子进程
-        except Exception:
-            pass
     return proc
 
 
@@ -264,11 +231,9 @@ class Guard:
 
 def _rotate_log(max_bytes: int = 5 * 1024 * 1024) -> None:
     """日志超 5MB 轮转成 .old，防止无限膨胀（同 run_watchdog）。"""
-    try:
+    with suppress(Exception):
         if LOG_PATH.exists() and LOG_PATH.stat().st_size > max_bytes:
             LOG_PATH.replace(LOG_PATH.with_suffix(".log.old"))
-    except Exception:
-        pass
 
 
 def main(argv: Optional[list] = None) -> int:
@@ -301,10 +266,8 @@ def main(argv: Optional[list] = None) -> int:
         sig = getattr(signal, sig_name, None)
         if sig is None:
             continue
-        try:
+        with suppress(Exception):
             signal.signal(sig, _terminate)
-        except Exception:
-            pass
 
     log("启动：探活 %s（每 %.0fs / 超时 %.0fs）｜拉起后复探 %.0fs｜连续 %d 次失败告警｜pid=%d"
         % (SNAPSHOT_URL, args.interval, PROBE_TIMEOUT, LAUNCH_WAIT, FAIL_LIMIT, os.getpid()))
@@ -316,10 +279,8 @@ def main(argv: Optional[list] = None) -> int:
         log("收到退出信号，退出（看板进程不随之退出）")
         return 0
     finally:
-        try:
+        with suppress(Exception):
             PIDFILE.unlink(missing_ok=True)     # 退出即清，防双开靠它
-        except Exception:
-            pass
 
 
 if __name__ == "__main__":

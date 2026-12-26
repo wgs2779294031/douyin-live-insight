@@ -1,11 +1,12 @@
 <script setup>
 import { ref, computed, onMounted, onUnmounted, watch } from 'vue'
 import { api, usageDisplay, useBoard } from '../store'
-import { fmtN, fmtTime, fmtMin, fmtDur, pct, levelText } from '../utils'
+import { fmtN, fmtTime, fmtDur, pct, levelText } from '../utils'
 import KpiCard from '../components/KpiCard.vue'
 import TrendChart from '../components/TrendChart.vue'
 import DanmuFeed from '../components/DanmuFeed.vue'
 import LocalMaterials from '../components/LocalMaterials.vue'
+import UsageDetails from '../components/UsageDetails.vue'
 
 const board = useBoard()
 const dates = ref([])
@@ -19,16 +20,13 @@ const err = ref('')
 const initialQuery = new URLSearchParams(window.location.search)
 let preferredTag = initialQuery.get('tag') || ''
 let tagSequence = 0
-let reviewSequence = 0
 let resourceEpoch = 0
-let taskSequence = 0
 let disposed = false
 let bfTimer = null
 const bfTask = ref(null)
 const taskUsage = ref(null)
 const taskUsageReading = ref(false)
 const taskUsageNotice = ref('')
-let taskUsageSequence = 0
 const bfReading = ref(false)
 const bfPosting = ref(false)
 const bfFresh = ref(false)
@@ -36,8 +34,6 @@ const bfUncertain = ref(false)
 const bfMsg = ref('')
 const recovery = ref({})
 const storageWarning = ref('')
-const taskStates = new Set(['starting', 'running', 'succeeded', 'partial', 'failed', 'blocked',
-  'interrupted', 'unknown', 'legacy_unverified', 'not_requested'])
 const taskLabels = {
   starting: '启动中', running: '正在生成', succeeded: '成功', partial: '部分成功', failed: '失败',
   blocked: '已暂停或被阻断', interrupted: '已中断', unknown: '结果未知',
@@ -62,16 +58,35 @@ const taskReasons = {
   interrupted: '任务被中断，不会自动重跑'
 }
 const bfState = computed(() => bfTask.value?.state || 'not_requested')
-const bfActive = computed(() => bfFresh.value && ['starting', 'running'].includes(bfState.value))
+const activeTask = (state) => state === 'starting' || state === 'running'
 const bfLabel = computed(() => bfPosting.value ? '正在确认接单' : (!bfFresh.value
   ? '状态待确认' : taskLabels[bfState.value] || '结果未知'))
 const bfDisabled = computed(() => !tag.value || !date.value || bfReading.value || bfPosting.value
-  || bfUncertain.value || bfActive.value || !bfFresh.value)
+  || bfUncertain.value || !bfFresh.value || activeTask(bfState.value))
 const bfExisting = computed(() => !!bfTask.value?.task_id || bfState.value === 'legacy_unverified')
 const bfRedoDisabled = computed(() => bfDisabled.value || bfTask.value?.can_redo === false)
 const bfReason = computed(() => bfFresh.value ? (taskReasons[bfTask.value?.reason] || '') : '')
 const context = () => ({ tag: tag.value, date: date.value, epoch: resourceEpoch })
 const isCurrent = (ctx) => !disposed && ctx.epoch === resourceEpoch && ctx.tag === tag.value && ctx.date === date.value
+// Task reads and submissions compete for the same receipt. Usage and review data refresh independently.
+const pending = new Map()
+async function request(ctx, busy, run, onError) {
+  const key = busy === bfPosting ? bfReading : busy
+  const current = () => isCurrent(ctx) && pending.get(key) === run
+  pending.set(key, run)
+  busy.value = true
+  try {
+    return await run(current)
+  } catch (error) {
+    if (current()) onError(error)
+    return false
+  } finally {
+    if (current()) {
+      pending.delete(key)
+      busy.value = false
+    }
+  }
+}
 const recoveryKey = (ctx) => 'review-portrait-task:v1:' + JSON.stringify([ctx.tag, ctx.date])
 function readRecovery(ctx) {
   try {
@@ -101,7 +116,7 @@ function saveRecovery(ctx, saved, expectedRequest = '') {
 function normalizeTask(response, ctx, expectedId = '') {
   const raw = response?.task || (typeof response?.status === 'object' ? response.status : response)
   const state = raw?.state || raw?.status
-  if (!raw || raw.tag !== ctx.tag || raw.data_date !== ctx.date || !taskStates.has(state)
+  if (!raw || raw.tag !== ctx.tag || raw.data_date !== ctx.date || typeof state !== 'string' || !Object.hasOwn(taskLabels, state)
     || (expectedId && raw.task_id !== expectedId)
     || (!['legacy_unverified', 'not_requested'].includes(state) && (typeof raw.task_id !== 'string' || !raw.task_id))) {
     throw new Error('Unverified task receipt')
@@ -109,17 +124,19 @@ function normalizeTask(response, ctx, expectedId = '') {
   return { ...raw, state }
 }
 function clearPoll() { if (bfTimer) clearTimeout(bfTimer); bfTimer = null }
-function schedulePoll(ctx, task) {
+function acceptTask(ctx, task, message = '') {
+  bfTask.value = task
+  bfFresh.value = true
+  bfUncertain.value = false
+  bfMsg.value = message
   clearPoll()
-  if (isCurrent(ctx) && ['starting', 'running'].includes(task.state)) {
+  if (isCurrent(ctx) && activeTask(task.state)) {
     const taskId = task.task_id
     bfTimer = setTimeout(() => lookupTask(ctx, { taskId }), 3000)
   }
+  if (['succeeded', 'partial'].includes(task.state)) loadReview(ctx)
 }
-function countValue(key) {
-  const n = bfTask.value?.counts?.[key]
-  return numberValue(n)
-}
+const countValue = (key) => numberValue(bfTask.value?.counts?.[key])
 function numberValue(n) {
   return Number.isSafeInteger(n) && n >= 0 ? String(n) : '未记录'
 }
@@ -131,14 +148,12 @@ function taskTime(value) {
 async function lookupTask(ctx = context(), ids = null, userInitiated = false) {
   if (!ctx.tag || !ctx.date || !isCurrent(ctx)) return false
   clearPoll()
-  const sequence = ++taskSequence
   bfFresh.value = false
-  bfReading.value = true
   const saved = recovery.value
   const lookup = ids || { taskId: saved.task_id || '', requestId: saved.task_id ? '' : saved.request_id || '' }
-  try {
+  return request(ctx, bfReading, async (current) => {
     const response = await api.reviewBackfillStatus(ctx.tag, ctx.date, { ...lookup, userInitiated })
-    if (!isCurrent(ctx) || sequence !== taskSequence) return false
+    if (!current()) return false
     const task = normalizeTask(response, ctx, lookup.taskId)
     if (task.state === 'not_requested' && saved.request_id) {
       bfTask.value = null
@@ -146,25 +161,15 @@ async function lookupTask(ctx = context(), ids = null, userInitiated = false) {
       bfMsg.value = '本次提交尚未找到，接单结果仍待确认。请主动查询；不会自动重新提交。'
       return false
     }
-    bfTask.value = task
-    bfFresh.value = true
-    bfUncertain.value = false
-    bfMsg.value = ''
     if (task.task_id) saveRecovery(ctx, { ...saved, task_id: task.task_id })
-    schedulePoll(ctx, task)
-    if (['succeeded', 'partial'].includes(task.state)) loadReview(ctx)
+    acceptTask(ctx, task)
     return true
-  } catch (error) {
-    if (isCurrent(ctx) && sequence === taskSequence) {
-      bfUncertain.value = true
-      bfMsg.value = error.code === 'task_confirmation_required'
-        ? '请点击“查询任务状态”确认现有记录。重新连接后不会自动查询、重试或追加任务。'
-        : '任务状态读取失败，当前状态待确认。请主动查询；这不会重新执行模型。'
-    }
-    return false
-  } finally {
-    if (isCurrent(ctx) && sequence === taskSequence) bfReading.value = false
-  }
+  }, (error) => {
+    bfUncertain.value = true
+    bfMsg.value = error.code === 'task_confirmation_required'
+      ? '请点击“查询任务状态”确认现有记录。重新连接后不会自动查询、重试或追加任务。'
+      : '任务状态读取失败，当前状态待确认。请主动查询；这不会重新执行模型。'
+  })
 }
 async function doBackfill(force = false) {
   if (bfDisabled.value || (force && bfRedoDisabled.value)) return
@@ -179,32 +184,21 @@ async function doBackfill(force = false) {
   }
   const requestId = window.crypto.randomUUID()
   saveRecovery(ctx, { request_id: requestId })
-  const sequence = ++taskSequence
   clearPoll()
   bfTask.value = null
   bfFresh.value = false
-  bfPosting.value = true
   bfUncertain.value = true
   bfMsg.value = '正在确认接单；刷新不会自动再次提交，请主动查询任务状态。'
-  try {
+  return request(ctx, bfPosting, async (current) => {
     const response = await api.reviewBackfill(ctx.tag, ctx.date, force, requestId)
     const task = normalizeTask(response, ctx)
     if (!task.task_id) throw new Error('Missing task identity')
     saveRecovery(ctx, { request_id: requestId, task_id: task.task_id }, requestId)
-    if (!isCurrent(ctx) || sequence !== taskSequence) return
-    bfTask.value = task
-    bfFresh.value = true
-    bfUncertain.value = false
-    bfMsg.value = response.reused ? '已读取已有任务，没有创建新的执行。' : '任务已登记；实际进度以任务状态为准。'
-    schedulePoll(ctx, task)
-    if (['succeeded', 'partial'].includes(task.state)) loadReview(ctx)
-  } catch (_) {
-    if (isCurrent(ctx) && sequence === taskSequence) {
-      bfMsg.value = '提交结果待确认，可能已经接单。请查询本次提交；不会自动重试或追加任务。'
-    }
-  } finally {
-    if (isCurrent(ctx) && sequence === taskSequence) bfPosting.value = false
-  }
+    if (!current()) return
+    acceptTask(ctx, task, response.reused ? '已读取已有任务，没有创建新的执行。' : '任务已登记；实际进度以任务状态为准。')
+  }, () => {
+    bfMsg.value = '提交结果待确认，可能已经接单。请查询本次提交；不会自动重试或追加任务。'
+  })
 }
 async function loadDates() {
   try {
@@ -231,46 +225,37 @@ async function loadTags(selectedDate, previousTag) {
 }
 async function loadReview(ctx = context()) {
   if (!ctx.tag || !ctx.date || !isCurrent(ctx)) return
-  const sequence = ++reviewSequence
-  loading.value = true
   err.value = ''
-  try {
+  return request(ctx, loading, async (current) => {
     const result = await api.review(ctx.date, ctx.tag)
-    if (!isCurrent(ctx) || sequence !== reviewSequence) return
-    data.value = result
-  } catch (_) {
-    if (isCurrent(ctx) && sequence === reviewSequence) {
-      err.value = '落盘数据读取失败，请只读刷新；不会生成画像。'
-      data.value = null
-    }
-  } finally { if (isCurrent(ctx) && sequence === reviewSequence) loading.value = false }
+    if (current()) data.value = result
+  }, () => {
+    err.value = '落盘数据读取失败，请只读刷新；不会生成画像。'
+    data.value = null
+  })
 }
 function refreshCurrent() { loadReview(); lookupTask(context(), null, true) }
 async function loadTaskUsage(taskId = bfTask.value?.task_id, ctx = context()) {
   if (!taskId || !isCurrent(ctx)) return
-  const sequence = ++taskUsageSequence
   taskUsage.value = null
-  taskUsageReading.value = true
   taskUsageNotice.value = ''
-  try {
+  return request(ctx, taskUsageReading, async (current) => {
     const result = await api.llmUsage({ task_id: taskId, tag: ctx.tag, data_date: ctx.date, purpose: 'review' })
-    if (!isCurrent(ctx) || sequence !== taskUsageSequence || bfTask.value?.task_id !== taskId) return
+    if (!current() || bfTask.value?.task_id !== taskId) return
     if (result.scope?.kind !== 'task' || result.scope.task_id !== taskId
       || result.scope.room_tag !== ctx.tag || result.scope.data_date !== ctx.date) throw new Error('Wrong usage scope')
     taskUsage.value = result
-  } catch (_) {
-    if (isCurrent(ctx) && sequence === taskUsageSequence) taskUsageNotice.value = '任务用量读取失败，请只读重查；任务状态与费用覆盖分别判断。'
-  } finally {
-    if (isCurrent(ctx) && sequence === taskUsageSequence) taskUsageReading.value = false
-  }
+  }, () => {
+    taskUsageNotice.value = '任务用量读取失败，请只读重查；任务状态与费用覆盖分别判断。'
+  })
 }
-watch(bfTask, (task) => {
-  ++taskUsageSequence
-  taskUsage.value = null; taskUsageReading.value = false; taskUsageNotice.value = ''
-  if (task?.task_id && bfFresh.value) loadTaskUsage(task.task_id)
-})
-watch(bfFresh, (fresh) => {
-  if (!fresh) { ++taskUsageSequence; taskUsage.value = null; taskUsageReading.value = false }
+watch([bfTask, bfFresh], ([task, fresh], [previous]) => {
+  if (fresh && task === previous) return
+  pending.delete(taskUsageReading)
+  taskUsage.value = null
+  taskUsageReading.value = false
+  if (task !== previous) taskUsageNotice.value = ''
+  if (task?.task_id && fresh) loadTaskUsage(task.task_id)
 })
 const roomUsage = computed(() => {
   const value = data.value?.llm
@@ -283,7 +268,8 @@ const usageCards = computed(() => [{ key: 'room', title: '所选主播的已记�
     hint: `任务 ${bfTask.value.task_id} · 材料日期 ${date.value}`, view: usageDisplay(taskUsage.value) }] : [])])
 watch(date, (value, previous) => { loadTags(value, tag.value) }, { flush: 'sync' })
 watch([date, tag], () => {
-  ++resourceEpoch; ++reviewSequence; ++taskSequence
+  ++resourceEpoch
+  pending.clear()
   clearPoll()
   data.value = null; loading.value = false; err.value = ''
   bfTask.value = null; bfFresh.value = false; bfReading.value = false; bfPosting.value = false
@@ -297,77 +283,49 @@ watch([date, tag], () => {
   loadReview(ctx); lookupTask(ctx)
 }, { flush: 'sync' })
 onMounted(loadDates)
-onUnmounted(() => { disposed = true; ++resourceEpoch; ++tagSequence; ++reviewSequence; ++taskSequence; clearPoll() })
+onUnmounted(() => { disposed = true; clearPoll() })
 
 // ---------- 派生 ----------
 // 名册里有、但这天未观察到旧聚合材料的号。单独一组，
 // 让人能分清「今天没播」和「这个号没在监控里」。
 const quietTags = computed(() => allTags.value.filter((x) => !tags.value.includes(x)))
 
-const onlineSeries = computed(() => {
-  if (!data.value) return []
-  const pts = data.value.stats.online_series || []
-  return [{ name: '在线', color: '#4c8dff', points: pts }]
-})
-
-const danmuSeries = computed(() => {
-  if (!data.value) return []
-  const pts = (data.value.danmu.permin || []).map((x) => [x.ts, x.danmaku])
-  return [{ name: '弹幕', color: '#9a6bff', points: pts }]
-})
-
-const sentimentSeries = computed(() => {
-  if (!data.value) return []
-  const arr = data.value.portrait.series || []
-  const pick = (key) => arr.map((x) => [x.ts, (x.sentiment && x.sentiment[key]) || 0])
+const charts = computed(() => {
+  const points = (data.value.danmu.permin || []).map((x) => [x.ts, x.danmaku])
   return [
-    { name: '正向', color: '#30a46c', points: pick('positive') },
-    { name: '中性', color: '#8b97a5', points: pick('neutral') },
-    { name: '负向', color: '#e5484d', points: pick('negative') }
+    { title: '每分钟弹幕量', sub: points.length + ' 个分钟点', series: [{ name: '弹幕', color: '#9a6bff', points }] },
+    { title: '在线人数', sub: '每分钟取最后一点', series: [{ name: '在线', color: '#4c8dff', points: data.value.stats.online_series || [] }] }
   ]
 })
+const portrait = computed(() => data.value?.portrait.latest?.portrait || null)
+const portSeries = computed(() => data.value?.portrait.series || [])
+const sentiments = [
+  { key: 'positive', label: '正', name: '正向', color: '#30a46c', tone: 'green' },
+  { key: 'neutral', label: '中', name: '中性', color: '#8b97a5', tone: 'dim' },
+  { key: 'negative', label: '负', name: '负向', color: '#e5484d', tone: 'red' }
+]
+const sentimentSeries = computed(() => sentiments.map(({ key, name, color }) => ({
+  name, color, points: portSeries.value.map((x) => [x.ts, x.sentiment?.[key] || 0])
+})))
 
-const portrait = computed(() => (data.value && data.value.portrait.latest && data.value.portrait.latest.portrait) || null)
-const portSeries = computed(() => (data.value && data.value.portrait.series) || [])
-const coldEvents = computed(() => (data.value && data.value.coldline.events) || [])
+const coldEvents = computed(() => data.value?.coldline.events || [])
 // 默认喂「互动流」：只含 danmaku/gift。全部事件（进入/点赞）占 95%，
 // 直接喂 latest 会出现满屏"进入了直播间"（2026-10-25 反馈）。
 // 旧后端没有 latest_interactive 字段 → 退回 latest，由 DanmuFeed 自己筛。
-const feedItems = computed(() => {
-  const dd = (data.value && data.value.danmu) || {}
-  return dd.latest_interactive || dd.latest || []
-})
-const allItems = computed(() => (data.value && data.value.danmu.latest) || [])
+const allItems = computed(() => data.value?.danmu.latest || [])
+const feedItems = computed(() => data.value?.danmu.latest_interactive || allItems.value)
 
-const kpis = computed(() => {
-  if (!data.value) return null
-  const d = data.value
-  const cl = d.coldline || {}
-  return {
-    danmu: d.danmu.danmaku_count != null ? d.danmu.danmaku_count : d.danmu.total,
-    events: d.danmu.total,
-    peak: d.stats.peak_online,
-    pv: d.stats.total_pv,
-    // 冷场次数优先用规则层（cold_events_*.jsonl）：它跟开不开 LLM 无关。
-    // 老数据没有这个文件时退回数 coldline 的 cold_start。
-    cold: cl.count != null ? cl.count : coldEvents.value.length,
-    coldSec: cl.total_seconds || 0,
-    coldSource: cl.source || 'none'
-  }
-})
-
+// 冷场次数优先用规则层（cold_events_*.jsonl）：它跟开不开 LLM 无关。
+// 老数据没有这个文件时退回数 coldline 的 cold_start。
+const coldCount = computed(() => data.value?.coldline?.count ?? coldEvents.value.length)
+const coldDuration = computed(() => fmtDur(data.value?.coldline?.total_seconds || 0))
 // 规则层场次（有起止和时长）；没有规则层文件的老场次是空数组
-const coldSessions = computed(() => (data.value && data.value.coldline.sessions) || [])
+const coldSessions = computed(() => data.value?.coldline.sessions || [])
 
 const coldSub = computed(() => {
-  const k = kpis.value
-  if (!k) return ''
-  if (k.coldSource === 'rules') {
-    return '规则层统计 · 累计 ' + fmtDur(k.coldSec)
-  }
-  if (k.coldSource === 'llm') {
-    return '旧口径（这天没有规则层冷场文件）· 按台词事件数'
-  }
+  const source = data.value?.coldline?.source
+  if (source === 'rules') return '规则层统计 · 累计 ' + coldDuration.value
+  if (source === 'llm') return '旧口径（这天没有规则层冷场文件）· 按台词事件数'
   return '这天的规则层与 LLM 层都没有冷场记录'
 })
 </script>
@@ -439,22 +397,7 @@ const coldSub = computed(() => {
       <p class="task-help">仅覆盖已落盘指标，不是提供商完整账单。SDK 尝试不是 HTTP 次数；画像点、生成次数与指标记录分别统计，任务成功不代表费用覆盖完整。</p>
       <template v-if="card.key === 'task'"><button class="btn ghost" :disabled="taskUsageReading" @click="loadTaskUsage()" data-testid="task-usage-refresh">{{ taskUsageReading ? '只读读取用量中…' : '只读重查任务用量' }}</button><p v-if="taskUsageNotice" class="task-notice" data-testid="task-usage-notice">{{ taskUsageNotice }}</p></template>
       <p v-if="!card.view.available" class="task-notice">用量口径待确认，不能据此认为用量或费用为零。</p>
-      <template v-else>
-        <div class="task-state" :data-testid="card.key + '-usage-coverage'">{{ card.view.coverage }}</div>
-        <div class="task-details">指标记录 {{ card.view.records }} · SDK 尝试 {{ card.view.attempts }} · 未发送记录 {{ card.view.notSent }} · 失败记录 {{ card.view.failed }}</div>
-        <div class="task-details">已知输入 {{ card.view.input }} token · 已知输出 {{ card.view.output }} token</div>
-        <div v-for="gap in card.view.gaps" :key="gap" class="task-notice">{{ gap }}</div>
-        <p class="task-help">探测记录 {{ card.view.probeRecords }} · 连接测试记录 {{ card.view.testRecords }}；{{ card.view.diagnosticsExcluded ? '独立标记，不计上述业务用量与估算' : '诊断纳入口径待确认' }}。未落盘消费者不在统计内。</p>
-        <p v-if="!card.view.estimates.length" class="task-notice" :data-testid="card.key + '-estimate-missing'">没有可用估价依据，不代表费用为零；可能缺少已知 usage 或发送时价格快照。</p>
-        <div v-for="estimate in card.view.estimates" :key="estimate.currency" class="estimate-row" :data-testid="card.key + '-estimate'">
-          <b>{{ estimate.partial ? '已知部分估算' : '已记录部分估算' }}：{{ estimate.currency }} {{ estimate.amount }}</b>
-          <div>已定价分量 {{ estimate.priced }} · 缺价格分量 {{ estimate.unpriced }}；币种分列，不换汇合并。</div>
-          <div>发送时价格版本：{{ estimate.versions.join('、') || '未记录' }}</div>
-          <div v-for="snapshot in estimate.snapshots" :key="snapshot.version">{{ snapshot.source }} · 版本 {{ snapshot.version }} · 快照保存时点 {{ snapshot.saved_at }}</div>
-        </div>
-        <details v-if="card.view.days.length" class="task-details"><summary>按实际调用日查看（与材料日期分别统计）</summary><div v-for="row in card.view.days" :key="row.day">{{ row.day }} · SDK 尝试 {{ row.attempts }} · 已知输入 {{ row.input }} / 输出 {{ row.output }} token</div></details>
-        <details v-if="card.view.providers.length" class="task-details"><summary>按发送时提供商 / 模型查看</summary><div v-for="row in card.view.providers" :key="row.provider + ':' + row.model">{{ row.provider }} / {{ row.model }} · 指标 {{ row.records }} · SDK 尝试 {{ row.attempts }} · 已知输入 {{ row.input }} / 输出 {{ row.output }} token</div></details>
-      </template>
+      <UsageDetails v-else :scope="card.key" :view="card.view" />
     </section>
   </div>
 
@@ -485,21 +428,17 @@ const coldSub = computed(() => {
     </div>
     <template v-else>
     <div class="grid-kpi">
-      <KpiCard k="弹幕条数" :v="fmtN(kpis.danmu)" :s="'真弹幕 · 全部事件 ' + fmtN(kpis.events) + ' 条'" />
-      <KpiCard k="在线峰值" :v="fmtN(kpis.peak)" :s="'采样点 ' + (data.stats.points || 0) + ' 条'" tone="blue" />
-      <KpiCard k="累计观看 PV" :v="fmtN(kpis.pv)" s="最后一条 room_user_seq" />
-      <KpiCard k="冷场次数" :v="kpis.cold" :s="coldSub" />
-      <KpiCard k="冷场总时长" :v="fmtDur(kpis.coldSec)" :s="coldSessions.length ? '共 ' + coldSessions.length + ' 段' : '—'" />
+      <KpiCard k="弹幕条数" :v="fmtN(data.danmu.danmaku_count ?? data.danmu.total)" :s="'真弹幕 · 全部事件 ' + fmtN(data.danmu.total) + ' 条'" />
+      <KpiCard k="在线峰值" :v="fmtN(data.stats.peak_online)" :s="'采样点 ' + (data.stats.points || 0) + ' 条'" tone="blue" />
+      <KpiCard k="累计观看 PV" :v="fmtN(data.stats.total_pv)" s="最后一条 room_user_seq" />
+      <KpiCard k="冷场次数" :v="coldCount" :s="coldSub" />
+      <KpiCard k="冷场总时长" :v="coldDuration" :s="coldSessions.length ? '共 ' + coldSessions.length + ' 段' : '—'" />
     </div>
 
     <div class="grid-2" style="margin-top: 14px">
-      <div class="card">
-        <h3>每分钟弹幕量<span class="sub">{{ (data.danmu.permin || []).length }} 个分钟点</span></h3>
-        <TrendChart :series="danmuSeries" :height="160" :gap="180" />
-      </div>
-      <div class="card">
-        <h3>在线人数<span class="sub">每分钟取最后一点</span></h3>
-        <TrendChart :series="onlineSeries" :height="160" :gap="180" />
+      <div v-for="chart in charts" :key="chart.title" class="card">
+        <h3>{{ chart.title }}<span class="sub">{{ chart.sub }}</span></h3>
+        <TrendChart :series="chart.series" :height="160" :gap="180" />
       </div>
     </div>
 
@@ -514,9 +453,7 @@ const coldSub = computed(() => {
             <div v-if="portrait.sentiment">
               <div class="k" style="font-size: 11px; color: var(--dim)">情绪</div>
               <div style="display: flex; gap: 10px; margin-top: 4px; font-size: 13px">
-                <span style="color: var(--green)">正 {{ pct(portrait.sentiment.positive) }}</span>
-                <span style="color: var(--dim)">中 {{ pct(portrait.sentiment.neutral) }}</span>
-                <span style="color: var(--red)">负 {{ pct(portrait.sentiment.negative) }}</span>
+                <span v-for="item in sentiments" :key="item.key" :style="{ color: 'var(--' + item.tone + ')' }">{{ item.label }} {{ pct(portrait.sentiment[item.key]) }}</span>
               </div>
             </div>
             <div v-if="portrait.consumption_intent">
@@ -577,7 +514,7 @@ const coldSub = computed(() => {
           <h3 id="review-cold-records-title">
             冷场记录
             <span class="sub">
-              {{ coldSessions.length ? coldSessions.length + ' 段 · 累计 ' + fmtDur(kpis.coldSec) : '最多 50 条台词' }}
+              {{ coldSessions.length ? coldSessions.length + ' 段 · 累计 ' + coldDuration : '最多 50 条台词' }}
             </span>
           </h3>
           <div
@@ -639,12 +576,11 @@ const coldSub = computed(() => {
 }
 .cold-records-body:focus-visible { outline: 2px solid var(--blue); border-radius: 4px; }
 .portrait-task { margin-bottom: 14px; }
-.task-help { color: var(--dim); font-size: 12px; line-height: 1.8; margin: 8px 0; }
+.task-help, .usage-card :deep(.task-help) { color: var(--dim); font-size: 12px; line-height: 1.8; margin: 8px 0; }
 .task-actions { display: flex; flex-wrap: wrap; gap: 8px; margin: 12px 0; }
-.task-state { font-size: 14px; font-weight: 600; margin: 8px 0; }
-.task-notice { color: var(--amber); font-size: 12px; line-height: 1.8; margin: 6px 0; }
-.task-details { font-size: 12px; color: var(--ink-2); line-height: 1.9; overflow-wrap: anywhere; }
+.task-state, .usage-card :deep(.task-state) { font-size: 14px; font-weight: 600; margin: 8px 0; }
+.task-notice, .usage-card :deep(.task-notice) { color: var(--amber); font-size: 12px; line-height: 1.8; margin: 6px 0; }
+.task-details, .usage-card :deep(.task-details) { font-size: 12px; color: var(--ink-2); line-height: 1.9; overflow-wrap: anywhere; }
 .usage-cards { margin-bottom: 14px; }
 .usage-card h3 { margin-bottom: 6px; }
-.estimate-row { border: 1px solid var(--line-soft); border-radius: 6px; padding: 8px 10px; margin: 8px 0; font-size: 12px; line-height: 1.8; overflow-wrap: anywhere; }
 </style>

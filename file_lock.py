@@ -7,12 +7,36 @@ All writers of a protected resource must cooperate through this module.
 from __future__ import annotations
 
 import errno
+import json
 import math
 import os
+import shutil
+import tempfile
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
+from pathlib import Path
 from typing import Iterator
+
+
+def atomic_json(path, value, *, indent=None, newline=False, backup=False):
+    """Publish a complete UTF-8 document. Callers keep their existing transaction locks."""
+    path = Path(path)
+    fd, tmp = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(value, stream, ensure_ascii=False, indent=indent)
+            if newline:
+                stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        # A failed recovery copy must leave the private configuration intact.
+        if backup and os.path.isfile(path):
+            shutil.copy2(str(path), str(path) + ".bak")
+        os.replace(tmp, path)
+    finally:
+        with suppress(FileNotFoundError):
+            os.unlink(tmp)
 
 
 class _State:

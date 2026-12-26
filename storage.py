@@ -48,16 +48,18 @@ class JsonlStorage:
         return time.strftime("%Y-%m-%d", time.localtime())
 
     def _path_for(self, date_str: str) -> str:
-        if self.room:
-            name = f"danmu_{self.platform}_{self.room}_{date_str}.jsonl"
-        else:
-            name = f"danmu_{self.platform}_{date_str}.jsonl"
+        tag = f"_{self.room}" if self.room else ""
+        name = f"danmu_{self.platform}{tag}_{date_str}.jsonl"
         return os.path.join(self.output_dir, name)
 
     @property
     def current_path(self) -> Optional[str]:
         """当前文件路径（尚未写过则为 None）。多房间下便于日志/自检定位。"""
         return self._log_path
+
+    _logger = logger
+    _close_warning = "关闭旧落盘文件失败（不影响新文件）: %s"
+    _rotation_info = "跨天切分，已切换落盘文件到 %s"
 
     def _ensure_file(self) -> None:
         """确保当前文件句柄对应当天日期，跨天则切文件。
@@ -82,8 +84,9 @@ class JsonlStorage:
             try:
                 old_file.close()
             except Exception as e:  # noqa: BLE001 旧句柄关不掉不影响新文件
-                logger.warning("关闭旧落盘文件失败（不影响新文件）: %s", e)
-            logger.info("跨天切分，已切换落盘文件到 %s", path)
+                self._logger.warning(self._close_warning, e)
+            if self._rotation_info:
+                self._logger.info(self._rotation_info, path)
 
     def write(self, record: Dict[str, Any]) -> None:
         """写入一条记录（dict → 一行 JSON）。

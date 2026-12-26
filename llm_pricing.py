@@ -48,16 +48,10 @@ def _config(path):
 
 
 def _secrets(config, path=None):
-    llm = config.get("llm", {})
-    values = [llm.get("api_key"), llm.get("key")]
-    providers = llm.get("providers", {})
-    if isinstance(providers, dict):
-        for row in providers.values():
-            if isinstance(row, dict):
-                values.extend([row.get("api_key"), row.get("key")])
-    result = {value.strip() for value in values if isinstance(value, str) and value.strip()}
+    from llm_client import remember_llm_secrets, source_secret_set
+    result = set()
+    remember_llm_secrets(config.get("llm"), result)
     if path is not None:
-        from llm_client import source_secret_set
         result.update(source_secret_set(str(path)).copy())
     return result
 
@@ -148,8 +142,23 @@ def price_snapshot(config_path, provider, model):
         return None
 
 
+def _replace_bytes(path, data):
+    fd, temporary = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    except BaseException:
+        try:
+            os.unlink(temporary)
+        except OSError:
+            pass
+        raise
+
+
 def _write(path, value):
-    temporary = None
     try:
         raw = json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False).encode("utf-8") + b"\n"
         if len(raw) > 1024 * 1024 or path.is_symlink():
@@ -159,33 +168,12 @@ def _write(path, value):
         backup = Path(str(path) + ".bak")
         if backup.is_symlink():
             raise ValueError
-        backup_fd, backup_temp = tempfile.mkstemp(prefix=backup.name + ".", suffix=".tmp", dir=path.parent)
-        try:
-            with os.fdopen(backup_fd, "wb") as stream:
-                stream.write(before)
-                stream.flush()
-                os.fsync(stream.fileno())
-            os.replace(backup_temp, backup)
-        finally:
-            if os.path.exists(backup_temp):
-                os.unlink(backup_temp)
-        fd, temporary = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=path.parent)
-        with os.fdopen(fd, "wb") as stream:
-            stream.write(raw)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, path)
-        temporary = None
+        _replace_bytes(backup, before)
+        _replace_bytes(path, raw)
         if path.read_bytes() != raw:
             raise OSError
     except Exception:
         raise PriceError("price_storage_error") from None
-    finally:
-        if temporary is not None:
-            try:
-                os.unlink(temporary)
-            except OSError:
-                pass
 
 
 def save_prices(config_path, body):

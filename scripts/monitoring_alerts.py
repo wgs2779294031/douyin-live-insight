@@ -51,6 +51,18 @@ def _unique_object(pairs):
     return result
 
 
+def _roster_rows(roster_path):
+    limit = 1024 * 1024
+    with Path(roster_path).open("rb") as handle:
+        raw = handle.read(limit + 1)
+    if len(raw) > limit:
+        raise ValueError
+    doc = json.loads(raw, object_pairs_hook=_unique_object)
+    if not isinstance(doc, dict) or not isinstance(doc.get("anchors"), list):
+        raise ValueError
+    return doc["anchors"]
+
+
 def target_watch_enabled(roster_path, tag, expected_sec_uid=None):
     """True/False only for an unambiguous roster; None means unavailable.
 
@@ -60,15 +72,8 @@ def target_watch_enabled(roster_path, tag, expected_sec_uid=None):
     if not safe_tag(tag):
         return None
     try:
-        with Path(roster_path).open("rb") as handle:
-            raw = handle.read(1024 * 1024 + 1)
-        if len(raw) > 1024 * 1024:
-            return None
-        doc = json.loads(raw, object_pairs_hook=_unique_object)
-        rows = doc.get("anchors") if isinstance(doc, dict) else None
-        if not isinstance(rows, list):
-            return None
-        matches = [row for row in rows if isinstance(row, dict) and row.get("tag") == tag]
+        matches = [row for row in _roster_rows(roster_path)
+                   if isinstance(row, dict) and row.get("tag") == tag]
         if not matches:
             return False
         if len(matches) != 1:
@@ -150,13 +155,7 @@ def business_filename_unique(roster_path, tag, file_tag=None):
     if not safe_tag(file_tag):
         return False
     try:
-        with Path(roster_path).open("rb") as handle:
-            raw = handle.read(1024 * 1024 + 1)
-        doc = json.loads(raw, object_pairs_hook=_unique_object)
-        rows = doc.get("anchors") if isinstance(doc, dict) else None
-        if len(raw) > 1024 * 1024 or not isinstance(rows, list):
-            return False
-        for row in rows:
+        for row in _roster_rows(roster_path):
             other = row.get("tag") if isinstance(row, dict) else None
             if not isinstance(other, str):
                 return False
@@ -263,9 +262,8 @@ class MonitoringAlertState:
         if now < self._retry[action]["next_at"]:
             return None
         self._token += 1
-        event = NotificationEvent(action, self._token, probe if confirmed else "unknown")
-        self._pending = event
-        return event
+        self._pending = NotificationEvent(action, self._token, probe if confirmed else "unknown")
+        return self._pending
 
     def acknowledge(self, event, delivered, now):
         if event != self._pending:

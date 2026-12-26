@@ -6,7 +6,7 @@ as a pending/failed force attempt. Projection metadata is reconstructible.
 """
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from datetime import datetime
 from functools import wraps
 import hashlib
@@ -21,17 +21,16 @@ import tempfile
 import time
 
 from file_lock import FileLock
-from scripts import audio_segments as audio
+from scripts import audio_segments as audio, record_io
+from scripts.record_io import json_bytes as _bytes, sealed as _seal
 
 _NAME = re.compile(r"seg_([0-9]{4,})\.flv\Z")
 _GENERATION = re.compile(r"[0-9a-f]{32}\Z")
 _MAX_RESULT_BYTES = 16 * 1024 * 1024
 
 
-class ResultError(ValueError):
-    def __init__(self, reason):
-        self.reason = reason
-        super().__init__(reason)
+class ResultError(record_io.RecordError):
+    pass
 
 
 class WriterBusy(RuntimeError):
@@ -57,15 +56,6 @@ def _locked(function):
         with writer(data):
             return function(data, *args, **kwargs)
     return wrapped
-
-
-def _bytes(value):
-    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
-                      allow_nan=False).encode("utf-8")
-
-
-def _seal(value):
-    return dict(value, checksum=hashlib.sha256(_bytes(value)).hexdigest())
 
 
 def _supersedes(value):
@@ -113,21 +103,8 @@ def _check_lineage(result, digest, attempt, proof, *, require_current):
             raise ResultError("result_generation_missing")
 
 
-def _unique_object(pairs):
-    value = {}
-    for key, item in pairs:
-        if key in value:
-            raise ResultError("record_invalid")
-        value[key] = item
-    return value
-
-
-def _invalid_constant(_value):
-    raise ResultError("record_invalid")
-
-
 def _decode(raw):
-    return json.loads(raw, object_pairs_hook=_unique_object, parse_constant=_invalid_constant)
+    return record_io.decode(raw, ResultError("record_invalid"))
 
 
 def _check_record(value, kind):
@@ -157,23 +134,9 @@ def _regular(path, *, missing=False):
     return info
 
 
-def _identity(info):
-    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
-
-
 def _read(path, limit=_MAX_RESULT_BYTES):
-    before = _regular(path)
-    with path.open("rb") as stream:
-        if _identity(before) != _identity(os.fstat(stream.fileno())):
-            raise ResultError("output_changed")
-        raw = stream.read(limit + 1)
-        if len(raw) > limit:
-            raise ResultError("result_too_large")
-        if _identity(before) != _identity(os.fstat(stream.fileno())):
-            raise ResultError("output_changed")
-    if _identity(before) != _identity(_regular(path)):
-        raise ResultError("output_changed")
-    return raw
+    return record_io.read_bytes(path, _regular, limit, ResultError("output_changed"),
+                                overflow=ResultError("result_too_large"))
 
 
 def _json(path):
@@ -189,19 +152,9 @@ def _atomic(path, value):
     if len(raw) > _MAX_RESULT_BYTES:
         raise ResultError("result_too_large")
     _regular(path, missing=True)
-    fd, name = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=path.parent)
-    temporary = Path(name)
-    try:
-        with os.fdopen(fd, "wb") as stream:
-            stream.write(raw)
-            stream.flush()
-            os.fsync(stream.fileno())
-        _regular(path, missing=True)
-        os.replace(temporary, path)
-        if _read(path) != raw:
-            raise ResultError("commit_unverified")
-    finally:
-        temporary.unlink(missing_ok=True)
+    record_io.publish(path, raw, lambda target: _regular(target, missing=True))
+    if _read(path) != raw:
+        raise ResultError("commit_unverified")
 
 
 def _paths(data, folder, name=None, *, create=False):
@@ -324,25 +277,8 @@ def _load_projection(data, folder, path):
 
 
 def _file_digest(path):
-    before = _regular(path)
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        if _identity(before) != _identity(os.fstat(stream.fileno())):
-            raise ResultError("output_changed")
-        remaining = before.st_size
-        while remaining:
-            chunk = stream.read(min(65536, remaining))
-            if not chunk:
-                raise ResultError("output_changed")
-            digest.update(chunk)
-            remaining -= len(chunk)
-        if stream.read(1):
-            raise ResultError("output_changed")
-        if _identity(before) != _identity(os.fstat(stream.fileno())):
-            raise ResultError("output_changed")
-    if _identity(before) != _identity(_regular(path)):
-        raise ResultError("output_changed")
-    return before.st_size, digest.hexdigest()
+    before, digest = record_io.file_digest(path, _regular, ResultError("output_changed"), 65536)
+    return before.st_size, digest
 
 
 def _legacy_guard(data, folder):
@@ -407,14 +343,17 @@ def _current_text(data, folder, name):
     return result, digest, _current_text_for_result(data, folder, name, result, digest)
 
 
+def empty_status(name, reason):
+    return {"name": name, "result_committed": False, "current_result": False,
+            "projection_ready": False, "cleanup_eligible": False, "reusable": False,
+            "reason": reason, "generation": None, "source_id": None, "result_sha256": None,
+            "audio_cleaned": False, "history_usable": False,
+            "cleanup_state": "unconfirmed", "cleanup_reason": ""}
+
+
 def validate_success(data, folder, name):
     """Read-only facts; eligibility never performs audio deletion."""
-    status = {"name": name, "result_committed": False, "current_result": False,
-              "projection_ready": False, "cleanup_eligible": False, "reusable": False,
-              "reason": "result_missing", "generation": None,
-              "source_id": None, "result_sha256": None,
-              "audio_cleaned": False, "history_usable": False,
-              "cleanup_state": "unconfirmed", "cleanup_reason": ""}
+    status = empty_status(name, "result_missing")
     try:
         result, digest = _load_result(data, folder, name)
         status.update(result_committed=True, generation=result["generation"],
@@ -562,10 +501,8 @@ def finish_segment(data, folder, name, prepared, recognized, model_name):
         rows, audio_seconds = recognized
         commit_result(data, folder, name, prepared["closed"], generation, rows, audio_seconds, model_name)
     except Exception as error:
-        try:
+        with suppress(ValueError, OSError):  # The pending attempt still blocks any older success.
             fail_attempt(data, folder, name, generation)
-        except (ValueError, OSError):
-            pass  # The pending attempt still blocks any older success.
         status = validate_success(data, folder, name)
         return dict(status, state="failed", completed_now=False, inferred=True,
                     reason=getattr(error, "reason", "transcription_failed"))
@@ -625,10 +562,8 @@ def rebuild_projection(data, folder):
         _atomic(receipt, value)
         if _file_digest(speech) != (size, digest.hexdigest()):
             raise ResultError("projection_unverified")
-        try:
+        with suppress(OSError):  # A verified receipt/current output already supersedes intent.
             pending.unlink()
-        except OSError:
-            pass  # A verified receipt/current output already supersedes intent.
         return {"projection_ready": True, "reason": "complete", "rows": row_count}
     finally:
         temporary.unlink(missing_ok=True)

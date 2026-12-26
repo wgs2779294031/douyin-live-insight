@@ -19,8 +19,8 @@ start 幂等（已在跑就返回 already_running，不报错）—— 前端连
 """
 from __future__ import annotations
 
-import ctypes
 import json
+from contextlib import suppress
 import math
 import os
 import subprocess
@@ -28,6 +28,13 @@ import sys
 import threading
 import time
 from pathlib import Path
+
+if __package__:
+    from .process_info import pid_alive, process_create_time
+    from .watch_records import recent_rows
+else:
+    from process_info import pid_alive, process_create_time
+    from watch_records import recent_rows
 
 ROOT = Path(__file__).resolve().parent.parent
 DATA = ROOT / "data"
@@ -113,46 +120,6 @@ def _flags() -> int:
     return getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
-def pid_alive(pid: int) -> bool:
-    """⚠️ 不能用 os.kill(pid, 0)：Windows 上 os.kill 对 0 号信号会直接杀进程。"""
-    if pid <= 0:
-        return False
-    k32 = ctypes.windll.kernel32
-    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-    h = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
-    if not h:
-        return False
-    try:
-        code = ctypes.c_ulong()
-        if not k32.GetExitCodeProcess(h, ctypes.byref(code)):
-            return False
-        return code.value == 259      # STILL_ACTIVE
-    finally:
-        k32.CloseHandle(h)
-
-
-def process_create_time(pid: int) -> float | None:
-    """取进程创建时间（unix 秒）；拿不到返回 None。"""
-    if pid <= 0:
-        return None
-    k32 = ctypes.windll.kernel32
-    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-    h = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
-    if not h:
-        return None
-    try:
-        created, exited, kernel, user = (ctypes.c_ulonglong(0) for _ in range(4))
-        if not k32.GetProcessTimes(h, ctypes.byref(created), ctypes.byref(exited),
-                                   ctypes.byref(kernel), ctypes.byref(user)):
-            return None
-        # FILETIME：自 1601-01-01 起的 100ns 计数
-        return created.value / 1e7 - 11644473600.0
-    except Exception:
-        return None
-    finally:
-        k32.CloseHandle(h)
-
-
 def pid_owns_pidfile(pid: int, pf: Path, skew: float = 5.0,
                      max_gap: float = 300.0, *, strict: bool = False) -> bool:
     """判断「pid 活着」是不是**当初写这个 pidfile 的那个进程**。
@@ -200,10 +167,8 @@ def read_pid(kind: str, tag: str) -> int:
 
 
 def _clear_pidfile(kind: str, tag: str) -> None:
-    try:
+    with suppress(OSError):
         pidfile(kind, tag).unlink(missing_ok=True)
-    except OSError:
-        pass
 
 
 def _file_age(path: Path):
@@ -579,20 +544,8 @@ def _last_watch_state(tag: str):
     """读最后一条完整探测记录（None = 读不到）。"""
     p = DATA / ("watch_%s.jsonl" % tag)
     try:
-        size = p.stat().st_size
-        with open(p, "rb") as f:
-            f.seek(max(0, size - 2000))
-            lines = [l for l in f.read().decode("utf-8", "replace").splitlines() if l.strip()]
-        if not lines:
-            return None
-        for line in reversed(lines):
-            try:
-                row = json.loads(line)
-                if isinstance(row, dict):
-                    return row
-            except ValueError:
-                continue
-    except (OSError, ValueError):
+        return next(recent_rows(p, 2000, objects_only=True, strip=False), None)
+    except ValueError:
         return None
 
 
@@ -753,10 +706,8 @@ def stop(kind: str, tag: str) -> dict:
         if not still:
             _clear_pidfile(kind, tag)     # taskkill 不会让进程走 finally
             if kind == "watch":
-                try:
+                with suppress(OSError):
                     pf.with_suffix(".protocol.json").unlink(missing_ok=True)
-                except OSError:
-                    pass
         return {"ok": not still, "state": "stopped" if not still else "still_running",
                 "pid": pid}
 

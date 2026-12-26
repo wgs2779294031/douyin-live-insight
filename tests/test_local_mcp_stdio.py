@@ -77,7 +77,10 @@ def bootstrap(c, *, fake=False):
     """Test-only observation/forbidden-write seams; production CLI is unchanged."""
     control, data, derived = c["control"], c["data"], c["store"].root
     source = r'''
-import atexit,json,os,sys,time,logging
+import atexit,json,os,sys,time,logging,socket
+# Embedded Python loads socket.pyc from a zip. Match the actual stdlib function
+# instead of assuming an unpacked Lib/socket.py directory.
+socketpair_code = getattr(socket.socketpair, "__code__", None)
 from pathlib import Path
 ROOT=Path(__ROOT__);sys.path[:0]=[str(ROOT),str(ROOT/'scripts')]
 DATA=Path(__DATA__);DERIVED=Path(__DERIVED__);CONTROL=Path(__CONTROL__)
@@ -92,7 +95,9 @@ def audit(event,args):
     if event in {'socket.bind','socket.connect'}:
         frame=sys._getframe(1);internal=False
         while frame is not None:
-            if frame.f_code.co_name=='socketpair' and Path(frame.f_code.co_filename).absolute()==Path(sys.base_prefix)/'Lib/socket.py': internal=True;break
+            if frame.f_code is socketpair_code:
+                internal = True
+                break
             frame=frame.f_back
         address=args[1]
         if internal and isinstance(address,tuple) and address[0]=='127.0.0.1' and (event!='socket.bind' or address[1]==0):

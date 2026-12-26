@@ -26,8 +26,8 @@ PRODUCT = ('app', 'runtime', 'assets', 'notices', 'payload-manifest.json', 'inst
            'installed.manifest.json', 'owner.json')
 STABLE = ('entry', 'AGENT_INSTALL.md')
 DIRECTORIES = {'app', 'runtime', 'assets', 'notices', 'entry', 'manager-cache'}
-OWNER_KEYS = {'schema','kind','install_id','target','target_identity','version','channel',
-              'bundle_manifest_sha256','manager_cache','manager_manifest_sha256'}
+OWNER_KEYS = bundle.OWNER_KEYS
+_uuid = bundle.valid_uuid
 JOURNAL_KEYS = {'schema','kind','target','target_identity','install_id','id','token','request_sha256','action',
                 'phase','cursor','workspace','old','new','previous_id','migrate','plan'}
 JOURNAL_LIMIT = 131072
@@ -37,19 +37,8 @@ def digest(raw):
     return hashlib.sha256(raw).hexdigest()
 
 
-def _uuid(value):
-    try:
-        return isinstance(value, str) and str(uuid.UUID(value)) == value
-    except ValueError:
-        return False
-
-
 def _kernel():
-    api = ctypes.WinDLL('kernel32', use_last_error=True)
-    api.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
-                                wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
-    api.CreateFileW.restype = wintypes.HANDLE
-    api.CloseHandle.argtypes = [wintypes.HANDLE]
+    api = bundle.file_api()
     api.MoveFileExW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD]
     api.MoveFileExW.restype = wintypes.BOOL
     return api
@@ -163,16 +152,11 @@ def _check_binding(target, identity, journal, requested_sha):
     return work, stable
 
 
-def _selection(rows, dirs, name):
-    return ({key:row for key,row in rows.items() if key.startswith(name+'/')},
-            {key for key in dirs if key.startswith(name+'/')})
-
-
 def _shape(manifest):
     rows, dirs = manifest
-    return ({name.removeprefix('payload/') if name.startswith('payload/') else name:row for name,row in rows.items()
+    return ({name.removeprefix('payload/'):row for name,row in rows.items()
              if row['component'] in {'product','entry','guide'}},
-            {name.removeprefix('payload/') if name.startswith('payload/') else name for name in dirs
+            {name.removeprefix('payload/') for name in dirs
              if name.startswith('payload/') or name == 'entry'})
 
 
@@ -239,13 +223,10 @@ def _placement(target, work, cache, journal, steps, cursor):
 
 def _tree_check(path, name, shape):
     rows, dirs = shape
-    subrows, subdirs = _selection(rows, dirs, name)
-    observed_files, observed_dirs = bundle.scan_tree(path)
     prefix = name + '/'
-    bundle.require(observed_files == {item.removeprefix(prefix) for item in subrows}
-        and observed_dirs == {item.removeprefix(prefix) for item in subdirs}, 'upgrade_inventory_mismatch')
-    for key,row in subrows.items():
-        bundle.check_file(path/key.removeprefix(prefix), row, deep=True)
+    subrows = {key.removeprefix(prefix): row for key, row in rows.items() if key.startswith(prefix)}
+    subdirs = {key.removeprefix(prefix) for key in dirs if key.startswith(prefix)}
+    bundle.check_tree(path, subrows, subdirs, 'upgrade_inventory_mismatch', deep=True)
 
 
 def _verify_contents(positions, shapes, journal):
@@ -269,8 +250,8 @@ def _verify_contents(positions, shapes, journal):
     for side in ('old','new'):
         descriptor = bundle.read_json(positions[(side,'installation.json')], 65536)
         template = bundle.read_json(positions[(side,'app')]/'baseline/installation-layout.example.json', 65536)
-        bundle.require({k:v for k,v in descriptor.items() if k not in {'ports','browser'}} ==
-                       {k:v for k,v in template.items() if k not in {'ports','browser'}}, 'upgrade_descriptor_unconfirmed')
+        bundle.require(bundle.fixed_descriptor(descriptor) == bundle.fixed_descriptor(template),
+                       'upgrade_descriptor_unconfirmed')
 
 
 def _plan_positions(target, work, cache, journal, *, deep=True):
@@ -320,8 +301,8 @@ def _stage(work, target, original, candidate, selected, journal):
     if journal['action'] == 'upgrade':
         template_row = selected['files']['payload/installation.json']
         raw_template = bundle.read_bytes(selected['root']/'payload/installation.json', 65536)
-        bundle.require(len(raw_template) == template_row['bytes'] and digest(raw_template) == template_row['sha256']
-            and bundle.parse(raw_template) == descriptor, 'upgrade_descriptor_unconfirmed')
+        template = bundle.verified_json(raw_template, template_row, 'upgrade_descriptor_unconfirmed')
+        bundle.require(template == descriptor, 'upgrade_descriptor_unconfirmed')
     descriptor.update(ports=original['ports'],browser=original['browser'])
     bundle.descriptor_layout(target, descriptor, journal['new'])
     for name,raw in (('owner.json',bundle.encode(journal['new'])), ('installation.json',bundle.encode(descriptor)),
@@ -329,16 +310,14 @@ def _stage(work, target, original, candidate, selected, journal):
         bundle.write_new(stage/name, raw)
     if journal['migrate']:
         cache = stage/'manager-cache'
-        bundle.make_directories(stage, {'manager-cache'} | {'manager-cache/'+name for name in candidate['directories']
-            if name == 'manager' or name.startswith('manager/')})
+        bundle.make_directories(stage, {'manager-cache'} | {
+            'manager-cache/'+name for name in bundle.manager_directories(candidate['directories'])})
         for name,row in sorted(candidate['files'].items()):
             if row['component'] == 'manager':
                 copy_verified(candidate['root']/name, cache/name, row)
         owner = journal['new']
         bundle.write_new(cache/'bundle.manifest.json', candidate['raw'])
-        bundle.write_new(cache/'cache-owner.json', bundle.encode({'schema':1,'kind':'customer_manager_cache_owner',
-            'install_id':owner['install_id'],'target':owner['target'],'target_identity':owner['target_identity'],
-            'bundle_manifest_sha256':owner['manager_manifest_sha256']}))
+        bundle.write_new(cache/'cache-owner.json', bundle.encode(bundle.cache_owner(owner)))
 
 
 def _previous_record(target, identity, sha):
@@ -368,9 +347,8 @@ def _get_previous(target, identity, sha):
                        'upgrade_previous_unconfirmed')
     manifest, raw, files, dirs = _select_manifest(root/'installed.manifest.json',
         journal['old']['bundle_manifest_sha256'], B1)
-    positions = {('old',name):root/name for name in names}
     expected_shape = _shape((files, dirs))
-    for _,name in positions:
+    for name in names:
         if name in DIRECTORIES:
             _tree_check(root/name, name, expected_shape)
     return dict(manifest=manifest,raw=raw,files=files,directories=dirs,root=root,id=journal['id'])

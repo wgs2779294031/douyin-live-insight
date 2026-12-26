@@ -21,6 +21,7 @@ TODO(联调):
 from __future__ import annotations
 
 import logging
+from contextlib import suppress
 import queue
 import re
 import threading
@@ -34,7 +35,7 @@ import websocket
 import parser as douyin_parser
 import sign as douyin_sign
 from config import Config
-from sources.base import normalize_record
+from sources.base import normalize_record, write_record
 from storage import JsonlStorage
 
 logger = logging.getLogger(__name__)
@@ -363,14 +364,8 @@ class DanmuClient:
             record = normalize_record(
                 "douyin", record,
                 room_id=self._room_id or self.cfg.web_rid)
-            self.storage.write(record)
-            # 规则层旁路：落盘后推入队列供 analyzer 独立线程消费
-            if self.record_queue is not None:
-                try:
-                    self.record_queue.put_nowait(record)
-                except queue.Full:
-                    # 弹幕高峰丢旧保新，绝不阻塞采集
-                    pass
+            # 弹幕高峰丢弃满队列的投递，绝不阻塞采集
+            write_record(self.storage, self.record_queue, record)
             self.msg_count += 1
             if self.msg_count % 100 == 0:
                 logger.info("已接收并落盘消息 %s 条", self.msg_count)
@@ -380,10 +375,8 @@ class DanmuClient:
             logger.info("WebSocket 认证成功，开始接收 web_rid=%s 的消息", self.cfg.web_rid)
             # 监控层：首条消息时间（room/info 拿不到 start_time 时的开播近似）
             if self.monitor is not None:
-                try:
+                with suppress(Exception):
                     self.monitor.patch_room_meta(first_msg_ts=int(time.time()))
-                except Exception:
-                    pass
 
     # ================================================================ 连接与重连
     def run(self) -> None:
@@ -467,7 +460,5 @@ class DanmuClient:
         self._closed.set()
         self._stop_heartbeat.set()
         if self._ws is not None:
-            try:
+            with suppress(Exception):
                 self._ws.close()
-            except Exception:
-                pass

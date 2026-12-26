@@ -29,14 +29,9 @@ MAX_ROOMS_DEFAULT = 5
 
 # 环境变量名与配置字段的映射
 _ENV_MAP = {
-    "web_rid": "DOUYIN_WEB_RID",
-    "output_dir": "DOUYIN_OUTPUT_DIR",
-    "heartbeat_interval": "DOUYIN_HEARTBEAT_INTERVAL",
-    "sign_backend": "DOUYIN_SIGN_BACKEND",
-    "user_agent": "DOUYIN_USER_AGENT",
-    "api_base": "DOUYIN_API_BASE",
-    "www_base": "DOUYIN_WWW_BASE",
-    "wss_host": "DOUYIN_WSS_HOST",
+    field: "DOUYIN_" + field.upper()
+    for field in ("web_rid", "output_dir", "heartbeat_interval", "sign_backend",
+                  "user_agent", "api_base", "www_base", "wss_host")
 }
 
 _INT_FIELDS = {"heartbeat_interval", "max_rooms"}
@@ -190,9 +185,7 @@ class RoomConfig:
 
 
 def _coerce_optional_bool(value: Any, where: str) -> Optional[bool]:
-    if value is None:
-        return None
-    if isinstance(value, bool):
+    if value is None or isinstance(value, bool):
         return value
     raise ConfigError(f"{where} 必须是 true / false（或不填以继承全局开关）")
 
@@ -231,6 +224,13 @@ def _coerce_room(raw: Any, index: int) -> RoomConfig:
     )
 
 
+def _read_config(path):
+    if not os.path.exists(path):
+        return {}
+    with open(path, "r", encoding="utf-8") as f:
+        return json.load(f) or {}
+
+
 def load_room_configs(path: str = DEFAULT_CONFIG_PATH) -> List[RoomConfig]:
     """读取 config.json 顶层 `rooms` 数组。
 
@@ -238,11 +238,8 @@ def load_room_configs(path: str = DEFAULT_CONFIG_PATH) -> List[RoomConfig]:
       调用方据此走 **legacy 单房间**路径（web_rid + --room），行为与 v3.0 一致。
     - `rooms` 非数组、或元素非法 → 抛 ConfigError（启动即报错，不静默退化）。
     """
-    if not os.path.exists(path):
-        return []
     try:
-        with open(path, "r", encoding="utf-8") as f:
-            raw = json.load(f) or {}
+        raw = _read_config(path)
     except (OSError, ValueError) as e:
         logger.warning("读取多房间配置失败，按未配置处理: %s", e)
         return []
@@ -253,10 +250,7 @@ def load_room_configs(path: str = DEFAULT_CONFIG_PATH) -> List[RoomConfig]:
     if not isinstance(items, list):
         raise ConfigError("config.json 的 rooms 必须是数组（每个元素是一个直播间）")
 
-    rooms: List[RoomConfig] = []
-    for i, item in enumerate(items):
-        rooms.append(_coerce_room(item, i))
-
+    rooms = [_coerce_room(item, i) for i, item in enumerate(items)]
     seen: Dict[str, int] = {}
     for i, r in enumerate(rooms):
         key = r.room_id
@@ -269,14 +263,11 @@ def load_room_configs(path: str = DEFAULT_CONFIG_PATH) -> List[RoomConfig]:
     return rooms
 
 
-
 def _coerce(field: str, value):
     """环境变量读出来的都是字符串，整数字段做转换。"""
     if field in _INT_FIELDS and isinstance(value, str):
         value = value.strip()
-        if value == "":
-            return None
-        return int(value)
+        return int(value) if value else None
     return value
 
 
@@ -285,11 +276,7 @@ def load_config(
     room_override: Optional[str] = None,
 ) -> Config:
     """读取配置：先读 config.json（若存在），再用环境变量覆盖，最后应用命令行参数。"""
-    raw: dict = {}
-
-    if os.path.exists(path):
-        with open(path, "r", encoding="utf-8") as f:
-            raw = json.load(f) or {}
+    raw = _read_config(path)
 
     # v2.6 采集源配置：source 节（与 llm/anchor 平级）取 source.platform；
     # 也容忍直接把 source 写成字符串。未知取值由 sources.build_adapter 报错。
@@ -301,7 +288,7 @@ def load_config(
 
     for field, env_name in _ENV_MAP.items():
         env_val = os.environ.get(env_name)
-        if env_val is not None and env_val != "":
+        if env_val:
             raw[field] = _coerce(field, env_val)
 
     if room_override is not None:

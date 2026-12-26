@@ -19,6 +19,7 @@ from __future__ import annotations
 import json
 import os
 import time
+from contextlib import suppress
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -38,33 +39,36 @@ def _desktop_path() -> Path | None:
         return None
 
 
-def _load_state() -> dict:
+def read_alert_state(path: Path) -> dict:
     try:
-        with open(STATE_PATH, "r", encoding="utf-8") as f:
-            v = json.load(f)
+        v = json.loads(path.read_text(encoding="utf-8"))
         return v if isinstance(v, dict) else {}
     except (OSError, ValueError):
         return {}
 
 
+def _load_state() -> dict:
+    return read_alert_state(STATE_PATH)
+
+
+def write_alert_json(path: Path, doc: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = Path(str(path) + ".tmp")
+    with tmp.open("w", encoding="utf-8") as f:
+        json.dump(doc, f, ensure_ascii=False)
+    os.replace(tmp, path)
+
+
 def _save_state(state: dict) -> None:
-    try:
-        DATA.mkdir(parents=True, exist_ok=True)
-        tmp = Path(str(STATE_PATH) + ".tmp")
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(state, f, ensure_ascii=False)
-        os.replace(tmp, STATE_PATH)
-    except OSError:
-        pass
+    with suppress(OSError):
+        write_alert_json(STATE_PATH, state)
 
 
 def _append_log(text: str) -> None:
-    try:
+    with suppress(OSError):
         DATA.mkdir(parents=True, exist_ok=True)
         with open(LOG_PATH, "a", encoding="utf-8") as f:
             f.write(text.rstrip() + "\n")
-    except OSError:
-        pass
 
 
 def _fmt_age(sec) -> str:
@@ -89,11 +93,7 @@ def check_and_alert(roster: dict, status: dict | None = None,
            if a["enabled"] and a["state"] in ("stalled", "stopped", "silent")]
 
     state = _load_state()
-    fresh = []
-    for a in bad:
-        last = float(state.get(a["tag"], 0) or 0)
-        if now - last >= COOLDOWN_SEC:
-            fresh.append(a)
+    fresh = [a for a in bad if now - float(state.get(a["tag"], 0) or 0) >= COOLDOWN_SEC]
 
     desktop = _desktop_path()
     dfile = (desktop / DESKTOP_NAME) if desktop else None
@@ -101,10 +101,8 @@ def check_and_alert(roster: dict, status: dict | None = None,
     if not bad:
         # 全部恢复：清桌面提示 + 清冷却
         if dfile and dfile.exists():
-            try:
+            with suppress(OSError):
                 dfile.unlink()
-            except OSError:
-                pass
             _append_log("[%s] 全部恢复正常，桌面提示已清除" %
                         time.strftime("%Y-%m-%d %H:%M:%S"))
         if state:
@@ -131,12 +129,10 @@ def check_and_alert(roster: dict, status: dict | None = None,
             "本文件由看板自动维护，恢复正常后会自动删除。",
         ]
         text = "\n".join(lines)
-        try:
-            if dfile:
+        if dfile:
+            with suppress(OSError):
                 desktop.mkdir(parents=True, exist_ok=True)
                 dfile.write_text(text, encoding="utf-8")
-        except OSError:
-            pass
         _append_log(text)
         for a in fresh:
             state[a["tag"]] = now

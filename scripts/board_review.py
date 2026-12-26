@@ -18,10 +18,11 @@ from __future__ import annotations
 
 import os
 import math
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 
 import dashboard as dash
 from board_usage import metrics_fingerprint, read_usage
+from watch_records import recent_rows
 
 MAX_SERIES_POINTS = 720      # 在线序列最多 720 点（12 小时 × 每分钟 1 点）
 LATEST_N = 200               # 复盘页弹幕流最多给最近 200 条
@@ -58,15 +59,14 @@ def _fingerprint(paths):
 
 def _permin_from_danmu(rows):
     """逐分钟弹幕量（只算 danmaku，和实时板的 rate_per_min 同口径）。"""
-    buckets = {}
+    buckets = Counter()
     for r in rows:
         if r.get("type") != "danmaku":
             continue
         ts = dash._num(r.get("ts"))
         if not ts:
             continue
-        k = int(ts) // 60
-        buckets[k] = buckets.get(k, 0) + 1
+        buckets[int(ts) // 60] += 1
     return [{"ts": k * 60, "danmaku": v} for k, v in sorted(buckets.items())]
 
 
@@ -110,30 +110,11 @@ def _watch_web_rid(data_dir: str, tag: str) -> str:
     落的是 web_rid（277671499254）—— 两个号不相等，光按 room_id 过滤冷场永远为 0
     （2026-10-25 定位）。watch jsonl 里正好两个都有，用它当桥。
     """
-    import json as _json
-    p = os.path.join(data_dir, "watch_%s.jsonl" % tag)
-    if not os.path.exists(p):
-        return ""
-    try:
-        with open(p, "rb") as f:
-            f.seek(0, os.SEEK_END)
-            size = f.tell()
-            # 未开播的行 web_rid 是 null，所以要往回翻到最近一条有值的
-            # （一场直播可能几百行，256KB 足够覆盖，不够就放弃）
-            f.seek(max(0, size - 262144))
-            tail = f.read().decode("utf-8", "replace").strip().splitlines()
-        for line in reversed(tail):
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                d = _json.loads(line)
-            except ValueError:
-                continue
-            if d.get("web_rid"):
-                return str(d["web_rid"])
-    except OSError:
-        return ""
+    # 未开播的行没有 web_rid。最多回看最近 256 KiB。
+    path = os.path.join(data_dir, "watch_%s.jsonl" % tag)
+    for row in recent_rows(path, 262144):
+        if row.get("web_rid"):
+            return str(row["web_rid"])
     return ""
 
 
@@ -155,20 +136,17 @@ def review_tag(data_dir: str, date: str, tag: str) -> dict:
     room_id = _room_id_of(danmu_rows, stats_rows, portrait_rows)
 
     # 弹幕
-    counts = {}
-    for r in danmu_rows:
-        t = r.get("type") or ""
-        counts[t] = counts.get(t, 0) + 1
-    latest = [{"ts": r.get("ts"), "type": r.get("type", ""),
-               "uname": r.get("uname", ""), "text": r.get("text", "")}
-              for r in danmu_rows[-LATEST_N:]]
+    counts = dict(Counter(r.get("type") or "" for r in danmu_rows))
+
+    def latest(rows):
+        return [{"ts": r.get("ts"), "type": r.get("type", ""),
+                 "uname": r.get("uname", ""), "text": r.get("text", "")}
+                for r in rows[-LATEST_N:]]
+
     # 互动流单独给一份（只 danmaku/gift）。为什么后端就要切：一场 4000+ 事件里
     # 95% 是「进入直播间/点赞」，直接对最后 N 条做前端筛选会筛出一条不剩
     # （2026-10-25 老大反馈"满屏进入了直播间"就是复盘页这个 feed）。
     interactive = [r for r in danmu_rows if r.get("type") in ("danmaku", "gift")]
-    latest_interactive = [{"ts": r.get("ts"), "type": r.get("type", ""),
-                           "uname": r.get("uname", ""), "text": r.get("text", "")}
-                          for r in interactive[-LATEST_N:]]
 
     # 在线
     online_series, peak_online, total_pv = _online_series(stats_rows)
@@ -220,20 +198,16 @@ def review_tag(data_dir: str, date: str, tag: str) -> dict:
                     key=lambda x: dash._num(x.get("ts"))):
         ev = r.get("event")
         if ev == "cold_start":
-            if cur is not None:      # 上一条没闭合（进程被杀/直接下播）
-                cold_sessions.append(cur)
             cur = {"start": r.get("ts"), "end": None, "duration": None,
                    "count": r.get("count"), "threshold": r.get("threshold")}
+            cold_sessions.append(cur)  # 上一条没闭合（进程被杀/直接下播）也保留
         elif ev == "cold_end" and cur is not None:
             cur["end"] = r.get("ts")
             dur = r.get("duration")
             if dur is None:
                 dur = dash._num(r.get("ts")) - dash._num(cur.get("start"))
             cur["duration"] = int(dur)
-            cold_sessions.append(cur)
             cur = None
-    if cur is not None:
-        cold_sessions.append(cur)
 
     cold_total_seconds = sum(int(s.get("duration") or 0) for s in cold_sessions)
     # 没有规则层文件（10-26 之前的历史场次）→ 退回旧口径：数 cold_start
@@ -241,7 +215,7 @@ def review_tag(data_dir: str, date: str, tag: str) -> dict:
         cold_count = len(cold_sessions)
         cold_source = "rules"
     else:
-        cold_count = len([r for r in cold_events if r.get("event") == "cold_start"])
+        cold_count = sum(r.get("event") == "cold_start" for r in cold_events)
         cold_source = "llm" if cold_events else "none"
 
     # Material date is independent of the actual SDK call date. Missing room
@@ -257,8 +231,8 @@ def review_tag(data_dir: str, date: str, tag: str) -> dict:
             "danmaku_count": counts.get("danmaku", 0),
             "counts": counts,
             "permin": _permin_from_danmu(danmu_rows),
-            "latest": latest,
-            "latest_interactive": latest_interactive,
+            "latest": latest(danmu_rows),
+            "latest_interactive": latest(interactive),
         },
         "stats": {
             "online_series": online_series,
@@ -305,15 +279,10 @@ def available_tags(data_dir: str, date: str = "") -> list:
     """有数据的主播 tag 列表。给了日期就只列当天有落盘的。"""
     import re
     import glob
-    suffixes = ["danmu_douyin_", "stats_douyin_", "portrait_"]
+    pattern = re.compile(r"^(?:danmu_douyin|stats_douyin|portrait)_(.+)_(\d{4}-\d{2}-\d{2})\.jsonl\Z")
     tags = set()
     for p in glob.glob(os.path.join(data_dir, "*.jsonl")):
-        name = os.path.basename(p)
-        for suf in suffixes:
-            if name.startswith(suf) and name.endswith(".jsonl"):
-                rest = name[len(suf):-len(".jsonl")]
-                m = re.match(r"^(.+)_(\d{4}-\d{2}-\d{2})$", rest)
-                if m:
-                    if not date or m.group(2) == date:
-                        tags.add(m.group(1))
+        match = pattern.match(os.path.basename(p))
+        if match and (not date or match.group(2) == date):
+            tags.add(match.group(1))
     return sorted(tags)

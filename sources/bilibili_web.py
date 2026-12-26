@@ -18,10 +18,10 @@
 from __future__ import annotations
 
 import base64
+from contextlib import suppress
 import hashlib
 import json
 import logging
-import queue
 import threading
 import time
 import urllib.parse
@@ -30,7 +30,7 @@ import zlib
 import requests
 import websocket
 
-from sources.base import SourceAdapter, normalize_record
+from sources.base import SourceAdapter, normalize_record, write_record
 
 # brotli 为可选依赖（protover=3 压缩包需要）；未安装时降级
 try:
@@ -108,14 +108,21 @@ def unpack_packets(data):
     return out
 
 
-def parse_danmaku(body):
-    """解析 DANMU_MSG：info[1]=内容, info[2][1]=昵称, info[0][7]=user_hash"""
+def _event_object(body):
     try:
         obj = json.loads(body.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError):
-        return None
-    if obj.get("cmd") != "DANMU_MSG":
-        return None
+        return None, None
+    return obj.get("cmd") or "", obj
+
+
+def parse_danmaku(body):
+    """解析 DANMU_MSG：info[1]=内容, info[2][1]=昵称, info[0][7]=user_hash"""
+    cmd, obj = _event_object(body)
+    return _danmaku_record(obj) if cmd == "DANMU_MSG" else None
+
+
+def _danmaku_record(obj):
     info = obj.get("info", [])
     try:
         content = info[1] if len(info) > 1 and isinstance(info[1], str) else ""
@@ -197,13 +204,11 @@ def _decode_pb(buf: bytes) -> dict:
                 seg = buf[pos:pos + ln]
                 pos += ln
                 stored = False
-                try:
+                with suppress(UnicodeDecodeError):
                     s = seg.decode("utf-8")
                     if s and _looks_like_text(s):
                         out.setdefault(field, []).append((2, s))
                         stored = True
-                except UnicodeDecodeError:
-                    pass
                 if not stored:
                     out.setdefault(field, []).append((2, _decode_pb(seg)))
             elif wire == 1:
@@ -265,13 +270,11 @@ def parse_event(body):
     内部分发 cmd；产出与 parse_danmaku 同构的 dict（ts/type/user_hash/uname/text），
     交 normalize_record 走与弹幕完全一致的归一化链路。
     """
-    try:
-        obj = json.loads(body.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError):
+    cmd, obj = _event_object(body)
+    if cmd is None:
         return None
-    cmd = obj.get("cmd") or ""
     if cmd == "DANMU_MSG":
-        return parse_danmaku(body)
+        return _danmaku_record(obj)
     if cmd in ("INTERACT_WORD_V2", "INTERACT_WORD"):
         return _parse_enter(obj)
     if cmd in ("SEND_GIFT_V2", "SEND_GIFT"):
@@ -282,6 +285,16 @@ def parse_event(body):
         return None
     logger.debug("[B站] 未识别 cmd=%s，已忽略", cmd)
     return None
+
+
+def _interaction(kind, uid, uname, text, ts=None):
+    return {
+        "ts": int(ts) if ts else int(time.time()),
+        "type": kind,
+        "user_hash": str(uid) if uid else "",
+        "uname": uname or "",
+        "text": text,
+    }
 
 
 def _parse_enter(obj):
@@ -301,13 +314,7 @@ def _parse_enter(obj):
         raw_uname = d.get("uname")
         uname = raw_uname if isinstance(raw_uname, str) else ""
         ts = d.get("timestamp")
-    ts = int(ts) if ts else int(time.time())
-    return {
-        "ts": ts, "type": "enter",
-        "user_hash": str(uid) if uid else "",
-        "uname": uname or "",
-        "text": "进入直播间",
-    }
+    return _interaction("enter", uid, uname, "进入直播间", ts)
 
 
 def _parse_gift(obj):
@@ -352,13 +359,7 @@ def _parse_gift(obj):
         ts = d.get("timestamp")
     num = int(num) if num else 1
     gift_name = gift_name or "礼物"
-    ts = int(ts) if ts else int(time.time())
-    return {
-        "ts": ts, "type": "gift",
-        "user_hash": str(uid) if uid else "",
-        "uname": uname or "",
-        "text": f"赠送 {gift_name} x{num}",
-    }
+    return _interaction("gift", uid, uname, f"赠送 {gift_name} x{num}", ts)
 
 
 def _parse_like(obj):
@@ -369,12 +370,7 @@ def _parse_like(obj):
     if not uname:
         uname = ((d.get("uinfo") or {}).get("base") or {}).get("name")
     text = str(d.get("like_text") or "为主播点赞了")
-    return {
-        "ts": int(time.time()), "type": "like",
-        "user_hash": str(uid) if uid else "",
-        "uname": str(uname) if uname else "",
-        "text": text,
-    }
+    return _interaction("like", uid, str(uname) if uname else "", text)
 
 
 # ============================================================ 采集器
@@ -497,13 +493,8 @@ class BilibiliWebAdapter(SourceAdapter):
                 if rec:
                     # v2.6：归一化（user_hash→user_id）→ 落盘 → 投递下游，双出口
                     record = normalize_record(self.platform, rec, room_id=self.room_id)
-                    self.storage.write(record)
-                    if self.record_queue is not None:
-                        try:
-                            self.record_queue.put_nowait(record)
-                        except queue.Full:
-                            # 弹幕高峰丢旧保新，绝不阻塞采集（与抖音源一致）
-                            pass
+                    # 弹幕高峰丢弃满队列的投递，绝不阻塞采集（与抖音源一致）
+                    write_record(self.storage, self.record_queue, record)
                     self.danmaku_count += 1
                     logger.debug("[弹幕] %s %s: %s",
                                  record.get("uname"), record.get("user_id"),
@@ -613,8 +604,6 @@ class BilibiliWebAdapter(SourceAdapter):
         """优雅退出：置停止位并关闭 WebSocket（幂等）。"""
         self._stop.set()
         if self._ws is not None:
-            try:
+            with suppress(Exception):
                 self._ws.close()
-            except Exception:
-                pass
             self._ws = None

@@ -6,13 +6,13 @@ import ctypes
 from ctypes import wintypes
 from datetime import datetime
 import hashlib
-import json
 import os
 from pathlib import Path
 import re
 import stat
 
 from scripts import audio_segments as audio
+from scripts.record_io import RecordError, json_bytes as _payload, sealed as _seal
 
 _KEYS = {"schema", "kind", "state", "scope", "relative", "file", "source", "generation", "result_sha256", "checksum"}
 _HEX = re.compile(r"[0-9a-f]{64}\Z")
@@ -20,18 +20,8 @@ _GENERATION = re.compile(r"[0-9a-f]{32}\Z")
 _MAX_OPERATION = 65536
 
 
-class CleanupError(ValueError):
-    def __init__(self, reason):
-        self.reason = reason
-        super().__init__(reason)
-
-
-def _payload(value):
-    return json.dumps(value, ensure_ascii=False, sort_keys=True, allow_nan=False, separators=(",", ":")).encode("utf-8")
-
-
-def _seal(value):
-    return dict(value, checksum=hashlib.sha256(_payload(value)).hexdigest())
+class CleanupError(RecordError):
+    pass
 
 
 def operation_path(data, folder, name):

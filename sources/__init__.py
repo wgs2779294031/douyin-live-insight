@@ -8,7 +8,7 @@
     adapter.run()
     caps = get_capabilities("bilibili_web")  # 看板能力降级用
 
-新增数据源：实现 sources/base.SourceAdapter 接口后，在 build_adapter 中
+新增数据源：实现 sources/base.SourceAdapter 接口后，在 _adapter_class 中
 注册一个分支即可，下游（analyzer/llm_service/dashboard）零改动。
 """
 
@@ -44,19 +44,10 @@ def build_adapter(name: str, cfg, storage,
     :param monitor: v3.3 监控层旁路（可选 Monitor 实例）；抖音源接线，
         B站源接收但暂不使用（B站监控层协议未实现）。
     """
-    if name == "douyin_reverse":
-        # 函数内延迟导入：避免未用的源（及其依赖）在启动时被加载
-        from sources.douyin_reverse import DouyinReverseAdapter
-        return DouyinReverseAdapter(cfg, storage, record_queue=record_queue,
-                                    shared_state=shared_state, monitor=monitor)
-    if name == "bilibili_web":
-        from sources.bilibili_web import BilibiliWebAdapter
-        return BilibiliWebAdapter(cfg, storage, record_queue=record_queue,
-                                  shared_state=shared_state)
-    raise ValueError(
-        f"未知数据源 {name!r}，可选值：{sorted(SOURCE_PLATFORM)}（config.json 的 "
-        f"source.platform 或命令行 --source）"
-    )
+    # 函数内延迟导入：避免未用的源（及其依赖）在启动时被加载
+    adapter = _adapter_class(name)
+    options = {"monitor": monitor} if name == "douyin_reverse" else {}
+    return adapter(cfg, storage, record_queue=record_queue, shared_state=shared_state, **options)
 
 
 def _adapter_class(name: str):

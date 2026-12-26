@@ -1,7 +1,6 @@
 """Small file protocol for the one customer ASR lane, never a task ledger."""
 from __future__ import annotations
 
-import json
 import hashlib
 import math
 import os
@@ -9,7 +8,7 @@ from pathlib import Path
 import stat
 import uuid
 
-from scripts import audio_segments as audio
+from scripts import audio_segments as audio, record_io
 from scripts.backfill_tasks import process_identity, process_parent_pid
 from scripts.local_context import role_receipt_path
 from scripts.local_process import same_identity
@@ -18,10 +17,8 @@ ROLE = "asr:global"
 MAX_RECORD = 65536
 
 
-class ProtocolError(ValueError):
-    def __init__(self, reason):
-        self.reason = reason
-        super().__init__(reason)
+class ProtocolError(record_io.RecordError):
+    pass
 
 
 def valid_boot_identity(value):
@@ -95,48 +92,23 @@ def ensure(context, expected_scope=None):
 
 def read_record(path, limit=MAX_RECORD):
     try:
-        path = Path(path)
-        info = audio._regular(path)
-        if info.st_size > limit:
-            raise ProtocolError("record_too_large")
-        signature = audio._signature(info)
-        with path.open("rb") as stream:
-            if audio._signature(os.fstat(stream.fileno())) != signature:
-                raise ProtocolError("record_unavailable")
-            raw = stream.read(limit + 1)
-            if len(raw) > limit or audio._signature(os.fstat(stream.fileno())) != signature:
-                raise ProtocolError("record_unavailable")
-        if audio._signature(audio._regular(path)) != signature:
-            raise ProtocolError("record_unavailable")
-        value = json.loads(raw, object_pairs_hook=_unique, parse_constant=_invalid)
+        raw = record_io.read_bytes(Path(path), audio._regular, limit, ProtocolError("record_unavailable"),
+                                   oversized=ProtocolError("record_too_large"))
+        value = record_io.decode(raw, ProtocolError("record_unavailable"))
         if not isinstance(value, dict):
             raise ProtocolError("record_unavailable")
         return value
     except FileNotFoundError:
         return None
+    except ProtocolError:
+        raise
     except (OSError, ValueError) as error:
-        if isinstance(error, ProtocolError):
-            raise
         raise ProtocolError("record_unavailable") from error
 
 
-def _unique(pairs):
-    value = {}
-    for key, item in pairs:
-        if key in value:
-            raise ProtocolError("record_unavailable")
-        value[key] = item
-    return value
-
-
-def _invalid(_value):
-    raise ProtocolError("record_unavailable")
-
-
 def write_record(path, value):
-    # audio.atomic_json adds the final newline and verifies its exact JSON value.
-    if len(json.dumps(value, ensure_ascii=False, sort_keys=True, allow_nan=False,
-                      separators=(",", ":")).encode("utf-8")) + 1 > MAX_RECORD:
+    # audio.atomic_json includes one trailing newline.
+    if len(record_io.json_bytes(value)) + 1 > MAX_RECORD:
         raise ProtocolError("record_too_large")
     audio.atomic_json(path, value)
 
@@ -255,7 +227,7 @@ def scope_from_environment():
         raw = os.environ["DY_ASR_SCOPE"]
         if len(raw.encode("utf-8")) > MAX_RECORD:
             raise ValueError
-        scope = json.loads(raw, object_pairs_hook=_unique, parse_constant=_invalid)
+        scope = record_io.decode(raw, ProtocolError("record_unavailable"))
         if (not isinstance(scope, dict) or set(scope) != {"path", "dev", "ino"}
                 or not isinstance(scope["path"], str) or not scope["path"]
                 or type(scope["dev"]) is not int or scope["dev"] < 0

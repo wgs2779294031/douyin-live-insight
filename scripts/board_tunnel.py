@@ -30,12 +30,17 @@ frp 的 Windows 二进制被 Windows Defender 判成「病毒或潜在的垃圾�
 from __future__ import annotations
 
 import argparse
-import ctypes
+from contextlib import suppress
 import os
 import subprocess
 import sys
 import time
 from pathlib import Path
+
+if __package__:
+    from .process_info import pid_alive
+else:
+    from process_info import pid_alive
 
 ROOT = Path(__file__).resolve().parent.parent
 DATA = ROOT / "data"
@@ -51,34 +56,12 @@ RETRY_SECONDS = 5.0
 
 def log(msg: str) -> None:
     line = "[隧道 %s] %s" % (time.strftime("%Y-%m-%d %H:%M:%S"), msg)
-    try:
+    with suppress(Exception):
         print(line, flush=True)
-    except Exception:
-        pass
-    try:
+    with suppress(OSError):
         DATA.mkdir(parents=True, exist_ok=True)
         with open(LOG_PATH, "a", encoding="utf-8") as f:
             f.write(line + "\n")
-    except OSError:
-        pass
-
-
-def pid_alive(pid: int) -> bool:
-    """⚠️ 绝不能用 os.kill(pid, 0)：Windows 上 os.kill 对 0 号信号会直接杀进程。"""
-    if pid <= 0:
-        return False
-    k32 = ctypes.windll.kernel32
-    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-    handle = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
-    if not handle:
-        return False
-    try:
-        code = ctypes.c_ulong()
-        if not k32.GetExitCodeProcess(handle, ctypes.byref(code)):
-            return False
-        return code.value == 259       # STILL_ACTIVE
-    finally:
-        k32.CloseHandle(handle)
 
 
 def build_cmd(host: str = REMOTE_HOST, remote_port: int = REMOTE_PORT,
@@ -132,20 +115,16 @@ def run_forever(host: str, remote_port: int, local_port: int) -> int:
                     stdin=subprocess.DEVNULL, stdout=fh, stderr=fh,
                     creationflags=flags)
             finally:
-                try:
+                with suppress(Exception):
                     if hasattr(fh, "close"):
                         fh.close()
-                except Exception:
-                    pass
             log("ssh 已起 pid=%d" % proc.pid)
             rc = proc.wait()
             log("ssh 退出 rc=%s，%.0fs 后重连" % (rc, RETRY_SECONDS))
             time.sleep(RETRY_SECONDS)
     finally:
-        try:
+        with suppress(OSError):
             PIDFILE.unlink(missing_ok=True)
-        except OSError:
-            pass
     return 0
 
 

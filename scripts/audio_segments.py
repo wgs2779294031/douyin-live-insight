@@ -12,9 +12,10 @@ import os
 from pathlib import Path
 import re
 import stat
-import tempfile
 
 from file_lock import file_lock
+from scripts import record_io
+from scripts.record_io import signature as _signature
 
 INDEX = ".segment-index.json"
 CLOSED = ".segments"
@@ -24,10 +25,8 @@ _MAX_NUMBER = 2 ** 53 - 1
 _MAX_JSON = 4 * 1024 * 1024
 
 
-class SegmentError(ValueError):
-    def __init__(self, reason):
-        self.reason = reason
-        super().__init__(reason)
+class SegmentError(record_io.RecordError):
+    pass
 
 
 def _linked(path):
@@ -72,64 +71,17 @@ def safe_folder(data, folder):
     return candidate
 
 
-def _signature(current):
-    return current.st_dev, current.st_ino, current.st_size, current.st_mtime_ns
-
-
 def fingerprint(path):
-    path = Path(path)
-    before = _regular(path)
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        if _signature(os.fstat(stream.fileno())) != _signature(before):
-            raise SegmentError("source_changed")
-        remaining = before.st_size
-        while remaining:
-            chunk = stream.read(min(1024 * 1024, remaining))
-            if not chunk:
-                raise SegmentError("source_changed")
-            digest.update(chunk)
-            remaining -= len(chunk)
-        if stream.read(1):
-            raise SegmentError("source_changed")
-        if _signature(os.fstat(stream.fileno())) != _signature(before):
-            raise SegmentError("source_changed")
-    after = _regular(path)
-    if _signature(after) != _signature(before):
-        raise SegmentError("source_changed")
+    before, digest = record_io.file_digest(Path(path), _regular, SegmentError("source_changed"), 1024 * 1024)
     return {"size": before.st_size, "mtime_ns": before.st_mtime_ns,
-            "sha256": digest.hexdigest(), "dev": before.st_dev, "ino": before.st_ino}
-
-
-def _invalid_constant(_value):
-    raise SegmentError("invalid_json")
-
-
-def _unique_object(pairs):
-    value = {}
-    for key, item in pairs:
-        if key in value:
-            raise SegmentError("invalid_json")
-        value[key] = item
-    return value
+            "sha256": digest, "dev": before.st_dev, "ino": before.st_ino}
 
 
 def read_json(path):
-    path = Path(path)
-    before = _regular(path)
-    if before.st_size > _MAX_JSON:
-        raise SegmentError("state_too_large")
-    with path.open("rb") as stream:
-        if _signature(os.fstat(stream.fileno())) != _signature(before):
-            raise SegmentError("state_changed")
-        raw = stream.read(_MAX_JSON + 1)
-        if _signature(os.fstat(stream.fileno())) != _signature(before):
-            raise SegmentError("state_changed")
-    if len(raw) > _MAX_JSON or _signature(_regular(path)) != _signature(before):
-        raise SegmentError("state_changed")
+    raw = record_io.read_bytes(Path(path), _regular, _MAX_JSON, SegmentError("state_changed"),
+                               oversized=SegmentError("state_too_large"))
     try:
-        value = json.loads(raw.decode("utf-8"), parse_constant=_invalid_constant,
-                           object_pairs_hook=_unique_object)
+        value = record_io.decode(raw.decode("utf-8"), SegmentError("invalid_json"))
     except (UnicodeError, json.JSONDecodeError) as error:
         raise SegmentError("invalid_json") from error
     if not isinstance(value, dict):
@@ -137,29 +89,21 @@ def read_json(path):
     return value
 
 
+def _check_target(path):
+    if path.exists() or path.is_symlink():
+        _regular(path)
+
+
 def atomic_json(path, value):
     path = Path(path)
     _no_links(path.parent)
-    if path.exists() or path.is_symlink():
-        _regular(path)
-    raw = (json.dumps(value, ensure_ascii=False, sort_keys=True, allow_nan=False,
-                      separators=(",", ":")) + "\n").encode("utf-8")
+    _check_target(path)
+    raw = record_io.json_bytes(value) + b"\n"
     if len(raw) > _MAX_JSON:
         raise SegmentError("state_too_large")
-    fd, temporary_name = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=path.parent)
-    temporary = Path(temporary_name)
-    try:
-        with os.fdopen(fd, "wb") as stream:
-            stream.write(raw)
-            stream.flush()
-            os.fsync(stream.fileno())
-        if path.exists() or path.is_symlink():
-            _regular(path)
-        os.replace(temporary, path)
-        if read_json(path) != value:
-            raise SegmentError("commit_unverified")
-    finally:
-        temporary.unlink(missing_ok=True)
+    record_io.publish(path, raw, _check_target)
+    if read_json(path) != value:
+        raise SegmentError("commit_unverified")
 
 
 def _number(name):
@@ -195,8 +139,6 @@ def _closure_path(folder, name):
 def verify_closed(data, folder, name, require_source=True):
     folder = safe_folder(data, folder)
     number = _number(name)
-    if name != "seg_%04d.flv" % number:
-        raise SegmentError("invalid_segment_name")
     record = read_json(_closure_path(folder, name))
     scope = data_scope(data)
     relative = folder.name + "/" + name

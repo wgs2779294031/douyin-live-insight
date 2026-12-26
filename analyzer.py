@@ -44,7 +44,10 @@ import threading
 import time
 from collections import Counter, defaultdict, deque
 from dataclasses import dataclass
+from itertools import islice
 from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
+
+from report_utils import iter_jsonl
 
 logger = logging.getLogger("analyzer")
 
@@ -145,11 +148,9 @@ class AnalyzerConfig:
         # 数值非负校验
         for name in ("cold_window_seconds", "activity_window_minutes",
                      "snapshot_interval_seconds", "top_words_n",
-                     "recent_danmaku_maxlen", "adaptive_baseline_minutes"):
+                     "recent_danmaku_maxlen", "adaptive_baseline_minutes", "gift_weight"):
             if getattr(self, name) < 0:
                 raise AnalyzerConfigError(f"{name} 不能为负数，当前值={getattr(self, name)}")
-        if self.gift_weight < 0:
-            raise AnalyzerConfigError(f"gift_weight 不能为负数，当前值={self.gift_weight}")
 
     @classmethod
     def from_dict(cls, raw: Dict[str, Any]) -> "AnalyzerConfig":
@@ -213,10 +214,7 @@ def load_stopwords(cfg: AnalyzerConfig) -> frozenset:
         else:
             try:
                 with open(cfg.stopwords_file, "r", encoding="utf-8") as f:
-                    for line in f:
-                        w = line.strip()
-                        if w:
-                            words.add(w)
+                    words.update(filter(None, map(str.strip, f)))
                 logger.info("加载停用词文件成功，合计 %s 个停用词: %s",
                             len(words), cfg.stopwords_file)
             except Exception as e:
@@ -245,16 +243,9 @@ def tokenize(text: str, stopwords: Optional[frozenset] = None) -> List[str]:
         return []
     # 先剥离所有 [xxx] 表情符号整段，再切词
     text = _EMOTE_INLINE_RE.sub(" ", text)
-    out: List[str] = []
-    for tok in _TOKEN_SPLIT_RE.split(text):
-        if not tok or len(tok) < 2:
-            continue
-        if _PUNCT_RE.match(tok):
-            continue
-        if stopwords and tok in stopwords:
-            continue
-        out.append(tok)
-    return out
+    return [tok for tok in _TOKEN_SPLIT_RE.split(text)
+            if len(tok) >= 2 and not _PUNCT_RE.match(tok)
+            and not (stopwords and tok in stopwords)]
 
 
 # ================================================================ 冷场检测器
@@ -372,6 +363,11 @@ class RelativeBaselineDetector(ColdDetector):
 
 
 # ================================================================ 核心分析器
+def _expire(timestamps, cutoff):
+    while timestamps and timestamps[0] < cutoff:
+        timestamps.popleft()
+
+
 class DanmuAnalyzer:
     """弹幕规则分析器（v2）。
 
@@ -494,21 +490,13 @@ class DanmuAnalyzer:
     # ----- 剪枝 -----
     def _prune_cold_window(self, now_ts: float) -> None:
         """弹出冷场窗口外的 danmaku ts。"""
-        cutoff = now_ts - self.cfg.cold_window_seconds
-        while self._danmaku_ts and self._danmaku_ts[0] < cutoff:
-            self._danmaku_ts.popleft()
+        _expire(self._danmaku_ts, now_ts - self.cfg.cold_window_seconds)
 
     def _prune_user(self, uid: str, now_ts: float) -> None:
         """弹出指定用户活跃窗口外的 ts。"""
         cutoff = now_ts - self.cfg.activity_window_minutes * 60
-        recent = self._user_recent.get(uid)
-        if recent:
-            while recent and recent[0] < cutoff:
-                recent.popleft()
-        gift = self._user_gift_recent.get(uid)
-        if gift:
-            while gift and gift[0] < cutoff:
-                gift.popleft()
+        for recent in (self._user_recent.get(uid), self._user_gift_recent.get(uid)):
+            _expire(recent, cutoff)
 
     def _prune_all_users(self, now_ts: float) -> None:
         """全量剪枝：遍历所有 user_id，弹出活跃窗口外的 ts。
@@ -517,8 +505,7 @@ class DanmuAnalyzer:
         """
         cutoff = now_ts - self.cfg.activity_window_minutes * 60
         for uid, recent in list(self._user_recent.items()):
-            while recent and recent[0] < cutoff:
-                recent.popleft()
+            _expire(recent, cutoff)
             if not recent:
                 # 已无活跃记录，清理避免 dict 无限增长
                 self._user_recent.pop(uid, None)
@@ -528,8 +515,7 @@ class DanmuAnalyzer:
                 if not self._user_total.get(uid) and not gift:
                     self._user_total.pop(uid, None)
         for uid, gift in list(self._user_gift_recent.items()):
-            while gift and gift[0] < cutoff:
-                gift.popleft()
+            _expire(gift, cutoff)
             if not gift and uid not in self._user_recent:
                 self._user_gift_recent.pop(uid, None)
 
@@ -575,26 +561,22 @@ class DanmuAnalyzer:
         count = len(self._danmaku_ts)
         enter_t, exit_t = self._detector.thresholds(self)
         if count < enter_t:
-            if self._is_cold is not True:
-                # None → True（首次判定为冷场）或 False → True（由正常进入冷场）
-                logger.info(
-                    "[冷场] 近%ss 弹幕仅 %s 条（进入阈值 %s），直播间进入冷场状态 ts=%s",
-                    self.cfg.cold_window_seconds, count, enter_t, int(now_ts),
-                )
-                self._is_cold = True
-                self._record_cold_event("cold_start", now_ts, count, enter_t)
+            # None → True（首次判定为冷场）或 False → True（由正常进入冷场）
+            cold, threshold = True, enter_t
+            message = "[冷场] 近%ss 弹幕仅 %s 条（进入阈值 %s），直播间进入冷场状态 ts=%s"
         elif count >= exit_t:
-            if self._is_cold is True:
-                logger.info(
-                    "[冷场解除] 近%ss 弹幕 %s 条（解除阈值 %s），冷场结束 ts=%s",
-                    self.cfg.cold_window_seconds, count, exit_t, int(now_ts),
-                )
-                self._is_cold = False
-                self._record_cold_event("cold_end", now_ts, count, exit_t)
-            elif self._is_cold is None:
-                # 首次判定即正常，不输出事件，仅置状态
-                self._is_cold = False
-        # 之间维持现状（迟滞防抖，不输出事件）
+            cold, threshold = False, exit_t
+            message = "[冷场解除] 近%ss 弹幕 %s 条（解除阈值 %s），冷场结束 ts=%s"
+        else:
+            return  # 之间维持现状（迟滞防抖，不输出事件）
+        if self._is_cold is cold:
+            return
+        if not cold and self._is_cold is None:
+            self._is_cold = False  # 首次判定即正常，不输出事件，仅置状态
+            return
+        logger.info(message, self.cfg.cold_window_seconds, count, threshold, int(now_ts))
+        self._is_cold = cold
+        self._record_cold_event("cold_start" if cold else "cold_end", now_ts, count, threshold)
 
     def _record_cold_event(self, event_name: str, now_ts: float,
                            count: int, threshold: float) -> None:
@@ -659,39 +641,26 @@ class DanmuAnalyzer:
         if msg_type == "danmaku":
             self._danmaku_ts.append(ts)
             # 代表性弹幕（不含 user_id，供 LLM 层取上下文）
-            self._recent_danmaku.append({
-                "uname": uname,
-                "text": text,
-                "ts": ts,
-            })
+            self._recent_danmaku.append({"uname": uname, "text": text, "ts": ts})
             if user_id:
                 self._user_total[user_id] += 1
-                # 普通字典，避免 defaultdict 自动创建空条目
-                if user_id not in self._user_recent:
-                    self._user_recent[user_id] = deque()
-                self._user_recent[user_id].append(ts)
-                self._prune_user(user_id, ts)
-                if uname:
-                    self._user_uname[user_id] = uname
-            for tok in tokenize(text, self._stopwords):
-                self._word_counts[tok] += 1
 
         # 5. 礼物计入活跃度（type=gift，按 user_id 维度）
-        if msg_type == "gift" and user_id:
-            if user_id not in self._user_gift_recent:
-                self._user_gift_recent[user_id] = deque()
-            self._user_gift_recent[user_id].append(ts)
+        if user_id and msg_type in ("danmaku", "gift"):
+            recent = self._user_recent if msg_type == "danmaku" else self._user_gift_recent
+            # 普通字典，避免 defaultdict 自动创建空条目
+            if user_id not in recent:
+                recent[user_id] = deque()
+            recent[user_id].append(ts)
             self._prune_user(user_id, ts)
             if uname:
                 self._user_uname[user_id] = uname
+        if msg_type == "danmaku":
+            self._word_counts.update(tokenize(text, self._stopwords))
 
         # 6. 自适应基线采样（每次 feed 都尝试，60s 内只采一次）
-        self._maybe_sample_rate(ts)
-
         # 7. 推进冷场状态（用 record.ts 作为时间基准）
-        self._check_cold(ts)
-        self._last_tick_ts = ts
-        self._maybe_snapshot(ts)
+        self.tick(ts)
 
         # 8. 周期剪枝（每 100 条全量剪枝一次，避免 deque 无限增长）
         self._prune_counter += 1
@@ -748,11 +717,9 @@ class DanmuAnalyzer:
         # 合并 danmaku 用户和 gift 用户的 uid 集合
         all_uids = set(self._user_recent.keys()) | set(self._user_gift_recent.keys())
         for uid in all_uids:
-            recent_deque = self._user_recent.get(uid)
             # 只读统计：不修改 deque，用 sum(1 for t in recent if t >= cutoff)
-            recent_count = sum(1 for t in (recent_deque or ()) if t >= cutoff)
-            gift_deque = self._user_gift_recent.get(uid)
-            gift_count = sum(1 for t in (gift_deque or ()) if t >= cutoff)
+            recent_count = sum(1 for t in self._user_recent.get(uid, ()) if t >= cutoff)
+            gift_count = sum(1 for t in self._user_gift_recent.get(uid, ()) if t >= cutoff)
             if recent_count == 0 and gift_count == 0:
                 continue
             total_count = self._user_total.get(uid, 0)
@@ -783,6 +750,8 @@ class DanmuAnalyzer:
         top = self._compute_active_top(now_ts)
         top_words = self._word_counts.most_common(self.cfg.top_words_n)
         # 代表性弹幕附 age_sec（相对 now_ts 的年龄，便于 LLM 判断时效）
+        # 取最近 50 条代表性弹幕（任务书要求），只取末尾 50 条（最新的）
+        latest = list(islice(reversed(self._recent_danmaku), 50))
         rep_danmaku = [
             {
                 "uname": d["uname"],
@@ -790,12 +759,8 @@ class DanmuAnalyzer:
                 "ts": d["ts"],
                 "age_sec": max(0, int(now_ts - d["ts"])),
             }
-            for d in self._recent_danmaku
+            for d in reversed(latest)
         ]
-        # 取最近 50 条代表性弹幕（任务书要求）
-        if len(rep_danmaku) > 50:
-            # 取末尾 50 条（最新的）
-            rep_danmaku = rep_danmaku[-50:]
         return {
             "ts": int(now_ts),
             "window": {
@@ -804,7 +769,7 @@ class DanmuAnalyzer:
                 "duration_sec": int(now_ts - self._window_start_ts) if self._window_start_ts else 0,
             },
             "cold_window": {
-                "is_cold": bool(self._is_cold) if self._is_cold is not None else False,
+                "is_cold": bool(self._is_cold),
                 "count": cold_count,
                 "threshold_enter": enter_t,
                 "threshold_exit": exit_t,
@@ -862,9 +827,7 @@ def run_analyzer(q: "queue.Queue", cfg: AnalyzerConfig,
         except Exception as e:
             logger.warning("周期快照回调异常，已忽略: %s", e)
 
-    while True:
-        if stop_event is not None and stop_event.is_set():
-            break
+    while stop_event is None or not stop_event.is_set():
         try:
             record = q.get(timeout=1.0)
         except queue.Empty:
@@ -900,33 +863,25 @@ def replay_jsonl(path: str, cfg: AnalyzerConfig, realtime: bool = False,
     analyzer = DanmuAnalyzer(cfg, on_event=on_event)
     logger.info("回放开始 file=%s realtime=%s cold_mode=%s",
                 path, realtime, cfg.cold_mode)
-    count = 0
+    def warn_invalid(line, error):
+        logger.warning("跳过非 JSON 行: %s (%s)", line[:60], error)
+
     last_ts: Optional[int] = None
-    with open(path, "r", encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                record = json.loads(line)
-            except Exception as e:
-                logger.warning("跳过非 JSON 行: %s (%s)", line[:60], e)
-                continue
-            ts = int(record.get("ts") or 0)
-            # 节流：若开启 realtime 且与上一条有时间差，按差值 sleep 模拟实时
-            if realtime and last_ts is not None and ts > last_ts:
-                # 单条之间最多 sleep 5 秒，避免回放过慢
-                time.sleep(min(ts - last_ts, 5.0))
-            # 先推进冷场判定（模拟"两条记录之间的时间流逝"）
-            analyzer.tick(ts)
-            analyzer.feed(record)
-            last_ts = ts
-            count += 1
+    for record in iter_jsonl(path, skip_errors=Exception, on_error=warn_invalid):
+        ts = int(record.get("ts") or 0)
+        # 节流：若开启 realtime 且与上一条有时间差，按差值 sleep 模拟实时
+        if realtime and last_ts is not None and ts > last_ts:
+            # 单条之间最多 sleep 5 秒，避免回放过慢
+            time.sleep(min(ts - last_ts, 5.0))
+        # 先推进冷场判定（模拟"两条记录之间的时间流逝"）
+        analyzer.tick(ts)
+        analyzer.feed(record)
+        last_ts = ts
     # 回放结束后输出最终快照
     final_ts = last_ts or int(time.time())
     analyzer._log_activity_snapshot(final_ts)
     analyzer._log_stats_snapshot(final_ts)
-    logger.info("回放结束 共处理 %s 条记录", count)
+    logger.info("回放结束 共处理 %s 条记录", analyzer.total_records)
     return analyzer
 
 

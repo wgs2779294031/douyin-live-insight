@@ -36,7 +36,11 @@ import logging
 import os
 import statistics
 import time
+from bisect import bisect_left, bisect_right
+from collections import Counter, deque
 from typing import Any, Dict, List, Optional, Tuple
+
+from report_utils import load_jsonl as _load_jsonl, time_buckets
 
 logger = logging.getLogger("danmu")
 
@@ -67,20 +71,6 @@ LOTTERY_RATIO = 3.0         # 且 >= 基线中位数 × 3
 LOTTERY_REPEAT_MIN = 4      # 窗口内「同一短文本重复」次数下限（口令弹幕的强特征）
 
 
-def _load_jsonl(path: str) -> List[Dict[str, Any]]:
-    out = []
-    with open(path, "r", encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                out.append(json.loads(line))
-            except json.JSONDecodeError:
-                continue
-    return out
-
-
 def _load_stats(path: str) -> List[Tuple[int, int, Optional[int]]]:
     """读人气快照 → [(ts, online, total_pv|None)]，按 ts 排序。"""
     rows: Dict[int, Tuple[int, Optional[int]]] = {}
@@ -100,26 +90,24 @@ def _load_stats(path: str) -> List[Tuple[int, int, Optional[int]]]:
 
 def _danmu_buckets(danmaku_ts: List[int], bucket_s: int) -> List[Tuple[int, int]]:
     """弹幕时间戳 → [(桶起点 ts, 条数)]。"""
-    if not danmaku_ts:
-        return []
-    t0 = (min(danmaku_ts) // bucket_s) * bucket_s
-    buckets: Dict[int, int] = {}
-    for ts in danmaku_ts:
-        b = ((ts - t0) // bucket_s) * bucket_s + t0
-        buckets[b] = buckets.get(b, 0) + 1
-    return sorted(buckets.items())
+    return sorted(time_buckets(danmaku_ts, bucket_s).items())
+
+
+def _changes(samples, size):
+    """以此前若干采样值的中位数为基线，不把当前峰值算进基线。"""
+    for i in range(1, len(samples)):
+        ts, value = samples[i][:2]
+        history = [row[1] for row in samples[max(0, i - size):i]]
+        baseline = statistics.median(history) if history else value
+        yield ts, value, baseline, value - baseline
 
 
 def _detect_online_jumps(series: List[Tuple[int, int, Optional[int]]]) -> List[Dict[str, Any]]:
     """人气跳升点检测。"""
     jumps = []
-    for i in range(1, len(series)):
-        ts, online, _ = series[i]
-        base_slice = [s[1] for s in series[max(0, i - ONLINE_BASELINE_N):i]]
-        baseline = statistics.median(base_slice) if base_slice else online
+    for ts, online, baseline, gain in _changes(series, ONLINE_BASELINE_N):
         if baseline <= 0:
             continue
-        gain = online - baseline
         if (online >= baseline * ONLINE_JUMP_RATIO
                 and gain >= max(ONLINE_JUMP_MIN, baseline * ONLINE_JUMP_MIN_RATIO)):
             jumps.append({
@@ -135,11 +123,7 @@ def _detect_online_jumps(series: List[Tuple[int, int, Optional[int]]]) -> List[D
 def _detect_danmu_bursts(buckets: List[Tuple[int, int]]) -> List[Dict[str, Any]]:
     """弹幕爆发点检测（桶中心时刻标记）。"""
     bursts = []
-    for i in range(1, len(buckets)):
-        b_ts, count = buckets[i]
-        base_slice = [c for _, c in buckets[max(0, i - DANMU_BASELINE_N):i]]
-        baseline = statistics.median(base_slice) if base_slice else count
-        gain = count - baseline
+    for b_ts, count, baseline, gain in _changes(buckets, DANMU_BASELINE_N):
         if (count >= max(DANMU_BURST_MIN, baseline * DANMU_BURST_RATIO)
                 and gain >= DANMU_BURST_MIN // 2):
             bursts.append({
@@ -166,54 +150,43 @@ def _detect_lottery_suspects(danmaku_records: List[Dict[str, Any]]) -> List[Dict
         return []
     recs.sort(key=lambda r: r["ts"])
     # 按 60s 滑窗（步长 15s）统计
-    t_start, t_end = recs[0]["ts"], recs[-1]["ts"]
-    step = 15
-    windows: List[Tuple[int, int, int, Dict[str, int]]] = []  # (win_start, hits, repeat, texts)
-    win_start = t_start
-    while win_start <= t_end:
-        win_end = win_start + LOTTERY_WINDOW_S
-        hits = 0
-        texts: Dict[str, int] = {}
-        for r in recs:
-            ts = r["ts"]
-            if ts < win_start:
-                continue
-            if ts >= win_end:
-                break
-            text = (r.get("text") or "").strip()
-            if any(k in text for k in LOTTERY_KEYWORDS):
-                hits += 1
-                if 0 < len(text) <= 12:          # 口令一般很短
-                    texts[text] = texts.get(text, 0) + 1
-        repeat = max(texts.values(), default=0)
-        windows.append((win_start, hits, repeat, texts))
-        win_start += step
-    if not windows:
-        return []
-
-    suspects: List[Dict[str, Any]] = []
-    for i, (ws, hits, repeat, texts) in enumerate(windows):
-        base_slice = [w[1] for w in windows[max(0, i - LOTTERY_BASELINE_N):i]]
-        baseline = statistics.median(base_slice) if base_slice else 0
-        if (hits >= max(LOTTERY_MIN_HITS, baseline * LOTTERY_RATIO)
-                and repeat >= LOTTERY_REPEAT_MIN):
-            top_text = max(texts.items(), key=lambda kv: kv[1])[0] if texts else ""
-            suspects.append({
-                "ts": ws + LOTTERY_WINDOW_S // 2,
-                "kind": "lottery_suspect",
-                "keyword_hits": hits,
-                "baseline_hits": int(baseline),
-                "top_repeated_text": top_text,
-                "repeat_count": repeat,
-            })
-    # 相邻窗口去重：30s 内只留命中最多的一条
+    # 整场只做一次关键词匹配，窗口仍从第一条弹幕开始，包含零命中窗口。
+    times, texts = [], []
+    for r in recs:
+        text = (r.get("text") or "").strip()
+        if any(k in text for k in LOTTERY_KEYWORDS):
+            times.append(r["ts"])
+            texts.append(text)
+    history = deque(maxlen=LOTTERY_BASELINE_N)
     deduped: List[Dict[str, Any]] = []
-    for s in suspects:
-        if deduped and s["ts"] - deduped[-1]["ts"] <= 30:
-            if s["keyword_hits"] > deduped[-1]["keyword_hits"]:
-                deduped[-1] = s
+    ws = recs[0]["ts"]
+    while ws <= recs[-1]["ts"]:
+        first = bisect_left(times, ws)
+        hits = bisect_left(times, ws + LOTTERY_WINDOW_S) - first
+        baseline = statistics.median(history) if history else 0
+        history.append(hits)
+        center = ws + LOTTERY_WINDOW_S // 2
+        ws += 15
+        if hits < max(LOTTERY_MIN_HITS, baseline * LOTTERY_RATIO):
             continue
-        deduped.append(s)
+        # 口令一般很短；同频时保留最先出现的一条。
+        counts = Counter(t for t in texts[first:first + hits] if 0 < len(t) <= 12)
+        top_text = max(counts, key=counts.get, default="")
+        if counts[top_text] < LOTTERY_REPEAT_MIN:
+            continue
+        # 相邻窗口去重：30s 内只留命中最多的一条
+        if deduped and center - deduped[-1]["ts"] <= 30:
+            if hits <= deduped[-1]["keyword_hits"]:
+                continue
+            deduped.pop()
+        deduped.append({
+            "ts": center,
+            "kind": "lottery_suspect",
+            "keyword_hits": hits,
+            "baseline_hits": int(baseline),
+            "top_repeated_text": top_text,
+            "repeat_count": counts[top_text],
+        })
     return deduped
 
 
@@ -226,11 +199,9 @@ def _merge_highlights(jumps: List[Dict[str, Any]],
     kind 命名：单类原样；{online_jump, danmaku_burst} 两类合并 → "both"（历史行为）；
     出现第三类（lottery_suspect）时用 "+" 连接全部类别名。
     """
-    all_pts = [(p["ts"], p) for p in (jumps + bursts + (suspects or []))]
-    all_pts.sort(key=lambda x: x[0])
     groups: List[List[Dict[str, Any]]] = []
-    for ts, p in all_pts:
-        if groups and ts - groups[-1][-1]["ts"] <= MERGE_WINDOW_S:
+    for p in sorted(jumps + bursts + (suspects or []), key=lambda point: point["ts"]):
+        if groups and p["ts"] - groups[-1][-1]["ts"] <= MERGE_WINDOW_S:
             groups[-1].append(p)
         else:
             groups.append([p])
@@ -242,7 +213,7 @@ def _merge_highlights(jumps: List[Dict[str, Any]],
         else:
             kind_name = "+".join(kinds)
         item: Dict[str, Any] = {
-            "ts": min(p["ts"] for p in g),
+            "ts": g[0]["ts"],
             "kind": kind_name,
         }
         for p in g:
@@ -262,12 +233,13 @@ def _attach_context(highlights: List[Dict[str, Any]],
                     danmaku_records: List[Dict[str, Any]]) -> None:
     """给每个跳升点附前后文窗口（±CONTEXT_WINDOW_S 的弹幕原文）。"""
     by_ts = sorted(danmaku_records, key=lambda r: r.get("ts", 0))
+    times = [r.get("ts", 0) for r in by_ts]
     for h in highlights:
         lo, hi = h["ts"] - CONTEXT_WINDOW_S, h["ts"] + CONTEXT_WINDOW_S
-        texts = [r.get("text", "") for r in by_ts if lo <= r.get("ts", 0) <= hi]
+        first, end = bisect_left(times, lo), bisect_right(times, hi)
         h["window_seconds"] = CONTEXT_WINDOW_S
-        h["window_danmaku_count"] = len(texts)
-        h["window_texts"] = texts[:CONTEXT_MAX_TEXTS]
+        h["window_danmaku_count"] = end - first
+        h["window_texts"] = [r.get("text", "") for r in by_ts[first:min(end, first + CONTEXT_MAX_TEXTS)]]
 
 
 def compute_session(stats_path: str, danmu_path: str,
@@ -281,10 +253,7 @@ def compute_session(stats_path: str, danmu_path: str,
     # —— 场次统计（全部为落盘原值聚合，无推断）
     all_ts = ([s[0] for s in series] + [int(e.get("ts") or 0) for e in events])
     all_ts = [t for t in all_ts if t > 0]
-    type_counts: Dict[str, int] = {}
-    for e in events:
-        t = e.get("type") or "?"
-        type_counts[t] = type_counts.get(t, 0) + 1
+    type_counts = dict(Counter(e.get("type") or "?" for e in events))
 
     pvs = [s[2] for s in series if s[2] is not None]
     session: Dict[str, Any] = {

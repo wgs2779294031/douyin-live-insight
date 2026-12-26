@@ -12,15 +12,13 @@
 用法: python summarize.py [--out 输出xlsx路径]
 说明: 每次采集结束后重跑一次即可自动累积更新。
 """
-import hashlib
-import json
 import os
 import re
 import argparse
 import collections
-from datetime import datetime
 
 import pandas as pd
+import report_utils
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 DATA = os.path.join(BASE, "data")
@@ -38,35 +36,19 @@ def mask_uid(uid: str) -> str:
 
     聚合层仍用原始 uid 在内存中完成，仅输出层调用本函数。
     """
-    return hashlib.sha256(str(uid).encode("utf-8")).hexdigest()[:12]
+    return report_utils.mask_uid(uid)
 
 
 def load_jsonl(path):
-    rows = []
-    with open(path, encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                rows.append(json.loads(line))
-            except Exception:
-                continue
-    return rows
+    return report_utils.load_jsonl(path, skip_errors=Exception)
 
 
 def ts2str(ts):
-    try:
-        return datetime.fromtimestamp(float(ts)).strftime("%Y-%m-%d %H:%M:%S")
-    except Exception:
-        return ""
+    return report_utils.format_timestamp(ts, "%Y-%m-%d %H:%M:%S", "")
 
 
 def ts2date(ts):
-    try:
-        return datetime.fromtimestamp(float(ts)).strftime("%Y-%m-%d")
-    except Exception:
-        return ""
+    return report_utils.format_timestamp(ts, "%Y-%m-%d", "")
 
 
 def top_words(texts, n=5):
@@ -157,10 +139,11 @@ def main():
         span = 1
         if u["first"] and u["last"] and u["last"] > u["first"]:
             span = max(1, int((u["last"] - u["first"]) / 86400) + 1)
+        masked = mask_uid(uid)
         audience.append({
-            "用户ID(脱敏)": mask_uid(uid),
+            "用户ID(脱敏)": masked,
             # 昵称可能包含自身 uid（如抖音默认"手机用户{uid}"），输出层一并脱敏
-            "最新昵称": u["uname"].replace(uid, mask_uid(uid)) if uid else u["uname"],
+            "最新昵称": u["uname"].replace(uid, masked) if uid else u["uname"],
             "累计发言": u["发言"],
             "累计事件": u["事件"],
             "活跃天数": days,
@@ -236,30 +219,25 @@ def main():
             })
     df_calls = pd.DataFrame(calls).sort_values("时间")
 
+    sheets = {"场次总览": df_overview, "长期观众画像": df_audience, "画像时间线": df_tl,
+              "情感趋势": df_trend, "冷场台词": df_cold, "LLM调用": df_calls}
     # 长数字ID以文本写入，避免Excel科学计数法
-    for _df in (df_overview, df_audience, df_tl, df_trend, df_cold, df_calls):
+    for _df in sheets.values():
         for _col in _df.columns:
             if "ID" in _col or "房间" in _col:
                 _df[_col] = _df[_col].fillna("未知").astype(str).str.replace(r"\.0$", "", regex=True)
 
     with pd.ExcelWriter(args.out, engine="openpyxl") as w:
-        df_overview.to_excel(w, sheet_name="场次总览", index=False)
-        df_audience.to_excel(w, sheet_name="长期观众画像", index=False)
-        df_tl.to_excel(w, sheet_name="画像时间线", index=False)
-        df_trend.to_excel(w, sheet_name="情感趋势", index=False)
-        df_cold.to_excel(w, sheet_name="冷场台词", index=False)
-        df_calls.to_excel(w, sheet_name="LLM调用", index=False)
-        for name, df in [("场次总览", df_overview), ("长期观众画像", df_audience),
-                         ("画像时间线", df_tl), ("情感趋势", df_trend),
-                         ("冷场台词", df_cold), ("LLM调用", df_calls)]:
+        for name, df in sheets.items():
+            df.to_excel(w, sheet_name=name, index=False)
             ws = w.sheets[name]
-            for col, width in zip("ABCDEFGHIJKLMN", [18] * 14):
+            for col in "ABCDEFGHIJKLMN":
                 ws.column_dimensions[col].width = 16
             ws.freeze_panes = "A2"
 
     print("已生成:", args.out)
     print("场次总览 %d 行 | 长期观众画像 %d 人 | 画像时间线 %d 条 | 情感趋势 %d 行 | 冷场台词 %d 条 | LLM调用 %d 条"
-          % (len(df_overview), len(df_audience), len(df_tl), len(df_trend), len(df_cold), len(df_calls)))
+          % tuple(len(df) for df in sheets.values()))
 
 
 def glob_(pat):

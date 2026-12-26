@@ -1,7 +1,7 @@
 <script setup>
-import { ref, computed, onMounted, onUnmounted } from 'vue'
-import { api } from '../store'
-import { fmtTime } from '../utils'
+import { ref, computed, onMounted } from 'vue'
+import { api, useInterval } from '../store'
+import KpiCard from '../components/KpiCard.vue'
 
 const data = ref(null)
 const loading = ref(false)
@@ -11,11 +11,11 @@ const confirmDel = ref('')      // 二次确认中的 tag
 const showAdd = ref(false)
 const addErr = ref('')
 const added = ref(null)
-const form = ref({ tag: '', name: '', sec_uid: '', watch: true, record: false, llm: false })
+const emptyAnchor = () => ({ tag: '', name: '', sec_uid: '', watch: true, record: false, llm: false })
+const form = ref(emptyAnchor())
 const automaticUncertain = ref({})
 const snapshotCurrent = ref(false)
 
-let timer = null
 let loadSequence = 0
 
 async function load(quiet) {
@@ -42,14 +42,12 @@ async function load(quiet) {
   }
 }
 
-onMounted(() => {
-  load()
-  timer = setInterval(() => { if (!busy.value) load(true) }, 15000)
-})
-onUnmounted(() => clearInterval(timer))
+onMounted(load)
+useInterval(() => { if (!busy.value) load(true) }, 15000)
 
-const health = computed(() => (data.value && data.value.health) || {})
-const rows = computed(() => (data.value && data.value.anchors) || [])
+const health = computed(() => data.value?.health || {})
+const abnormal = computed(() => (health.value.stalled || 0) + (health.value.stopped || 0))
+const rows = computed(() => data.value?.anchors || [])
 
 const stateText = { ok: '正常', stalled: '采集停写', stopped: '未运行', silent: '弹幕静默', disabled: '已停用', unknown: '待探测' }
 const stateTone = { ok: 'on', stalled: 'off', stopped: 'off', silent: 'wait', disabled: '', unknown: 'wait' }
@@ -61,29 +59,31 @@ function ageText(sec) {
   return (sec / 3600).toFixed(1) + ' 小时'
 }
 
-async function act(fn, tag) {
+async function act(tag, write, { afterRead, onError, adding = false } = {}) {
   if (busy.value) return
   busy.value = tag
   ++loadSequence
   loading.value = false
   snapshotCurrent.value = false
-  err.value = ''
+  if (!adding) err.value = ''
   try {
-    await fn()
-    await load(true)
+    await write()
+    const refreshed = await load(true)
+    afterRead?.(refreshed)
   } catch (e) {
-    err.value = e.message || '操作失败'
+    if (onError) onError(e)
+    else err.value = e.message || '操作失败'
   } finally {
     busy.value = ''
   }
 }
 
-const doStart = (t) => act(() => api.anchorStart(t, 'all'), t)
-const doStop = (t) => act(() => api.anchorStop(t, 'all', true), t)
+const doStop = (tag) => act(tag, () => api.anchorStop(tag, 'all', true))
 // 重启：只杀进程再拉起，不动名册 enabled（重启 ≠ 停用）
-const doRestart = (t) => act(() => api.anchorRestart(t), t)
-const doToggleWatch = (a) => act(() => api.anchorUpdate(a.tag, { watch: !a.watch, record: a.record }), a.tag)
-const doToggleRecord = (a) => act(() => api.anchorUpdate(a.tag, { record: !a.record, watch: a.watch }), a.tag)
+const doStart = (a) => act(a.tag, () => a.watch_running ? api.anchorRestart(a.tag) : api.anchorStart(a.tag, 'all'))
+const toggle = (a, field) => act(a.tag, () => api.anchorUpdate(a.tag, {
+  watch: a.watch, record: a.record, [field]: !a[field]
+}))
 
 // Intent and actual runtime evidence are separate. The old CLI flag is not evidence.
 const automaticKnown = (a) => typeof a.automatic_analysis?.enabled === 'boolean'
@@ -110,59 +110,42 @@ function workerReason(a) {
     .map((reason) => workerReasons[reason]).find((reason) => typeof reason === 'string') || ''
 }
 const llmHint = ref('')
-async function doToggleLlm(a) {
+function doToggleLlm(a) {
   if (busy.value) return
   const want = !automaticOn(a)
-  busy.value = a.tag
-  ++loadSequence
-  loading.value = false
-  snapshotCurrent.value = false
-  err.value = ''
   llmHint.value = ''
-  try {
-    await api.anchorUpdate(a.tag, { llm: want })
-    const refreshed = await load(true)
-    const current = rows.value.find((item) => item.tag === a.tag)
-    if (refreshed && current && automaticKnown(current) && automaticOn(current) === want) {
-      llmHint.value = `已保存自动实况分析设置：${want ? '开' : '关'}。实际运行状态见该主播状态栏。`
-    } else {
-      automaticUncertain.value = { ...automaticUncertain.value, [a.tag]: true }
-      llmHint.value = '自动实况设置尚未确认，请刷新核实；不能据此判断已经运行。'
-    }
-  } catch (_) {
+  function uncertain(message) {
     automaticUncertain.value = { ...automaticUncertain.value, [a.tag]: true }
-    llmHint.value = '自动实况设置未确认，请刷新核实。'
-  } finally {
-    busy.value = ''
+    llmHint.value = message
   }
+  return act(a.tag, () => api.anchorUpdate(a.tag, { llm: want }), {
+    afterRead(refreshed) {
+      const current = rows.value.find((item) => item.tag === a.tag)
+      if (refreshed && current?.automatic_analysis?.enabled === want) {
+        llmHint.value = `已保存自动实况分析设置：${want ? '开' : '关'}。实际运行状态见该主播状态栏。`
+      } else uncertain('自动实况设置尚未确认，请刷新核实；不能据此判断已经运行。')
+    },
+    onError: () => uncertain('自动实况设置未确认，请刷新核实。')
+  })
 }
 
 async function doDelete(tag) {
-  await act(() => api.anchorDelete(tag), tag)
+  await act(tag, () => api.anchorDelete(tag))
   confirmDel.value = ''
 }
 
-async function doAdd() {
+function doAdd() {
   if (busy.value) return
   addErr.value = ''
   added.value = null
   const body = { ...form.value }
   body.name = body.name || body.tag
-  busy.value = body.tag || '__new_anchor__'
-  ++loadSequence
-  loading.value = false
-  snapshotCurrent.value = false
-  try {
+  return act(body.tag || '__new_anchor__', async () => {
     const result = await api.anchorAdd(body)
     added.value = result.anchor
     showAdd.value = false
-    form.value = { tag: '', name: '', sec_uid: '', watch: true, record: false, llm: false }
-    await load(true)
-  } catch (e) {
-    addErr.value = e.message || '添加失败'
-  } finally {
-    busy.value = ''
-  }
+    form.value = emptyAnchor()
+  }, { adding: true, onError: (e) => { addErr.value = e.message || '添加失败' } })
 }
 </script>
 
@@ -173,26 +156,11 @@ async function doAdd() {
   </div>
 
   <div class="grid-kpi" style="margin-bottom: 14px">
-    <div class="card kpi">
-      <div class="k">名册总数</div>
-      <div class="v">{{ health.total ?? '—' }}</div>
-      <div class="s">其中启用 {{ health.enabled ?? '—' }}</div>
-    </div>
-    <div class="card kpi">
-      <div class="k">采集正常</div>
-      <div class="v green">{{ health.ok ?? '—' }}</div>
-      <div class="s">进程在 + 探测在写</div>
-    </div>
-    <div class="card kpi" :class="{ warn: (health.stalled || 0) + (health.stopped || 0) > 0 }">
-      <div class="k">采集异常</div>
-      <div class="v">{{ (health.stalled || 0) + (health.stopped || 0) }}</div>
-      <div class="s">停写 {{ health.stalled || 0 }} · 未运行 {{ health.stopped || 0 }}</div>
-    </div>
-    <div class="card kpi">
-      <div class="k">弹幕静默</div>
-      <div class="v">{{ health.silent || 0 }}</div>
-      <div class="s">在播但 10 分钟无弹幕</div>
-    </div>
+    <KpiCard k="名册总数" :v="health.total ?? '—'" :s="'其中启用 ' + (health.enabled ?? '—')" />
+    <KpiCard k="采集正常" :v="health.ok ?? '—'" s="进程在 + 探测在写" value-tone="green" />
+    <KpiCard k="采集异常" :v="abnormal" :tone="abnormal > 0 ? 'warn' : ''"
+      :s="'停写 ' + (health.stalled || 0) + ' · 未运行 ' + (health.stopped || 0)" />
+    <KpiCard k="弹幕静默" :v="health.silent || 0" s="在播但 10 分钟无弹幕" />
   </div>
 
   <div class="toolbar">
@@ -236,43 +204,30 @@ async function doAdd() {
   <div class="card">
     <h3>名册<span class="sub">anchors.json · watch 与 recorder 共用的唯一真相源</span></h3>
     <div class="roster-scroll">
-    <table style="width: 100%; border-collapse: collapse; font-size: 13px">
+    <table class="board-table">
       <thead>
-        <tr style="color: var(--dim); font-size: 12px; text-align: left">
-          <th style="padding: 8px">主播</th>
-          <th style="padding: 8px">状态</th>
-          <th style="padding: 8px">采集</th>
-          <th style="padding: 8px">录音</th>
-          <th style="padding: 8px; min-width: 185px">自动实况分析</th>
-          <th style="padding: 8px">探测</th>
-          <th style="padding: 8px">开播</th>
-          <th style="padding: 8px; text-align: right">操作</th>
+        <tr>
+          <th v-for="heading in ['主播', '状态', '采集', '录音', '自动实况分析', '探测', '开播', '操作']" :key="heading">{{ heading }}</th>
         </tr>
       </thead>
       <tbody>
-        <tr v-for="a in rows" :key="a.tag" :data-tag="a.tag" style="border-top: 1px solid var(--line-soft)">
-          <td style="padding: 8px">
+        <tr v-for="a in rows" :key="a.tag" :data-tag="a.tag" class="data-row">
+          <td>
             <div>{{ a.tag }}</div>
             <div v-if="a.name !== a.tag" style="font-size: 11px; color: var(--dim-2)">{{ a.name }}</div>
           </td>
-          <td style="padding: 8px">
+          <td>
             <span class="dot" :class="stateTone[a.state]"></span>
             <span style="font-size: 12px; margin-left: 6px; color: var(--ink-2)">{{ stateText[a.state] || a.state }}</span>
           </td>
-          <td style="padding: 8px">
-            <button class="btn ghost" style="padding: 2px 8px; font-size: 12px" :disabled="!!busy" @click="doToggleWatch(a)">
-              {{ a.watch ? '开' : '关' }}
+          <td v-for="field in ['watch', 'record']" :key="field">
+            <button class="btn ghost" :disabled="!!busy" @click="toggle(a, field)">
+              {{ a[field] ? '开' : '关' }}
             </button>
           </td>
-          <td style="padding: 8px">
-            <button class="btn ghost" style="padding: 2px 8px; font-size: 12px" :disabled="!!busy" @click="doToggleRecord(a)">
-              {{ a.record ? '开' : '关' }}
-            </button>
-          </td>
-          <td style="padding: 8px">
+          <td>
             <button
               class="btn ghost"
-              style="padding: 2px 8px; font-size: 12px"
               :disabled="!!busy"
               title="只设置直播期间的自动实况分析，不改变总许可，也不阻止人工复盘或数据读取"
               @click="doToggleLlm(a)"
@@ -284,44 +239,35 @@ async function doAdd() {
             <div class="worker-state" data-testid="worker-state">{{ workerText(a) }}</div>
             <div v-if="workerReason(a)" class="worker-reason" data-testid="worker-reason">{{ workerReason(a) }}</div>
           </td>
-          <td style="padding: 8px; font-size: 12px; color: var(--dim-2)">{{ ageText(a.watch_age_sec) }}前</td>
-          <td style="padding: 8px; font-size: 12px">
+          <td style="font-size: 12px; color: var(--dim-2)">{{ ageText(a.watch_age_sec) }}前</td>
+          <td style="font-size: 12px">
             <span v-if="a.is_live" style="color: var(--green)">直播中</span>
             <span v-else style="color: var(--dim-2)">—</span>
           </td>
-          <td style="padding: 8px; text-align: right; white-space: nowrap">
+          <td class="roster-actions">
             <!-- 按钮跟着「进程死活」走，不跟名册 enabled 走。
                  enabled 只代表「开机自启会拉起它」；进程死了照样得有人点一下。
                  2026-10-28 老大在页面上找不到「启动」就是因为这里以前只看 enabled。 -->
             <button
-              v-if="!a.watch_running"
-              class="btn primary"
-              style="padding: 3px 10px; font-size: 12px"
+              :key="a.watch_running ? 'restart' : 'start'"
+              class="btn" :class="a.watch_running ? 'ghost' : 'primary'"
               :disabled="!!busy"
-              :title="a.enabled ? '名册是启用的，但进程没在跑' : '会同时把名册 enabled 置 true'"
-              @click="doStart(a.tag)"
-            >启动</button>
-            <button
-              v-else
-              class="btn ghost"
-              style="padding: 3px 10px; font-size: 12px"
-              :disabled="!!busy"
-              title="杀掉重拉（名册开关不变）"
-              @click="doRestart(a.tag)"
-            >重启</button>
+              :title="a.watch_running ? '杀掉重拉（名册开关不变）' : (a.enabled ? '名册是启用的，但进程没在跑' : '会同时把名册 enabled 置 true')"
+              @click="doStart(a)"
+            >{{ a.watch_running ? '重启' : '启动' }}</button>
             <button
               v-if="a.enabled"
               class="btn"
-              style="padding: 3px 10px; font-size: 12px; margin-left: 6px"
+              style="margin-left: 6px"
               :disabled="!!busy"
               :title="a.watch_running ? '停进程，并把名册 enabled 置 false（开机不会自己回来）' : '只把名册 enabled 置 false（进程本来就没跑）'"
               @click="doStop(a.tag)"
             >{{ a.watch_running ? '停止' : '停用' }}</button>
             <template v-if="confirmDel === a.tag">
-              <button class="btn" style="padding: 3px 10px; font-size: 12px; margin-left: 6px; color: var(--red); border-color: var(--red)" @click="doDelete(a.tag)">确认删除</button>
-              <button class="btn ghost" style="padding: 3px 10px; font-size: 12px" @click="confirmDel = ''">取消</button>
+              <button class="btn" style="margin-left: 6px; color: var(--red); border-color: var(--red)" @click="doDelete(a.tag)">确认删除</button>
+              <button class="btn ghost" @click="confirmDel = ''">取消</button>
             </template>
-            <button v-else class="btn ghost" style="padding: 3px 8px; font-size: 12px; margin-left: 6px" @click="confirmDel = a.tag">删除</button>
+            <button v-else class="btn ghost" style="padding: 3px 8px; margin-left: 6px" @click="confirmDel = a.tag">删除</button>
           </td>
         </tr>
         <tr v-if="!rows.length">
@@ -342,6 +288,10 @@ async function doAdd() {
 
 <style scoped>
 .roster-scroll { overflow-x: auto; }
+.board-table th:nth-child(5) { min-width: 185px; }
+.board-table .btn { padding: 2px 8px; font-size: 12px; }
+.roster-actions { white-space: nowrap; }
+.roster-actions .btn { padding: 3px 10px; }
 .worker-state { margin-top: 5px; font-size: 12px; color: var(--ink-2); line-height: 1.6; }
 .worker-reason { margin-top: 2px; font-size: 11px; color: var(--amber); line-height: 1.6; }
 </style>

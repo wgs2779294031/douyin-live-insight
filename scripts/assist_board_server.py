@@ -25,6 +25,7 @@
         [--data <dir>] [--date YYYY-MM-DD]   # 不传 --date = 跟随今天（跨天自动切）
 """
 import argparse
+from contextlib import suppress
 import glob
 import json
 import logging
@@ -536,10 +537,8 @@ class Handler(BaseHTTPRequestHandler):
         for k, v in (extra_headers or {}).items():
             self.send_header(k, v)
         self.end_headers()
-        try:
+        with suppress(BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             self.wfile.write(body)
-        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
-            pass
 
     def _json(self, code, obj, extra_headers=None):
         self._send(code, "application/json; charset=utf-8",
@@ -595,6 +594,24 @@ class Handler(BaseHTTPRequestHandler):
             raise RequestBodyError(400, "请求体长度无效")
         return int(raw)
 
+    def _read_chunks(self, count, timeout):
+        """Read an exact bounded body. Rejected requests discard the same chunks."""
+        deadline = time.monotonic() + timeout
+        previous = self.connection.gettimeout()
+        try:
+            while count:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError
+                self.connection.settimeout(remaining)
+                chunk = self.rfile.read1(min(8192, count))
+                if not chunk:
+                    raise RequestBodyError(400, "请求体不完整")
+                count -= len(chunk)
+                yield chunk
+        finally:
+            self.connection.settimeout(previous)
+
     def _request_body(self):
         if hasattr(self, "_body_bytes"):
             return self._body_bytes
@@ -605,23 +622,12 @@ class Handler(BaseHTTPRequestHandler):
             raise RequestBodyError(413, "请求体过大")
         self._body_consumed = 0
         parts = []
-        deadline = time.monotonic() + self.body_read_timeout
-        previous = self.connection.gettimeout()
         try:
-            while self._body_consumed < n:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise RequestBodyError(408, "读取请求体超时")
-                self.connection.settimeout(remaining)
-                chunk = self.rfile.read1(min(8192, n - self._body_consumed))
-                if not chunk:
-                    raise RequestBodyError(400, "请求体不完整")
+            for chunk in self._read_chunks(n, self.body_read_timeout):
                 self._body_consumed += len(chunk)
                 parts.append(chunk)
         except TimeoutError:
             raise RequestBodyError(408, "读取请求体超时") from None
-        finally:
-            self.connection.settimeout(previous)
         self._body_bytes = b"".join(parts)
         return self._body_bytes
 
@@ -652,23 +658,9 @@ class Handler(BaseHTTPRequestHandler):
             target = max(0, self._declared_length() - getattr(self, "_body_consumed", 0))
         except RequestBodyError:
             target = self.max_rejection_drain
-        target = min(target, self.max_rejection_drain)
-        deadline = time.monotonic() + self.rejection_drain_timeout
-        previous = self.connection.gettimeout()
-        try:
-            while target:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    break
-                self.connection.settimeout(remaining)
-                chunk = self.rfile.read1(min(8192, target))
-                if not chunk:
-                    break
-                target -= len(chunk)
-        except OSError:
-            pass
-        finally:
-            self.connection.settimeout(previous)
+        with suppress(OSError, RequestBodyError):
+            for _ in self._read_chunks(min(target, self.max_rejection_drain), self.rejection_drain_timeout):
+                pass
 
     # ---- 静态 ----
     def _dist_index(self):
@@ -716,193 +708,147 @@ class Handler(BaseHTTPRequestHandler):
         self._send(200, ctype, body,
                    {"Cache-Control": "public, max-age=31536000, immutable"})
 
-    # ---- GET ----
     def do_GET(self):
-        try:
-            path = urlparse(self.path).path
-            if path in ("/", "/index.html", "/login"):
-                return self._serve_index()
-            if path.startswith(STATIC_PREFIXES) or path == "/favicon.ico":
-                return self._serve_static(path)
-            if path == "/api/access":
-                return self._json(200, {"mode": "account"})
-            if path == "/api/health":
-                return self._json(200, self._health())
-            user = self._auth_user()
-            if path not in PUBLIC_PATHS and user is None:
-                return self._deny(path)
-            if path == "/api/me":
-                rec = auth.find_user(self.auth_db or {}, user) or {}
-                return self._json(200, {"user": user,
-                                        "role": rec.get("role", "member")})
-            if path == "/api/review":
-                return self._review()
-            if path == "/api/review/dates":
-                return self._json(200, {"dates": review.available_dates(self.store.data_dir)})
-            if path == "/api/review/tags":
-                q = self._query()
-                d = q.get("date", "")
-                tags = review.available_tags(self.store.data_dir, d)
-                # 名册全量一起给：复盘下拉此前只列「当天有落盘」的 tag，没开播的
-                # 主播直接不出现，看起来像「这个号没在监控」。2026-10-25 老大
-                # 就是据此问「为什么复盘只有四个」——另外四路当天没开播。
-                # 分成两组显示，才能区分「今天没播」和「压根没登记」。
-                all_tags = []
-                try:
-                    all_tags = [a["tag"] for a in (self._roster().get("anchors") or [])
-                                if a.get("tag") and a.get("enabled")]
-                except Exception:  # noqa: BLE001 名册读不出来时退回旧行为
-                    all_tags = list(tags)
-                return self._json(200, {"tags": tags, "all_tags": all_tags})
-            if path == "/api/review/backfill":
-                return self._backfill_read()
-            if path == "/api/anchors/health":
-                return self._json(200, anchors_mgr.status_all(self._roster())["health"])
-            if path == "/api/llm":
-                # 只读状态（P5 写的部分还没做）。不抛异常：设置页不能因此白屏。
-                return self._json(200, board_llm.read_status(
-                    self.store.data_dir, self.config_path, self.store.today()))
-            if path == "/api/llm/prices":
-                return self._llm_prices()
-            if path == "/api/llm/usage":
-                return self._llm_usage()
-            if path in ("/legacy", "/legacy/"):
-                # P4 尾款：旧版单页兜底。方案书要求「保留一个月」，但新前端的
-                # SPA 回退会把 /legacy 也吃成新页面 —— 所以这里显式吐旧 HTML。
-                return self._serve_legacy()
-            if path == "/api/anchors":
-                data = anchors_mgr.status_all(self._roster())
-                # 单主播 LLM 开关有两个面：名册 llm（下次拉起带不带 --llm）
-                # 与闸门 tags_off（现在花不花钱）。两个都回给前端，
-                # 免得出现「开关是开的但其实一直没调用」。
-                try:
-                    off = set(board_llm.read_tags_off(self.store.data_dir))
-                except Exception:  # noqa: BLE001
-                    off = set()
-                for a in data.get("anchors") or []:
-                    a["llm_gate_off"] = str(a.get("tag")) in off
-                    # 2026-10-29：名册 llm=true 但进程是 --no-llm 起的（开机自启就是），
-                    # 页面只显示名册意愿 → 实时页两栏永远空着却没人知道。这里把
-                    # 进程真实状态一起回给前端，由前端在 LLM 列打提示。
-                    a["process_llm"] = self._process_llm_flag(str(a.get("tag")))
-                    a.update(board_llm.automatic_status(self.store.data_dir, self.config_path,
-                                                       str(a.get("tag")), is_live=a.get("is_live")))
-                return self._json(200, data)
-            if path in ("/api/live", "/snapshot"):
-                return self._json(200, self.store.snapshot())
-            if path in ("/api/sse", "/sse"):
-                return self._handle_sse()
-            # SPA 路由回退：/review、/anchors 这类前端路由刷新时也要拿到 index.html，
-            # 否则 F5 直接 404。API 类路径仍然严格 404。
-            if path.startswith("/api/") or path in ("/snapshot", "/sse"):
-                return self._json(404, {"error": "not found"})
-            return self._serve_index()
-        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
-            pass
-        except Exception as e:
-            try:
-                self._json(500, {"error": "服务处理失败，请稍后重试"})
-            except Exception:
-                pass
+        return self._dispatch("GET")
 
-    # ---- POST ----
     def do_POST(self):
-        try:
-            path = urlparse(self.path).path
-            if not self._csrf_ok():
-                return self._reject_json(403, {"error": "bad origin"})
-            if path != "/api/login" and self._auth_user() is None:
-                return self._deny(path)
-            if path == "/api/login":
-                return self._login()
-            if path == "/api/logout":
-                return self._json(200, {"ok": True},
-                                  {"Set-Cookie": auth.clear_cookie_header()})
-            if path == "/api/anchors":
-                return self._anchor_add()
-            if path == "/api/anchors/start":
-                return self._anchor_start()
-            if path == "/api/anchors/stop":
-                return self._anchor_stop()
-            if path == "/api/anchors/restart":
-                return self._anchor_restart()
-            if path == "/api/passwd":
-                return self._passwd()
-            if path == "/api/llm/gate":
-                return self._llm_gate()
-            if path == "/api/llm/provider":
-                return self._llm_provider()
-            if path == "/api/llm/budget":
-                return self._llm_budget()
-            if path == "/api/llm/settings":
-                return self._llm_model_settings("save")
-            if path == "/api/llm/prices":
-                return self._llm_prices(saving=True)
-            if path == "/api/llm/key/delete":
-                return self._llm_model_settings("delete")
-            if path == "/api/llm/test":
-                return self._llm_model_settings("test")
-            if path == "/api/review/backfill":
-                return self._backfill_start()
-            return self._json(404, {"error": "not found"})
-        except RequestBodyError as exc:
-            return self._reject_json(exc.code, {"error": exc.message})
-        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
-            pass
-        except Exception as e:
-            try:
-                self._json(500, {"error": "服务处理失败，请稍后重试"})
-            except Exception:
-                pass
+        return self._dispatch("POST")
 
-    # ---- PATCH（改名册开关）----
     def do_PATCH(self):
+        return self._dispatch("PATCH")
+
+    def do_DELETE(self):
+        return self._dispatch("DELETE")
+
+    def _dispatch(self, method):
         try:
             path = urlparse(self.path).path
+            if method == "GET":
+                return self._get(path)
             if not self._csrf_ok():
                 return self._reject_json(403, {"error": "bad origin"})
+            if method == "POST" and path == "/api/login":
+                return self._login()
             if self._auth_user() is None:
                 return self._deny(path)
+            if method == "POST":
+                return self._post(path)
             if path != "/api/anchors":
                 return self._json(404, {"error": "not found"})
-            body = self._read_json()
-            if not isinstance(body, dict):
-                return self._json(400, {"error": "请求体不是 JSON"})
-            return self._anchor_patch(body)
+            if method == "PATCH":
+                body = self._read_json()
+                if not isinstance(body, dict):
+                    return self._json(400, {"error": "请求体不是 JSON"})
+                return self._anchor_patch(body)
+            if method == "DELETE":
+                q = self._query()
+                tag = (q.get("tag") or "").strip()
+                if not tag:
+                    return self._json(400, {"error": "缺少 tag"})
+                if q.get("confirm") != tag:
+                    return self._json(400, {"error": "二次确认不一致：confirm 必须等于 tag"})
+                return self._anchor_delete(q)
         except RequestBodyError as exc:
             return self._reject_json(exc.code, {"error": exc.message})
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             pass
-        except Exception as e:
-            try:
+        except Exception:
+            with suppress(Exception):
                 self._json(500, {"error": "服务处理失败，请稍后重试"})
-            except Exception:
-                pass
 
-    # ---- DELETE（删主播，要求二次确认）----
-    def do_DELETE(self):
-        try:
-            path = urlparse(self.path).path
-            if not self._csrf_ok():
-                return self._reject_json(403, {"error": "bad origin"})
-            if self._auth_user() is None:
-                return self._deny(path)
-            if path != "/api/anchors":
-                return self._json(404, {"error": "not found"})
-            q = self._query()
-            tag = (q.get("tag") or "").strip()
-            if not tag:
-                return self._json(400, {"error": "缺少 tag"})
-            if (q.get("confirm") or "") != tag:
-                return self._json(400, {"error": "二次确认不一致：confirm 必须等于 tag"})
-            return self._anchor_delete(q)
-        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
-            pass
-        except Exception as e:
+    def _post(self, path):
+        if path == "/api/logout":
+            return self._json(200, {"ok": True}, {"Set-Cookie": auth.clear_cookie_header()})
+        action = {
+            "/api/anchors": self._anchor_add,
+            "/api/anchors/start": self._anchor_start,
+            "/api/anchors/stop": self._anchor_stop,
+            "/api/anchors/restart": self._anchor_restart,
+            "/api/passwd": self._passwd,
+            "/api/llm/gate": self._llm_gate,
+            "/api/llm/provider": self._llm_provider,
+            "/api/llm/budget": self._llm_budget,
+            "/api/llm/settings": lambda: self._llm_model_settings("save"),
+            "/api/llm/prices": lambda: self._llm_prices(saving=True),
+            "/api/llm/key/delete": lambda: self._llm_model_settings("delete"),
+            "/api/llm/test": lambda: self._llm_model_settings("test"),
+            "/api/review/backfill": self._backfill_start,
+        }.get(path)
+        return action() if action else self._json(404, {"error": "not found"})
+
+    def _get(self, path):
+        if path in ("/", "/index.html", "/login"):
+            return self._serve_index()
+        if path.startswith(STATIC_PREFIXES) or path == "/favicon.ico":
+            return self._serve_static(path)
+        if path == "/api/access":
+            return self._json(200, {"mode": "account"})
+        if path == "/api/health":
+            return self._json(200, self._health())
+        user = self._auth_user()
+        if path not in PUBLIC_PATHS and user is None:
+            return self._deny(path)
+        if path == "/api/me":
+            rec = auth.find_user(self.auth_db or {}, user) or {}
+            return self._json(200, {"user": user,
+                                    "role": rec.get("role", "member")})
+        if path == "/api/review":
+            return self._review()
+        if path == "/api/review/dates":
+            return self._json(200, {"dates": review.available_dates(self.store.data_dir)})
+        if path == "/api/review/tags":
+            tags = review.available_tags(self.store.data_dir, self._query().get("date", ""))
+            # 名册全量一起给：复盘下拉此前只列「当天有落盘」的 tag，没开播的
+            # 主播直接不出现，看起来像「这个号没在监控」。2026-10-25 老大
+            # 就是据此问「为什么复盘只有四个」——另外四路当天没开播。
+            # 分成两组显示，才能区分「今天没播」和「压根没登记」。
             try:
-                self._json(500, {"error": "服务处理失败，请稍后重试"})
-            except Exception:
-                pass
+                all_tags = [a["tag"] for a in (self._roster().get("anchors") or [])
+                            if a.get("tag") and a.get("enabled")]
+            except Exception:  # noqa: BLE001 名册读不出来时退回旧行为
+                all_tags = list(tags)
+            return self._json(200, {"tags": tags, "all_tags": all_tags})
+        if path == "/api/review/backfill":
+            return self._backfill_read()
+        if path == "/api/anchors/health":
+            return self._json(200, anchors_mgr.status_all(self._roster())["health"])
+        if path == "/api/llm":
+            return self._json(200, self._llm_status())
+        if path == "/api/llm/prices":
+            return self._llm_prices()
+        if path == "/api/llm/usage":
+            return self._llm_usage()
+        if path in ("/legacy", "/legacy/"):
+            # P4 尾款：旧版单页兜底。方案书要求「保留一个月」，但新前端的
+            # SPA 回退会把 /legacy 也吃成新页面 —— 所以这里显式吐旧 HTML。
+            return self._serve_legacy()
+        if path == "/api/anchors":
+            data = anchors_mgr.status_all(self._roster())
+            # 单主播 LLM 开关有两个面：名册 llm（下次拉起带不带 --llm）
+            # 与闸门 tags_off（现在花不花钱）。两个都回给前端，
+            # 免得出现「开关是开的但其实一直没调用」。
+            try:
+                off = set(board_llm.read_tags_off(self.store.data_dir))
+            except Exception:  # noqa: BLE001
+                off = set()
+            for a in data.get("anchors") or []:
+                a["llm_gate_off"] = str(a.get("tag")) in off
+                # 2026-10-29：名册 llm=true 但进程是 --no-llm 起的（开机自启就是），
+                # 页面只显示名册意愿 → 实时页两栏永远空着却没人知道。这里把
+                # 进程真实状态一起回给前端，由前端在 LLM 列打提示。
+                a["process_llm"] = self._process_llm_flag(str(a.get("tag")))
+                a.update(board_llm.automatic_status(self.store.data_dir, self.config_path,
+                                                   str(a.get("tag")), is_live=a.get("is_live")))
+            return self._json(200, data)
+        if path in ("/api/live", "/snapshot"):
+            return self._json(200, self.store.snapshot())
+        if path in ("/api/sse", "/sse"):
+            return self._handle_sse()
+        # SPA 路由回退：/review、/anchors 这类前端路由刷新时也要拿到 index.html，
+        # 否则 F5 直接 404。API 类路径仍然严格 404。
+        if path.startswith("/api/"):
+            return self._json(404, {"error": "not found"})
+        return self._serve_index()
 
     # ---- 业务 ----
     def _query(self):
@@ -920,6 +866,15 @@ class Handler(BaseHTTPRequestHandler):
     def _save_roster(self, roster):
         roster_mod.save(roster, self.roster_path or roster_mod.ROSTER_PATH)
 
+    def _write_gate(self, **settings):
+        return board_llm.write_gate(self.store.data_dir, actor=self._auth_user() or "board", **settings)
+
+    def _save_anchor(self, roster, entry, update_gate=True):
+        # 关闭要先拦截后续费用。启用必须等名册写入成功，失败时仍保持关闭。
+        gate = self._write_gate(tag_off=(entry["tag"], True)) if update_gate and not entry["llm"] else {}
+        self._save_roster(roster)
+        return self._write_gate(tag_off=(entry["tag"], False)) if update_gate and entry["llm"] else gate
+
     @_roster_transaction
     def _anchor_patch(self, body):
         roster, entry, sent = self._anchor_entry(self._query())
@@ -933,21 +888,9 @@ class Handler(BaseHTTPRequestHandler):
         errs = roster_mod.validate(entry)
         if errs:
             return self._json(400, {"error": "；".join(errs)})
-        gate = {}
-        # 关闭先落运行时闸门；名册保存失败也不能继续花钱。
-        # 开启反过来，名册保存成功后才放开闸门。
-        if "llm" in body and not entry["llm"]:
-            gate = board_llm.write_gate(self.store.data_dir, tag_off=(entry["tag"], True),
-                                        actor=self._auth_user() or "board")
-        self._save_roster(roster)
-        if "llm" in body and entry["llm"]:
-            gate = board_llm.write_gate(self.store.data_dir, tag_off=(entry["tag"], False),
-                                        actor=self._auth_user() or "board")
-        auto = {}
-        if body.get("watch") is False:
-            auto["watch"] = anchors_mgr.stop("watch", entry["tag"])
-        if body.get("record") is False:
-            auto["record"] = anchors_mgr.stop("record", entry["tag"])
+        gate = self._save_anchor(roster, entry, update_gate="llm" in body)
+        auto = {kind: anchors_mgr.stop(kind, entry["tag"])
+                for kind in ("watch", "record") if body.get(kind) is False}
         stop_failed = any(not result.get("ok") for result in auto.values())
         resp = {"ok": not stop_failed, "anchor": entry, "auto_stopped": auto}
         if stop_failed:
@@ -971,8 +914,7 @@ class Handler(BaseHTTPRequestHandler):
             removed = roster_mod.remove(roster, tag)
         except ValueError as e:
             return self._json(400, {"error": str(e)})
-        board_llm.write_gate(self.store.data_dir, tag_off=(tag, True),
-                             actor=self._auth_user() or "board")
+        self._write_gate(tag_off=(tag, True))
         stopped = anchors_mgr.stop_anchor(tag, entry)
         if any(not result.get("ok") for result in stopped.values()):
             return self._json(409, {"ok": False, "state": "stop_failed",
@@ -1025,50 +967,33 @@ class Handler(BaseHTTPRequestHandler):
             entry = roster_mod.upsert(roster, body)
         except ValueError as e:
             return self._json(400, {"error": str(e)})
-        if not entry["llm"]:
-            board_llm.write_gate(self.store.data_dir, tag_off=(entry["tag"], True),
-                                 actor=self._auth_user() or "board")
-        self._save_roster(roster)
-        if entry["llm"]:
-            board_llm.write_gate(self.store.data_dir, tag_off=(entry["tag"], False),
-                                 actor=self._auth_user() or "board")
+        self._save_anchor(roster, entry)
         return self._json(200, {"ok": True, "anchor": entry,
                                 "note": ("已入名册，将按已启用的功能运行。" if getattr(anchors_mgr, "_CUSTOMER_CONTROLLER", None) is not None
                                          else "已入名册，点「启动」才真正拉起采集")})
 
-    @_roster_transaction
     def _anchor_start(self):
-        q = self._query()
-        roster, entry, sent = self._anchor_entry(q)
-        if sent:
-            return
-        kind = q.get("kind", "all")
-        if kind == "watch" and not entry.get("watch"):
-            return self._json(400, {"error": "名册里这一路的 watch 已关闭，先打开 watch"})
-        if kind == "record" and not entry.get("record"):
-            return self._json(400, {"error": "名册里这一路的 record 已关闭，先打开 record"})
-        kinds = ("watch", "record") if kind == "all" else (kind,)
-        if kind == "all":
-            entry["enabled"] = True       # 先写意图，再起进程
-            self._save_roster(roster)
-        res = anchors_mgr.start_anchor(entry, kinds)
-        return self._json(200, {"ok": all(v.get("ok") for v in res.values()),
-                                "result": res, "enabled": entry.get("enabled")})
+        return self._toggle_anchor(start=True)
+
+    def _anchor_stop(self):
+        return self._toggle_anchor(start=False)
 
     @_roster_transaction
-    def _anchor_stop(self):
+    def _toggle_anchor(self, *, start):
         q = self._query()
         roster, entry, sent = self._anchor_entry(q)
         if sent:
             return
         kind = q.get("kind", "all")
-        persist = (q.get("persist") or "").lower() in ("1", "true", "yes")
+        if start and kind in ("watch", "record") and not entry.get(kind):
+            return self._json(400, {"error": f"名册里这一路的 {kind} 已关闭，先打开 {kind}"})
         kinds = ("watch", "record") if kind == "all" else (kind,)
-        # ★ D6：整路停用必须先写 enabled=false，否则开机自启又把它拉回来
-        if persist or kind == "all":
-            entry["enabled"] = False
+        # 先写意图再动进程，整路停用不能在下次开机时又被拉起。
+        if kind == "all" or (not start and (q.get("persist") or "").lower() in ("1", "true", "yes")):
+            entry["enabled"] = start
             self._save_roster(roster)
-        res = anchors_mgr.stop_anchor(entry["tag"], entry, kinds)
+        res = (anchors_mgr.start_anchor(entry, kinds) if start
+               else anchors_mgr.stop_anchor(entry["tag"], entry, kinds))
         return self._json(200, {"ok": all(v.get("ok") for v in res.values()),
                                 "result": res, "enabled": entry.get("enabled")})
 
@@ -1180,20 +1105,19 @@ class Handler(BaseHTTPRequestHandler):
                 "subscribers": self.broadcaster.subscribers if self.broadcaster else 0}
 
     # ---- P5：LLM 运行时闸门（写）----
+    def _test_provider(self, body):
+        return board_llm.test_provider_connection(self.config_path, self.store.data_dir, body)
+
     def _llm_model_settings(self, action):
         body = self._read_json()
         if not isinstance(body, dict):
             return self._reject_json(400, {"error": "请求体必须是 JSON 对象"})
-        funcs = {"save": board_llm.save_provider_config,
-                 "delete": board_llm.delete_provider_key,
-                 "test": board_llm.test_provider_connection}
-        result = funcs[action](self.config_path, self.store.data_dir, body)
         if action == "test":
-            code = 200  # An upstream 401 must not log the user out of the board.
-        elif result.get("code") == "invalid":
-            code = 400
-        else:
-            code = 200 if result.get("ok") else 503
+            # A provider authentication failure must not log the user out of the board.
+            return self._json(200, self._test_provider(body))
+        change = {"save": board_llm.save_provider_config, "delete": board_llm.delete_provider_key}
+        result = change[action](self.config_path, self.store.data_dir, body)
+        code = 400 if result.get("code") == "invalid" else 200 if result.get("ok") else 503
         return self._json(code, result)
 
     def _llm_gate(self):
@@ -1202,8 +1126,7 @@ class Handler(BaseHTTPRequestHandler):
         if not isinstance(body, dict) or type(body.get("enabled")) is not bool:
             return self._json(400, {"error": "enabled必须是布尔值"})
         enabled = body["enabled"]
-        board_llm.write_gate(self.store.data_dir, enabled=enabled,
-                             actor=self._auth_user() or "board")
+        self._write_gate(enabled=enabled)
         st = self._llm_status()
         st["hint"] = ("已允许新的内置AI调用；各主播自动实况仍需单独开启，等待采集和有效密钥。"
                       if enabled else "内置AI调用已暂停；未发送请求停止，已发HTTP可收尾，基础采集不受影响。")
@@ -1220,8 +1143,7 @@ class Handler(BaseHTTPRequestHandler):
         if name not in names:
             return self._json(400, {"error": "没有这个提供商，请从已配置列表选择。",
                                     "providers": names})
-        board_llm.write_gate(self.store.data_dir, active_provider=name,
-                             actor=self._auth_user() or "board")
+        self._write_gate(active_provider=name)
         st = self._llm_status()
         st["hint"] = "已切到 %s：下一次调用就生效。" % name
         return self._json(200, st)
@@ -1326,10 +1248,8 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(payload)
             self.wfile.flush()
 
-        try:
+        with suppress(ConnectionAbortedError, ConnectionResetError, BrokenPipeError, OSError):
             broadcast.stream_to(send, self.broadcaster)
-        except (ConnectionAbortedError, ConnectionResetError, BrokenPipeError, OSError):
-            pass
 
 
 def main():
@@ -1370,10 +1290,8 @@ def main():
     # 采集异常兜底告警（飞书 dry_run/策略拒 → 至少落到桌面，别再一次 7 小时没人知道）
     def _alert_loop():
         while True:
-            try:
+            with suppress(Exception):
                 board_alert.check_and_alert(roster_mod.ensure()[0])
-            except Exception:
-                pass
             time.sleep(300)
 
     threading.Thread(target=_alert_loop, daemon=True, name="board-alert").start()
