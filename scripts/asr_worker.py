@@ -111,15 +111,27 @@ class Publisher:
     def __call__(self, summary):
         self.sequence += 1
         try:
-            if audio.data_scope(self.context["data"]) != self.scope:
-                raise protocol.ProtocolError("data_scope_changed")
             record = protocol.envelope(self.context, self.nonce, self.parent, self.worker, "asr_status", self.scope)
             record.update(sequence=self.sequence, updated_at=self.wall_time(), summary=summary)
-            protocol.write_record(protocol.paths(self.context)["status"], record)
-            return True
+            path = protocol.paths(self.context)["status"]
+            # On Windows a short-lived dashboard read can deny replacement.
+            # Retry only this status rename, with the same sequence and scope.
+            for delay in (0, .01, .03, .06):
+                if delay:
+                    time.sleep(delay)
+                if audio.data_scope(self.context["data"]) != self.scope:
+                    raise protocol.ProtocolError("data_scope_changed")
+                try:
+                    protocol.write_record(path, record)
+                    return True
+                except OSError as error:
+                    if (getattr(error, "winerror", None) not in (5, 32, 33)
+                            or error.filename2 != os.fspath(path)):
+                        raise
         except (OSError, ValueError):
-            self.failed = True
-            return False
+            pass
+        self.failed = True
+        return False
 
 
 def run(context, *, engine_factory=None, adapter_factory=ModelAdapter, permission_fn=None,

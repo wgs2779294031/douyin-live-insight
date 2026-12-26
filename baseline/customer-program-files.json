@@ -463,8 +463,8 @@
     },
     {
       "path": "scripts/asr_worker.py",
-      "bytes": 10639,
-      "sha256": "fce04924bdc9dd6009befcbbe7ecc7b5307b2835dea8fa8be1cc2398779d02ed"
+      "bytes": 11196,
+      "sha256": "945f99aea3846287da10c77579334326121bcdc29d866f2de113c7dab67ac139"
     },
     {
       "path": "scripts/assist_board.html",

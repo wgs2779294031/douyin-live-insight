@@ -2,12 +2,16 @@
 import json
 import os
 from pathlib import Path
+import sys
 from tempfile import TemporaryDirectory
 from threading import Barrier, Event, Thread, get_ident
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+ROOT = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(ROOT / "scripts"), str(ROOT)]
+from scripts import asr_worker as worker
 from scripts import audio_segments as audio
 from scripts import transcript_results as results
 from scripts.audio_storage import StorageSummary
@@ -390,6 +394,63 @@ class ParallelSweep(unittest.TestCase):
         self.assertTrue((changed[0] / changed[1]).is_file())
         self.assertFalse(results.result_path(self.data, *changed).exists())
         self.assertTrue(results.validate_success(self.data, *good)["history_usable"])
+
+
+class StatusPublication(unittest.TestCase):
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.ctx = {"instance_id": "synthetic", "data": temp.name}
+        scope = worker.protocol.ensure(self.ctx)
+        self.path = worker.protocol.paths(self.ctx)["status"]
+        identity = {"state": "alive", "pid": 1, "created": 100.0}
+        self.publish = worker.Publisher(self.ctx, "boot", identity, dict(identity, pid=2), scope)
+        self.assertTrue(self.publish(worker.empty_summary("starting")))
+        self.previous = self.path.read_bytes()
+
+    def denied(self, code=5, path=None):
+        error = PermissionError("synthetic share conflict")
+        error.winerror = code
+        error.filename2 = os.fspath(path or self.path)
+        return error
+
+    def test_reader_briefly_blocks_status_replace(self):
+        replace = os.replace
+        errors = [self.denied(code) for code in (5, 32, 33)]
+
+        def busy(source, target):
+            self.assertEqual(target, self.path)
+            if errors:
+                raise errors.pop(0)
+            return replace(source, target)
+
+        with patch.object(os, "replace", busy), patch.object(worker.time, "sleep") as sleep:
+            self.assertTrue(self.publish(worker.empty_summary("processing")))
+        self.assertFalse(self.publish.failed)
+        self.assertEqual(sleep.call_count, 3)
+        self.assertLessEqual(sum(c.args[0] for c in sleep.call_args_list), .101)
+        status = worker.protocol.read_record(self.path)
+        self.assertEqual((status["sequence"], status["summary"]["state"]), (2, "processing"))
+        self.assertFalse(list(self.path.parent.glob("*.tmp")))
+
+    def test_persistent_lock_or_unrelated_io_error_fails_closed(self):
+        for error, attempts in ((self.denied(), 4), (self.denied(112), 1),
+                                (self.denied(path=self.path.with_name("other.json")), 1)):
+            with self.subTest(error=error), patch.object(worker.time, "sleep"), patch.object(
+                    worker.protocol, "write_record", side_effect=error) as write:
+                self.assertFalse(self.publish(worker.empty_summary("idle")))
+                self.assertTrue(self.publish.failed)
+                self.assertEqual(write.call_count, attempts)
+                self.assertEqual(self.path.read_bytes(), self.previous)
+
+    def test_scope_is_rechecked_after_waiting_for_reader(self):
+        with (patch.object(worker.time, "sleep"),
+              patch.object(worker.protocol, "write_record", side_effect=self.denied()) as write,
+              patch.object(audio, "data_scope", side_effect=[self.publish.scope, {}])):
+            self.assertFalse(self.publish(worker.empty_summary("idle")))
+        self.assertTrue(self.publish.failed)
+        self.assertEqual(write.call_count, 1)
+        self.assertEqual(self.path.read_bytes(), self.previous)
 
 
 if __name__ == "__main__":
