@@ -27,6 +27,7 @@ if str(ROOT) not in sys.path:
 from scripts.local_installation import (bootstrap_installed, bootstrap_entry, installed_child_environment,
     validate_installed_context, bind_customer_context, installed_launcher_command)
 bootstrap_entry()
+from scripts import asr_capacity
 from file_lock import FileLock
 from backfill_tasks import process_identity, process_parent_pid
 from local_autostart import instance_id, manage as autostart_manage
@@ -213,6 +214,7 @@ def status(context, *, probe=True):
                    verified=False, stale=True)
         if isinstance(asr.get("counts"), dict):
             asr["counts"] = dict.fromkeys(asr["counts"], None)
+        asr.pop("parallel", None)
     return result
 
 
@@ -795,9 +797,16 @@ def create_board(context, manager, owner):
                 body = self._read_json()
             except board.RequestBodyError as error:
                 return self._reject_json(error.code, {"error": error.message})
-            if not isinstance(body, dict) or set(body) != {"action"} or body.get("action") != "retry":
-                return self._reject_json(400, {"code": "invalid_asr_action", "error": "请选择重新检查或重试可重试失败。"})
-            return self._json(200, lane.retry())
+            if body == {"action": "retry"}:
+                return self._json(200, lane.retry())
+            if (isinstance(body, dict) and set(body) == {"action", "limit"} and body["action"] == "set_limit"
+                    and type(body["limit"]) is int and body["limit"] in asr_capacity.LIMITS):
+                try:
+                    result = lane.set_limit(body["limit"])
+                except (OSError, ValueError):
+                    return self._reject_json(503, {"code": "asr_limit_unavailable", "error": "转写并发上限暂时无法保存。"})
+                return self._json(200, result)
+            return self._reject_json(400, {"code": "invalid_asr_action", "error": "转写操作或并发上限无效。"})
 
         def _browser_login(self):
             guide = getattr(manager, "login", None)

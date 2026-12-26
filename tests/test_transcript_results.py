@@ -6,6 +6,7 @@ import threading
 
 import pytest
 
+from scripts import audio_cleanup as cleanup
 from scripts import audio_segments as audio
 from scripts import transcript_results as results
 
@@ -42,6 +43,86 @@ def committed(day, name=None):
 
 def never(_path):
     pytest.fail("durable result was unnecessarily inferred again")
+
+
+def test_reverse_completion_rebuilds_in_order_and_keeps_cleaned_history(day):
+    data, folder = day
+    old = committed(day)
+    results.rebuild_projection(*day)
+    result, digest = results._load_result(*day, old)
+    source = result["source"]
+    # Simulate an existing cleanup receipt without invoking deletion.
+    operation = cleanup.operation_path(*day, old)
+    operation.parent.mkdir()
+    cleanup._write_operation(operation, cleanup._seal({
+        "schema": 1, "kind": "audio_cleanup", "state": "deleted", "scope": audio.data_scope(data),
+        "relative": source["relative"], "file": old, "source": source,
+        "generation": result["generation"], "result_sha256": digest}))
+    (folder / old).rename(folder / (old + ".retained"))
+    receipt = operation.read_bytes()
+    first, second = closed(day), closed(day)
+    with results.writer(data):
+        a = results.prepare_segment(*day, first)
+        b = results.prepare_segment(*day, second)
+        assert a["state"] == b["state"] == "prepared"
+        assert results.prepare_segment(*day, old)["state"] == "reused"
+        assert results.prepare_segment(*day, old, force=True)["state"] == "source_unconfirmed"
+        for count, (name, prepared) in enumerate(((second, b), (first, a)), start=2):
+            outcome = results.finish_segment(*day, name, prepared, recognize(folder / name), "model")
+            assert outcome["completed_now"] and outcome["generation"] == prepared["generation"]
+            assert results.rebuild_projection(*day)["rows"] == count
+    speech, _, _ = results.projection_paths(*day)
+    rows = [json.loads(line) for line in speech.read_bytes().splitlines()]
+    assert [row["seg"] for row in rows] == [Path(name).stem for name in (old, first, second)]
+    history = results.validate_success(*day, old)
+    assert history["audio_cleaned"] and history["history_usable"] and not history["cleanup_eligible"]
+    assert operation.read_bytes() == receipt and history["result_sha256"] == digest
+    assert all(results.validate_success(*day, name)["cleanup_eligible"] for name in (first, second))
+
+
+def test_stale_or_duplicate_finish_cannot_replace_or_fail_current_generation(day):
+    name = closed(day)
+    old = results.prepare_segment(*day, name)
+    current = results.prepare_segment(*day, name, force=True)
+    assert old["generation"] != current["generation"]
+    recognized = recognize(day[1] / name)
+    stale = results.finish_segment(*day, name, old, recognized, "old")
+    assert stale["state"] == "failed" and stale["reason"] == "attempt_changed"
+    assert not results.result_path(*day, name).exists()
+    assert results.finish_segment(*day, name, current, recognized, "new")["completed_now"]
+    results.rebuild_projection(*day)
+    path = results.result_path(*day, name)
+    saved = path.read_bytes()
+    for prepared in (old, current):
+        for late in (([], 60), RuntimeError("late failure")):
+            outcome = results.finish_segment(*day, name, prepared, late, "late")
+            assert not outcome["completed_now"] and path.read_bytes() == saved
+            assert results.validate_success(*day, name)["cleanup_eligible"]
+
+
+@pytest.mark.parametrize("failure", ["recognition", "source_changed", "write"])
+def test_failed_finish_does_not_affect_other_pending_segment(day, monkeypatch, failure):
+    _, folder = day
+    bad, good = closed(day), closed(day)
+    a, b = results.prepare_segment(*day, bad), results.prepare_segment(*day, good)
+    recognized = recognize(folder / bad)
+    if failure == "recognition":
+        recognized = RuntimeError("generated failure")
+    elif failure == "source_changed":
+        (folder / bad).write_bytes(b"b" * 4096)
+    else:
+        target, atomic = results.result_path(*day, bad), results._atomic
+        def fail_write(path, value):
+            if path == target:
+                raise PermissionError("generated result write failure")
+            atomic(path, value)
+        monkeypatch.setattr(results, "_atomic", fail_write)
+    outcome = results.finish_segment(*day, bad, a, recognized, "model")
+    assert outcome["state"] == "failed" and not outcome["result_committed"]
+    assert results._attempt(*day, bad)["state"] == "failed"
+    assert results.finish_segment(*day, good, b, recognize(folder / good), "model")["completed_now"]
+    assert results.rebuild_projection(*day)["rows"] == 1
+    assert results.validate_success(*day, good)["cleanup_eligible"]
 
 
 def test_committed_result_is_authority_without_progress_and_after_model_move(day):
@@ -288,6 +369,8 @@ def test_global_writer_protects_direct_processing_force_and_projection(day):
     try:
         assert held.wait(1)
         for write in (lambda: results.process_segment(data, folder, name, never, "model", force=True),
+                      lambda: results.prepare_segment(data, folder, name, force=True),
+                      lambda: results.finish_segment(data, folder, name, {}, ([], 60), "model"),
                       lambda: results.rebuild_projection(data, folder)):
             with pytest.raises(results.WriterBusy):
                 write()

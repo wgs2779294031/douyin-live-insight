@@ -123,6 +123,41 @@ def test_venv_direct_child_ack_is_admitted_and_scope_bound(lane):
     assert value.nonce not in json.dumps(snap) and str(lane.context["data"]) not in json.dumps(snap)
 
 
+def test_parallel_status_keeps_saved_limit_separate_from_worker_and_expires(lane):
+    value = lane.lane
+    admitted(lane)
+    raw = {"capacity": 4, "active": 3, "limit": 2, "reason": "memory_pressure",
+           "speed_x": 2.5, "pending_seconds": 150, "eta_seconds": 60}
+    status(lane, state="processing", parallel=dict(raw, configured=0, extra="private-path"))
+    value.tick()
+    assert value.snapshot()["parallel"] == dict(raw, configured=0)
+    assert value.set_limit(1)["status"]["parallel"] == dict(raw, configured=1)
+    assert AsrLane(lane.manager).snapshot()["parallel"] == {"configured": 1}
+    status(lane, sequence=2, state="processing", parallel=dict(raw, configured=0))
+    value.tick()
+    assert value.snapshot()["parallel"] == dict(raw, configured=1)
+    lane.clock[0] += value.SNAPSHOT_TTL + 1
+    assert value.snapshot()["parallel"] == {"configured": 1}
+
+
+def test_parallel_status_accepts_legacy_and_filters_bad_samples(lane):
+    value = lane.lane
+    admitted(lane)
+    status(lane)
+    value.tick()
+    assert value.snapshot()["parallel"] == {"configured": 0}
+    raw = {"capacity": 2, "active": 1, "limit": 2, "reason": "private-path",
+           "speed_x": True, "pending_seconds": -1, "eta_seconds": 60}
+    status(lane, sequence=2, parallel=raw)
+    value.tick()
+    safe = value.snapshot()["parallel"]
+    assert safe["reason"] is None and safe["speed_x"] is None and safe["pending_seconds"] is None and safe["eta_seconds"] is None
+    for sequence, invalid in enumerate(({"active": False}, {"active": 3}, {"limit": 0}, {"capacity": 9}), 3):
+        status(lane, sequence=sequence, parallel=dict(raw, **invalid))
+        value.tick()
+        assert value.snapshot()["parallel"] == {"configured": 0}
+
+
 @pytest.mark.parametrize("fault", ["nonce", "pid_reused", "unknown_tree"])
 def test_unverified_resources_never_admit_or_spawn_again(lane, fault):
     value = lane.lane
@@ -434,7 +469,18 @@ def test_launch_reservation_uncertainty_blocks_without_fabricating_empty(lane, m
         assert not value.retry()["ok"]
     assert len(calls) == int(fault == "spawn_after_creation") and lane.spawned == []
     assert value.snapshot()["resource_held"] and not value.drained() and value.owned is None
-    assert read(value.paths["release"])["empty"] is False
+    release = read(value.paths["release"])
+    assert release["schema"] == 2 and release["kind"] == "asr_release" and release["role"] == protocol.ROLE
+    assert release["instance_id"] == lane.context["instance_id"] and release["nonce"] == value.nonce
+    assert release["parent"] == value.parent and release["scope"] == value.scope and release["boot"] == value.boot
+    assert release["root"] is None and release["worker"] is None
+    assert release["records"] == dict.fromkeys(("ready", "status", "admission"))
+    # A post-write error also fires after persisting the zero-create proof.
+    if fault == "write_after":
+        assert release["phase"] == "released" and release["proof"] == "no_spawn" and release["empty"] is True
+    else:
+        assert release["phase"] == ("reserved" if fault == "readback" else "creating")
+        assert release["proof"] == "" and release["empty"] is False
 
 
 @pytest.mark.parametrize("fault", ["fingerprint", "scope", "nonce", "alive_root", "unknown_worker"])
@@ -549,12 +595,14 @@ def test_application_status_does_not_revive_asr_from_a_dead_or_stale_parent(lane
     value = {"owner": owner, "context": lane.context, "instance_id": lane.context["instance_id"],
              "state": "running", "updated_at": time.time(), "roles": {},
              "asr": {"state": "processing", "verified": True, "stale": False, "resource_held": True,
+                     "parallel": {"active": 1, "capacity": 2, "limit": 2},
                      "counts": {"pending": 0, "complete": 2}}}
     app.atomic_json(path, value)
     monkeypatch.setattr(app, "process_fact", lambda _owner: "dead")
     old = app.status(lane.context, probe=False)
     assert old["state"] == "exited" and old["asr"]["state"] == "snapshot_unconfirmed"
     assert not old["asr"]["verified"] and old["asr"]["stale"] and old["asr"]["counts"]["pending"] is None
+    assert "parallel" not in old["asr"]
     monkeypatch.setattr(app, "process_fact", lambda _owner: "alive")
     value["updated_at"] = time.time() - 100
     app.atomic_json(path, value)

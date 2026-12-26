@@ -513,6 +513,10 @@ def commit_result(data, folder, name, closed, generation, raw_rows, audio_second
     attempt = _attempt(data, folder, name)
     if attempt is None or attempt["generation"] != generation or attempt["state"] != "pending":
         raise ResultError("attempt_changed")
+    # The attempt stays pending after success. A duplicate completion must not rewrite that fact.
+    path = result_path(data, folder, name)
+    if path.exists() and _load_result(data, folder, name)[0]["generation"] == generation:
+        raise ResultError("attempt_changed")
     if not _finite(audio_seconds, positive=True) or not isinstance(model_name, str) or not model_name:
         raise ResultError("decode_unconfirmed")
     rows = _make_rows(folder, name, closed, raw_rows)
@@ -533,7 +537,8 @@ def commit_result(data, folder, name, closed, generation, raw_rows, audio_second
 
 
 @_locked
-def process_segment(data, folder, name, recognize, model_name, force=False):
+def prepare_segment(data, folder, name, force=False):
+    """The scheduling thread holds writer(data) across preparation, inference and finish."""
     status = validate_success(data, folder, name)
     if not force and (status["reusable"] or (status["audio_cleaned"] and status["history_usable"] and status["current_result"])):
         return dict(status, state="reused", completed_now=False, inferred=False)
@@ -545,18 +550,38 @@ def process_segment(data, folder, name, recognize, model_name, force=False):
     if closed["size"] < 4096:
         return dict(status, state="too_small", completed_now=False, inferred=False, cleanup_eligible=False, reason="too_small")
     attempt = begin_attempt(data, folder, name)
+    return {"state": "prepared", "closed": closed, "generation": attempt["generation"]}
+
+
+@_locked
+def finish_segment(data, folder, name, prepared, recognized, model_name):
+    generation = prepared["generation"]
     try:
-        rows, audio_seconds = recognize(Path(folder) / name)
-        commit_result(data, folder, name, closed, attempt["generation"], rows, audio_seconds, model_name)
+        if isinstance(recognized, Exception):
+            raise recognized
+        rows, audio_seconds = recognized
+        commit_result(data, folder, name, prepared["closed"], generation, rows, audio_seconds, model_name)
     except Exception as error:
         try:
-            fail_attempt(data, folder, name, attempt["generation"])
+            fail_attempt(data, folder, name, generation)
         except (ValueError, OSError):
             pass  # The pending attempt still blocks any older success.
         status = validate_success(data, folder, name)
         return dict(status, state="failed", completed_now=False, inferred=True,
                     reason=getattr(error, "reason", "transcription_failed"))
     return dict(validate_success(data, folder, name), state="completed", completed_now=True, inferred=True)
+
+
+@_locked
+def process_segment(data, folder, name, recognize, model_name, force=False):
+    prepared = prepare_segment(data, folder, name, force=force)
+    if prepared["state"] != "prepared":
+        return prepared
+    try:
+        recognized = recognize(Path(folder) / name)
+    except Exception as error:
+        recognized = error
+    return finish_segment(data, folder, name, prepared, recognized, model_name)
 
 
 @_locked

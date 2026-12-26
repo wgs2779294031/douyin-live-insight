@@ -93,6 +93,24 @@ def no_computation(*_args, **_kwargs):
     pytest.fail("no engine, adapter, model, scan, or attempt is allowed before admission")
 
 
+def test_worker_entry_bounds_blas_before_decoder(context, monkeypatch):
+    lowered = []
+    monkeypatch.setattr(worker, "prefer_recording", lambda: lowered.append(True))
+    monkeypatch.setattr(sys, "argv", ["asr_worker.py"])
+    monkeypatch.setenv("OPENBLAS_NUM_THREADS", "32")
+    monkeypatch.setenv("OPENBLAS_DEFAULT_NUM_THREADS", "32")
+    monkeypatch.setattr(worker, "load_customer_context", lambda: context)
+
+    def admitted(value):
+        assert value is context
+        assert lowered == [True]
+        assert os.environ["OPENBLAS_NUM_THREADS"] == os.environ["OPENBLAS_DEFAULT_NUM_THREADS"] == "1"
+        return 0
+
+    monkeypatch.setattr(worker, "run", admitted)
+    assert worker.main() == 0
+
+
 @pytest.mark.parametrize("state", ["waiting", "unknown", "old_nonce"])
 def test_unadmitted_only_publishes_ready_and_status(context, identities, monkeypatch, state):
     paths = protocol.paths(context)
@@ -173,6 +191,7 @@ def test_admitted_constructs_then_closes_at_stop_or_identity_loss(context, final
         def __init__(self, data, **options):
             assert data == Path(context["data"]) and state["permission"] == "admitted"
             assert callable(options["recognize"]) and callable(options["prepare_model"])
+            assert options["capacity"].limit == 1
             events.append("engine")
 
         def step(self):
@@ -322,6 +341,41 @@ def test_model_adapter_explicit_local_fake_load_once_and_reuse(context, tmp_path
         source.write_bytes(b"synthetic audio bytes only")
         assert adapter.recognize(source) == ([{"text": "synthetic text"}], 1.0)
     assert len(sources) == 2 and len(adapter.signature()) == 4
+
+
+def test_shared_model_lazy_stop_and_single_worker_next_attempt(context, tmp_path, monkeypatch):
+    from scripts import asr_capacity as ac
+
+    directory = tmp_path / "synthetic-threaded-model"
+    directory.mkdir()
+    for name in ("model.bin", "config.json", "tokenizer.json"):
+        (directory / name).write_bytes(b"synthetic, not a model")
+    monkeypatch.setenv("WB_ASR_MODEL", str(directory))
+    monkeypatch.setattr(ac, "_sample", lambda: ac._Sample(20, 100, 15 * ac.GIB, 10 * ac.GIB))
+    monkeypatch.setattr(ac.os, "process_cpu_count", lambda: 12, raising=False)
+    cap, stopped, calls, model = ac.Capacity(context), True, [], object()
+    adapter = worker.ModelAdapter(context, capacity=cap, should_stop=lambda: stopped)
+
+    def load(path, device, compute_type, **options):
+        assert (path, device, compute_type) == (str(directory), "cpu", "int8")
+        calls.append(options)
+        if len(calls) == 1:
+            raise MemoryError()
+        return model
+
+    monkeypatch.setattr(adapter.transcriber, "load_model", load)
+    with pytest.raises(worker.ModelUnavailable):
+        adapter.prepare()
+    assert not calls and adapter.model is None
+    stopped = False
+    with pytest.raises(worker.ModelUnavailable):
+        adapter.prepare()
+    assert calls == [{"num_workers": 2, "cpu_threads": 3}]
+    assert cap.limit == cap.capacity == 1
+    adapter.prepare()
+    adapter.prepare()
+    assert len(calls) == 2 and calls[-1] == {"num_workers": 1, "cpu_threads": 4}
+    assert adapter.model is model
 
 
 @pytest.mark.parametrize("model_name", ["https://invalid.example/model", "//invalid-server/share/model", "missing-model-name"])
@@ -554,10 +608,15 @@ def test_real_lane_admission_before_fake_adapter_and_stop_closes_owned_job(conte
         assert owned.proc.poll() == 0 and owned.closed and owned.active_count() == 0
         assert lane.owned is None and not lane.snapshot()["resource_held"]
         release = protocol.read_record(lane.paths["directory"] / "release.json")
-        assert release["empty"] is True
-        assert protocol.matches(release, context, *accepted[:3], "asr_release", accepted[3])
+        nonce, parent, worker_identity, scope = accepted
+        assert release["schema"] == 2 and release["kind"] == "asr_release" and release["role"] == protocol.ROLE
+        assert release["phase"] == "released" and release["proof"] == "job_empty" and release["empty"] is True
+        assert release["instance_id"] == context["instance_id"] and release["nonce"] == nonce
+        assert release["scope"] == scope and release["boot"] == lane.boot
+        assert same_identity(release["parent"], parent) and same_identity(release["worker"], worker_identity)
         assert same_identity(release["root"], owned.identity)
         assert set(release["records"]) == {"ready", "status", "admission"}
+        assert release["records"] == lane._fingerprints(lane._records())
         assert all(isinstance(value, str) and len(value) == 64 and set(value) <= set("0123456789abcdef")
                    for value in release["records"].values())
         assert len(requested_commands) == 1

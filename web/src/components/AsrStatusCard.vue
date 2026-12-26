@@ -6,7 +6,8 @@ const board = useBoard()
 const snapshot = ref(null)
 const accepted = ref(false)
 const reading = ref(false)
-const acting = ref(false)
+const acting = ref(null)
+const limitDraft = ref(null)
 const receivedAt = ref(null)
 const clock = ref(Date.now() / 1000)
 const readHint = ref('')
@@ -77,6 +78,24 @@ const cleanupReasons = {
   cleanup_retry_exhausted: '已达到自动清理重试上限', cleanup_capacity: '清理调度记录已达上限'
 }
 const count = (value) => Number.isSafeInteger(value) && value >= 0 && value <= 1000000000 ? value : null
+const limits = [0, 1, 2, 3, 4, 8]
+const limitLabel = (value) => value === 0 ? '自动' : `${value} 路`
+const parallelReasons = {
+  normal: '按负载调节', cpu_pressure: 'CPU 负载高，已自动降档', memory_pressure: '可用内存少，已自动降档',
+  unknown: '资源情况待确认', warming_up: '转写预热中', single: '单路运行', idle: '按需待命'
+}
+const estimate = (value) => Number.isFinite(value) && value >= 0 && value <= Number.MAX_SAFE_INTEGER ? value : null
+const duration = (seconds) => seconds < 60 ? `${Math.ceil(seconds)} 秒` : `${+(seconds / 60).toFixed(1)} 分钟`
+function normalizeParallel(value) {
+  if (!value || !Object.hasOwn(value, 'configured')) return null
+  const configured = limits.includes(value.configured) ? value.configured : null
+  const { active, limit, capacity, reason } = value
+  if (!count(capacity) || capacity > 8 || !count(limit) || limit > capacity || count(active) === null || active > capacity)
+    return { configured }
+  return { configured, active, limit, capacity,
+    reason: typeof reason === 'string' && Object.hasOwn(parallelReasons, reason) ? parallelReasons[reason] : '',
+    speed: estimate(value.speed_x), pending: estimate(value.pending_seconds), eta: estimate(value.eta_seconds) }
+}
 const timestamp = (value) => typeof value === 'number' && Number.isFinite(value) && value > 0
   && Number.isFinite(new Date(value * 1000).getTime()) ? value : null
 const safeTag = (value) => typeof value === 'string' && value.length <= 40
@@ -175,7 +194,7 @@ function normalize(response) {
       segment: typeof source.segment === 'string' && /^seg_\d{4,}(?:\.flv)?$/.test(source.segment) && source.segment.length <= 64 ? source.segment : '',
       phase: Object.hasOwn(phases, source.phase) ? source.phase : '', attempt: count(source.attempt) },
     error: Object.hasOwn(errors, value.error) || Object.hasOwn(cleanupReasons, value.error) ? value.error : (value.error ? 'unknown' : ''),
-    storage: normalizeStorage(value.storage) }
+    parallel: normalizeParallel(value.parallel), storage: normalizeStorage(value.storage) }
 }
 const connected = computed(() => board.accessMode === 'local' && board.accessState === 'ready')
 const readCurrent = computed(() => accepted.value && receivedAt.value !== null
@@ -183,12 +202,24 @@ const readCurrent = computed(() => accepted.value && receivedAt.value !== null
 const workerCurrent = computed(() => readCurrent.value && snapshot.value?.verified && !snapshot.value.stale
   && snapshot.value.snapshotAt !== null && snapshot.value.snapshotAt <= clock.value
   && clock.value - snapshot.value.snapshotAt <= TTL)
+const parallel = computed(() => workerCurrent.value && snapshot.value.parallel?.capacity
+  && ['idle', 'scanning', 'busy', 'processing', 'backoff', 'dependency_error'].includes(snapshot.value.state)
+  ? snapshot.value.parallel : null)
+const selectedLimit = computed({
+  get: () => limitDraft.value ?? snapshot.value?.parallel?.configured ?? null,
+  set: (value) => { limitDraft.value = value === snapshot.value.parallel.configured ? null : value }
+})
+const canEditLimit = computed(() => connected.value && readCurrent.value && snapshot.value?.parallel && !acting.value
+  && !['stopping', 'draining'].includes(snapshot.value.state))
+const canSaveLimit = computed(() => canEditLimit.value && !reading.value && limits.includes(selectedLimit.value)
+  && selectedLimit.value !== snapshot.value.parallel.configured)
 const storageCurrent = computed(() => workerCurrent.value && snapshot.value.storage.receivedValid
   && snapshot.value.storage.snapshotAt <= clock.value && clock.value - snapshot.value.storage.snapshotAt <= TTL)
 const diskCurrent = computed(() => workerCurrent.value && snapshot.value.storage.disk.receivedValid
   && snapshot.value.storage.disk.sampledAt <= clock.value && clock.value - snapshot.value.storage.disk.sampledAt <= DISK_TTL)
 const diskLow = computed(() => diskCurrent.value && snapshot.value.storage.disk.free < LOW_SPACE)
 const healthy = computed(() => workerCurrent.value && snapshot.value.state === 'idle' && !snapshot.value.noProgress
+  && (!parallel.value || parallel.value.active === 0)
   && !snapshot.value.scan.partial && !snapshot.value.scan.limited
   && ['pending', 'projection_pending', 'retryable', 'blocked'].every((key) => snapshot.value.counts[key] === 0))
 const stateText = computed(() => {
@@ -253,6 +284,7 @@ function accept(response) {
   acceptStorage(value, received)
   if (value.verified && value.generation) { lastSnapshotAt = value.snapshotAt; lastSequence = value.sequence }
   snapshot.value = value
+  if (!value.parallel || limitDraft.value === value.parallel.configured) limitDraft.value = null
   receivedAt.value = received
   clock.value = receivedAt.value
   accepted.value = true
@@ -263,7 +295,8 @@ function cancel() {
   pending = null
   accepted.value = false
   reading.value = false
-  acting.value = false
+  acting.value = null
+  limitDraft.value = null
 }
 async function refresh(manual = false) {
   if (!connected.value || reading.value || acting.value || disposed) return
@@ -286,27 +319,33 @@ async function refresh(manual = false) {
     if (!disposed && request === sequence) { pending = null; reading.value = false }
   }
 }
-async function retry() {
-  if (!canRetry.value) return
+async function submit(action) {
+  const saving = action === 'limit'
+  if (saving ? !canSaveLimit.value : !canRetry.value) return
+  const limit = selectedLimit.value
   const request = ++sequence
   const controller = new AbortController()
   pending = controller
-  acting.value = true
+  acting.value = action
   accepted.value = false
   actionHint.value = ''
   try {
-    const response = await api.asrRetry({ signal: controller.signal })
+    const response = saving ? await api.asrSetLimit(limit, { signal: controller.signal })
+      : await api.asrRetry({ signal: controller.signal })
     if (disposed || request !== sequence || !connected.value) return
     accept(response)
-    actionHint.value = response.ok === true ? '已请求重新检查可重试项；实际结果以之后的状态为准。'
-      : '本次请求尚未确认，请重新读取状态后再决定是否重试。'
+    if (response.ok !== true || (saving && snapshot.value.parallel?.configured !== limit)) {
+      actionHint.value = '本次请求尚未确认，请重新读取状态后再决定是否重试。'
+    } else {
+      actionHint.value = saving ? `转写并发上限已保存为${limitLabel(limit)}。` : '已请求重新检查可重试项；实际结果以之后的状态为准。'
+    }
   } catch (_) {
     if (!disposed && request === sequence) {
       accepted.value = false
       actionHint.value = '请求结果待确认。重新连接或读取只查看状态，不会自动重发本次请求。'
     }
   } finally {
-    if (!disposed && request === sequence) { pending = null; acting.value = false }
+    if (!disposed && request === sequence) { pending = null; acting.value = null }
   }
 }
 watch(connected, (ready) => {
@@ -323,7 +362,7 @@ onUnmounted(() => { disposed = true; cancel(); clearInterval(tick); clearInterva
 
 <template>
   <section class="card asr-card" data-testid="asr-status-card">
-    <h3>录音转写<span class="sub">自动检查已闭合录音，逐片处理</span></h3>
+    <h3>录音转写<span class="sub">自动检查已闭合录音</span></h3>
     <div class="status-line" data-testid="asr-state" :data-current="workerCurrent ? 'true' : 'false'">
       <span class="dot" data-testid="asr-dot" :class="healthy ? 'on' : 'wait'"></span>
       <strong>{{ stateText }}</strong>
@@ -331,6 +370,27 @@ onUnmounted(() => { disposed = true; cancel(); clearInterval(tick); clearInterva
     <p v-if="!workerCurrent" class="notice" data-testid="asr-stale">{{ snapshot ? '快照已过期或本轮身份尚待确认，上次信息仅作记录。' : '尚无有效转写快照，当前状态待确认。' }}</p>
     <p v-if="snapshot?.noProgress" class="notice" data-testid="asr-no-progress">仍有资源占用，长时间未确认新进展；不表示已经停止或完成。</p>
     <p class="detail" data-testid="asr-resource">{{ readCurrent && snapshot?.resourceHeld ? '后台仍保留转写资源。' : '资源占用状态以后台当前核验为准。' }}</p>
+    <div v-if="snapshot?.parallel" class="parallel-settings" data-testid="asr-parallel-settings">
+      <div class="actions limit-controls">
+        <label for="asr-limit">并发上限</label>
+        <select id="asr-limit" v-model="selectedLimit" class="field" data-testid="asr-limit" aria-describedby="asr-limit-help" :disabled="!canEditLimit">
+          <option v-if="snapshot.parallel.configured === null" :value="null" disabled>待确认</option>
+          <option v-for="value in limits" :key="value" :value="value">{{ limitLabel(value) }}</option>
+        </select>
+        <button class="btn" data-testid="asr-save-limit" :disabled="!canSaveLimit" @click="submit('limit')">{{ acting === 'limit' ? '保存中…' : '保存上限' }}</button>
+        <span v-if="readCurrent" class="detail" data-testid="asr-configured">{{ snapshot.parallel.configured === null ? '已保存的上限待确认' : '已保存 ' + limitLabel(snapshot.parallel.configured) }}</span>
+      </div>
+      <p id="asr-limit-help" class="detail">本机所有主播共用。选 1 路可退回串行。调低后随下次负载采样生效，已开始的片段继续处理。调高超过模型容量时需重启软件，实际并发随负载调整。</p>
+      <p v-if="parallel" class="detail parallel-live" data-testid="asr-parallel">
+        正在转写 {{ parallel.active }} 路 · 当前上限 {{ parallel.limit }} 路 · 模型容量 {{ parallel.capacity }} 路
+        <span v-if="parallel.reason"> · {{ parallel.reason }}</span>
+      </p>
+      <p v-if="parallel && !snapshot.noProgress && (parallel.speed > 0 || parallel.pending !== null)" class="detail" data-testid="asr-estimate">
+        <span v-if="parallel.speed > 0">近期每秒转写约 {{ +parallel.speed.toPrecision(3) }} 秒音频。</span>
+        <span v-if="parallel.pending !== null">近期扫描范围内待转写音频约 {{ duration(parallel.pending) }}。</span>
+        <span v-if="parallel.speed > 0 && parallel.pending > 0 && parallel.eta > 0">按近期速度且无新增录音，处理这批音频约需 {{ duration(parallel.eta) }}。</span>
+      </p>
+    </div>
     <p class="detail" data-testid="asr-scan">{{ !workerCurrent ? '以下为上次检查范围的记录，当前待确认；不能据此认定没有积压。' : (snapshot?.scan.partial || snapshot?.scan.limited ? '仅部分范围已检查，仍需继续；以下不是整库积压总数。' : '以下为本轮已检查范围内的记录。') }}</p>
     <dl class="counts" data-testid="asr-counts">
       <div><dt>可信待处理</dt><dd>{{ shownCount('pending') }}</dd></div>
@@ -346,11 +406,11 @@ onUnmounted(() => { disposed = true; cancel(); clearInterval(tick); clearInterva
     <p class="detail" data-testid="asr-next-condition">下次条件：{{ nextConditionText }}</p>
     <div class="actions">
       <button class="btn ghost" data-testid="asr-refresh" :disabled="!connected || reading || acting" @click="refresh(true)">{{ reading ? '读取中…' : '重新读取状态' }}</button>
-      <button class="btn" data-testid="asr-retry" :disabled="!canRetry" @click="retry">{{ acting ? '请求中…' : '重新检查 / 重试可重试失败' }}</button>
+      <button class="btn" data-testid="asr-retry" :disabled="!canRetry" @click="submit('retry')">{{ acting === 'retry' ? '请求中…' : '重新检查 / 重试可重试失败' }}</button>
     </div>
     <p class="detail">刷新和重连只读取状态；重试不会强制重做成功片。完成凭据确认的原片由后台自动清理；停止会等待已接纳的当前片收尾。</p>
     <p v-if="readHint" class="notice" data-testid="asr-read-hint">{{ readHint }}</p>
-    <p v-if="actionHint" class="notice" data-testid="asr-action-hint">{{ actionHint }}</p>
+    <p v-if="actionHint" class="notice" role="status" data-testid="asr-action-hint">{{ actionHint }}</p>
     <section class="storage-section" data-testid="storage-status" :data-current="storageCurrent ? 'true' : 'false'">
       <h4>录音存储</h4>
       <p class="detail" data-testid="storage-scope">{{ storageScopeText }}</p>
@@ -382,6 +442,10 @@ onUnmounted(() => { disposed = true; cancel(); clearInterval(tick); clearInterva
 dt { color: var(--dim); }
 dd { margin: 0; font-variant-numeric: tabular-nums; }
 .actions { display: flex; flex-wrap: wrap; gap: 7px; margin: 12px 0; }
+.limit-controls { align-items: center; font-size: 13px; }
+.limit-controls select { width: auto; padding: 5px 8px; }
+.parallel-settings .detail { color: var(--dim); }
+.parallel-settings .parallel-live { color: var(--ink-2); font-size: 13px; }
 .storage-section { border-top: 1px solid var(--line); margin-top: 16px; padding-top: 4px; }
 .storage-section h4 { font-size: 13px; margin: 12px 0; }
 </style>

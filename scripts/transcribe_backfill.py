@@ -251,7 +251,8 @@ def _is_explicit_local_model(value: str) -> bool:
         raise ValueError("--model 路径无法访问，拒绝回退下载") from None
 
 
-def load_model(model_arg: str, device: str = "cpu", compute_type: str = "int8"):
+def load_model(model_arg: str, device: str = "cpu", compute_type: str = "int8", *,
+               num_workers: Optional[int] = None, cpu_threads: Optional[int] = None):
     path = model_arg
     local_source = ""
     if model_arg == "auto":
@@ -270,6 +271,10 @@ def load_model(model_arg: str, device: str = "cpu", compute_type: str = "int8"):
     log("加载模型 %s（%s/%s）…" % (path, device, compute_type))
     t0 = time.time()
     options = {"local_files_only": True} if local_source else {}
+    if num_workers is not None:
+        options["num_workers"] = num_workers
+    if cpu_threads is not None:
+        options["cpu_threads"] = cpu_threads
     try:
         m = WhisperModel(path, device=device, compute_type=compute_type, **options)
     except Exception as exc:

@@ -14,6 +14,7 @@ import time
 
 from backfill_tasks import process_identity
 from local_process import same_identity
+from scripts import asr_capacity
 from scripts import audio_segments as audio
 from scripts import asr_protocol as lifecycle_protocol
 
@@ -40,6 +41,8 @@ _CLEANUP_REASONS = _ERRORS | {"audio_deleted", "cleanup_platform_unsupported", "
     "cleanup_retry_exhausted", "cleanup_capacity"}
 _DISK_ERRORS = {"", "disk_unconfirmed", "disk_unavailable", "disk_sample_invalid", "disk_scope_changed"}
 _LOW_SPACE_BYTES = 1073741824
+_PARALLEL_REASONS = {"normal", "cpu_pressure", "memory_pressure", "unknown", "warming_up", "single", "idle"}
+_CURRENT_STATES = {"idle", "scanning", "busy", "processing", "backoff", "dependency_error"}
 
 
 def _unsigned(value, maximum=2 ** 53 - 1):
@@ -56,6 +59,22 @@ def _number(value):
 
 def _stamp(value, wall, *, future=2):
     return value if _number(value) and 0 < value <= wall + future else None
+
+
+def _parallel_summary(raw):
+    if not isinstance(raw, dict):
+        return {}
+    capacity = _unsigned(raw.get("capacity"), max(asr_capacity.LIMITS))
+    if not capacity or not _unsigned(raw.get("limit"), capacity) or _unsigned(raw.get("active"), capacity) is None:
+        return {}
+    result = {"capacity": capacity, "limit": raw["limit"], "active": raw["active"],
+              "reason": _enum(raw.get("reason"), _PARALLEL_REASONS, None)}
+    for key in ("speed_x", "pending_seconds", "eta_seconds"):
+        value = raw.get(key)
+        result[key] = value if type(value) in (int, float) and 0 <= value <= 2 ** 53 - 1 else None
+    if not result["speed_x"] or not result["pending_seconds"]:
+        result["eta_seconds"] = None
+    return result
 
 
 def _storage_summary(raw, wall):
@@ -135,6 +154,7 @@ def _summary(raw, wall):
                  "last_complete_at": _stamp(scan.get("last_complete_at"), wall),
                  "counts_scope": "recent_window", "sample_limit": 256},
         "current": safe_current, "error": _enum(raw.get("error"), _ERRORS, "worker_error"),
+        "parallel": _parallel_summary(raw.get("parallel")),
         "next_condition": _enum(raw.get("next_condition"), _CONDITIONS, "periodic_scan"),
         "next_retry_at": _stamp(raw.get("next_retry_at"), wall, future=3600), "last_progress_at": _stamp(raw.get("last_progress_at"), wall),
         "last_completed_at": _stamp(raw.get("last_completed_at"), wall), "storage": _storage_summary(raw.get("storage"), wall)}
@@ -195,6 +215,10 @@ class AsrLane:
             self.scope = protocol_api.ensure(self.context)
         except (OSError, ValueError):
             self.state, self.error = "storage_error", "runtime_unavailable"
+        try:
+            self._configured_limit = asr_capacity.read_limit(self.context)
+        except (OSError, ValueError):
+            self._configured_limit = None
         self._cache = {}
         self._publish()
 
@@ -258,7 +282,7 @@ class AsrLane:
         invalid_through = self._storage_watermarks(result["generation"],
             future=tuple(kind for kind in futures if futures[kind]), sequence=result["sequence"])
         parent_current = (result["verified"] and not result["stale"] and invalid_through is not None
-            and result["state"] in {"idle", "scanning", "busy", "processing", "backoff", "dependency_error"})
+            and result["state"] in _CURRENT_STATES)
         for kind, target, ttl in (("stats", storage, 15.0), ("disk", storage["disk"], 60.0)):
             sample = receipt.get(kind, {})
             future = futures[kind]
@@ -314,6 +338,12 @@ class AsrLane:
                 result["next_condition"] = "stop_after_current" if result["resource_held"] else "none"
             result.update(verified=False, stale=True)
         self._snapshot_storage(result, storage_receipt)
+        if (not result["verified"] or result["stale"] or result["state"] not in _CURRENT_STATES
+                or result["snapshot_at"] > self.wall_time()):
+            result["parallel"] = {}
+        elif result["no_progress"] and result["parallel"]:
+            result["parallel"].update(speed_x=None, eta_seconds=None)
+        result["parallel"]["configured"] = self._configured_limit
         return result
 
     def _count(self):
@@ -831,6 +861,14 @@ class AsrLane:
         finally:
             self._publish()
             self._lock.release()
+
+    def set_limit(self, limit):
+        with self._lock:
+            if self.stop_requested or self.manager.stopping or not self.scope_current():
+                raise ValueError("ASR settings unavailable")
+            asr_capacity.write_limit(self.context, limit)
+            self._configured_limit = limit
+            return {"ok": True, "status": self.snapshot()}
 
     def retry(self):
         with self._lock:

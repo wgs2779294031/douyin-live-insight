@@ -16,7 +16,7 @@ const executablePath = process.env.BROWSER_EXE || 'C:/Program Files (x86)/Micros
 assert(existsSync(executablePath))
 const SECRET = 'synthetic-secret-cookie-token-and-private-path:C:/not-for-rendering'
 const checks = [], trace = [], pages = [], streams = new Set(), pageErrors = [], external = []
-const counts = { retry: 0, otherWrites: 0 }
+const counts = { retry: 0, limits: [], otherWrites: 0 }
 let mode = 'local', accountLoggedIn = false, epoch = 1, statusSequence = 0, nextFailure = 0, deferAction = false, pending = null
 const token = () => ('synthetic-asr-token-' + epoch).padEnd(64, 'x')
 const cookie = () => 'fixture_asr=synthetic-' + epoch
@@ -69,6 +69,13 @@ const server = http.createServer(async (req, res) => {
       if (pathname === '/api/asr' && req.method === 'GET') return send(res, 200, { ok: true, status: guide })
       if (pathname === '/api/asr' && req.method === 'POST') {
         const value = await body(req)
+        if (value.action === 'set_limit') {
+          assert.deepEqual(value, { action: 'set_limit', limit: value.limit })
+          assert([0, 1, 2, 3, 4, 8].includes(value.limit))
+          counts.limits.push(value.limit)
+          guide = { ...guide, parallel: { ...guide.parallel, configured: value.limit } }
+          return send(res, 200, { ok: true, status: guide })
+        }
         assert.deepEqual(value, { action: 'retry' })
         counts.retry++
         if (nextFailure) { const code = nextFailure; nextFailure = 0; return send(res, code, { error: SECRET }) }
@@ -155,6 +162,41 @@ try {
 
   guide = state(); await refresh(page)
   assert.equal(await current(page), true); assert.equal(await green(page), true)
+  assert.equal(await page.$('#asr-limit'), null)
+  const parallel = { configured: 0, active: 3, limit: 2, capacity: 4, reason: 'cpu_pressure',
+    speed_x: 2.5, pending_seconds: 150, eta_seconds: 60 }
+  guide = state({ state: 'processing', parallel, counts: { ...guide.counts, pending: 3 } }); await refresh(page)
+  assert.match(await text(page, 'parallel'), /正在转写 3 路.*当前上限 2 路.*模型容量 4 路.*CPU.*自动降档/s)
+  assert.match(await text(page, 'estimate'), /每秒转写约 2.5 秒.*扫描范围.*2.5 分钟.*无新增录音.*1 分钟/s)
+  assert.deepEqual(await page.$$eval('#asr-limit option', (nodes) => nodes.map((node) => node.value)), ['0', '1', '2', '3', '4', '8'])
+  await page.select('#asr-limit', '1')
+  await refresh(page)
+  assert.equal(await page.$eval('#asr-limit', (node) => node.value), '1')
+  assert.match(await text(page, 'configured'), /自动/)
+  assert.deepEqual(counts.limits, [])
+  const settings = await page.$('[data-testid="asr-parallel-settings"]')
+  await settings.evaluate((node) => node.scrollIntoView({ block: 'center' }))
+  await settings.screenshot({ path: path.join(output, '04-parallel-settings.png') })
+  for (const value of ['1', '0']) {
+    await page.select('#asr-limit', value)
+    await page.click('[data-testid="asr-save-limit"]')
+    await page.waitForFunction(() => !document.querySelector('[data-testid="asr-refresh"]').disabled)
+    assert.match(await text(page, 'configured'), value === '1' ? /1 路/ : /自动/)
+    assert.match(await text(page, 'parallel'), /当前上限 2 路/)
+    assert.equal(await page.$eval('[data-testid="asr-save-limit"]', (node) => node.disabled), true)
+  }
+  assert.deepEqual(counts.limits, [1, 0])
+  assert.equal(counts.retry, 0)
+  guide = state({ state: 'processing', parallel: { ...parallel, reason: SECRET, speed_x: true, pending_seconds: -1 } })
+  await refresh(page)
+  assert(!(await text(page, 'parallel')).includes(SECRET))
+  assert.equal(await page.$('[data-testid="asr-estimate"]'), null)
+  for (const changes of [{ stale: true }, { verified: false }, { parallel: { ...parallel, active: 5 } }]) {
+    guide = state({ state: 'processing', parallel, ...changes }); await refresh(page)
+    assert.equal(await page.$('[data-testid="asr-parallel"]'), null)
+    assert.equal(await page.$('[data-testid="asr-estimate"]'), null)
+  }
+  record('saved cap is separate from live activity; only explicit writes change it; stale or malformed estimates stay hidden')
   for (const [name, label] of [['busy', '其它转写'], ['processing', '正在处理'], ['backoff', '等待下次'], ['dependency_error', '依赖需要检查'], ['storage_error', '保存失败']]) {
     guide = state({ state: name }); await refresh(page); assert.match(await text(page, 'state'), new RegExp(label))
   }
@@ -253,7 +295,7 @@ try {
   record('bounded timeout reports uncertainty without replay; a delayed response after abort cannot restore current')
   await page.close()
 
-  guide = state({ generation: 'generated_E' })
+  guide = state({ generation: 'generated_E', parallel: { ...parallel, active: 0, reason: 'idle' } })
   const ttl = await newPage({ noPoll: true })
   await ttl.goto(base + '/settings', { waitUntil: 'networkidle2' }); await ready(ttl)
   assert.equal(await green(ttl), true)
@@ -261,6 +303,8 @@ try {
   await ttl.evaluate(() => { const original = Date.now; Date.now = () => original() + 16000 })
   await ttl.waitForFunction(() => document.querySelector('[data-testid="asr-state"]').dataset.current === 'false', { timeout: 3000 })
   assert.equal(await green(ttl), false)
+  assert.equal(await ttl.$('[data-testid="asr-estimate"]'), null)
+  assert.equal(await ttl.$eval('#asr-limit', (node) => node.disabled), true)
   assert.equal(trace.filter((entry) => entry.path === '/api/asr').length, beforeTTL)
   await ttl.screenshot({ path: path.join(output, '02-expired-snapshot.png'), fullPage: true }); await ttl.close()
   record('15s local TTL expires on a normal clock tick without HTTP; no same-sequence timestamp refresh')
@@ -274,6 +318,7 @@ try {
   assert.equal(trace.filter((entry) => entry.path === '/api/asr').length, reads)
   record('standalone account settings never mount or poll the local ASR card')
   assert.equal(counts.otherWrites, 0)
+  assert.deepEqual(counts.limits, [1, 0])
   assert(trace.filter((entry) => entry.path === '/api/asr' && entry.method === 'POST').every((entry) => entry.writeToken && entry.origin === base))
   assert.equal(pageErrors.length, 0); assert.equal(external.length, 0)
 } catch (error) { failure = { name: error.name, message: error.message, stack: error.stack } }

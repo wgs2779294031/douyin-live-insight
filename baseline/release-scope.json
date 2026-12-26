@@ -43,6 +43,7 @@
     "runtime-bootstrap/sitecustomize.py",
     "scripts/anchor_manager.py",
     "scripts/anchor_roster.py",
+    "scripts/asr_capacity.py",
     "scripts/asr_protocol.py",
     "scripts/asr_sweep.py",
     "scripts/asr_worker.py",
@@ -121,8 +122,8 @@
     "sources/bilibili_web.py",
     "sources/douyin_reverse.py",
     "storage.py",
-    "web/dist/assets/index--xS9kJ1B.js",
-    "web/dist/assets/index-BJFIFmsb.css",
+    "web/dist/assets/index-B4NbPR9A.css",
+    "web/dist/assets/index-CM-m927V.js",
     "web/dist/index.html",
     "webmssdk.js"
   ],
@@ -258,10 +259,12 @@
     "tests/test_anchor_stop_identity.py",
     "tests/test_asr_auto_cleanup.py",
     "tests/test_asr_boot_identity.py",
+    "tests/test_asr_capacity.py",
     "tests/test_asr_cleaned_history.py",
     "tests/test_asr_http.py",
     "tests/test_asr_model_budget.py",
     "tests/test_asr_model_selection.py",
+    "tests/test_asr_parallel_synthetic.py",
     "tests/test_asr_recording_handoff.py",
     "tests/test_asr_start_recovery.py",
     "tests/test_asr_sweep.py",
@@ -421,5 +424,5 @@
   "shipping_blockers": [
     "A public binary must have traceable source/assets, appropriate targeted validation, accurate untested-scope notes, and the required third-party redistribution materials; no new binary is provided by this source candidate."
   ],
-  "public_beta_version": "v0.1.0-beta.2"
+  "public_beta_version": "v0.1.0-beta.3"
 }

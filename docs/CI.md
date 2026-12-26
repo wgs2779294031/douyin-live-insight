@@ -10,6 +10,7 @@
 - `packaging/tests/test_packaging.py`：运行标准库合成 ZIP 回归，检查正式清单的四字段、组件角色与路径、摘要、目录及输出保护。显式设置 `RUN_DESKTOP_HARNESS=0`，跳过可选的原生编译与桌面 harness；临时文件只写入本轮运行器临时目录。
 - `scripts/notification_tests`：检查飞书通知配置保密、旧配置兼容、明确停用、签名与替身发送结果，以及真实本机 HTTP 的会话、同源、写入凭证和请求大小门禁；不会向飞书发送消息。
 - `tests/test_monitoring_alerts_synthetic.py`：使用虚拟时钟、合成资料和替身发送器检查持续未知阈值、业务证据、去重、失败重试、恢复和停止竞态，不访问平台。
+- `tests/test_asr_parallel_synthetic.py` 使用合成片段、替身识别器和线程同步检查并发上限、乱序完成、单写入、停止、重试和负载变化。可运行 `python -B -m unittest discover -s tests -p test_asr_parallel_synthetic.py -v`。
 
 `.gitattributes` 保留所有源码文件原始字节，避免 Windows 的自动换行转换使清单或构建锁失配；回归检查包含启用 `core.autocrlf=true` 的真实 Git 检出。已有工作区若因换行报错，先保留本地修改，再在新目录重新克隆核验。提交修改或新增文件时，须同步清单中的大小和 SHA256，并保留既有来源记录；清单自身按声明排除。
 

@@ -43,6 +43,14 @@ def test_auto_prefers_environment_local_directory_over_legacy(tmp_path, monkeypa
     assert calls == [(str(selected), {"device": "cpu", "compute_type": "int8", "local_files_only": True})]
 
 
+def test_worker_thread_options_keep_local_only(tmp_path, sdk):
+    selected = _synthetic_model(tmp_path / "worker-model")
+    calls, result = sdk
+    assert tb.load_model(str(selected), num_workers=3, cpu_threads=2) is result
+    assert calls == [(str(selected), {"device": "cpu", "compute_type": "int8", "local_files_only": True,
+                                      "num_workers": 3, "cpu_threads": 2})]
+
+
 @pytest.mark.parametrize("explicit", ["small", "medium", "explicit-local-model", "org/model"])
 def test_explicit_cli_model_ignores_invalid_environment(monkeypatch, sdk, explicit):
     monkeypatch.setenv("WB_ASR_MODEL", "")
