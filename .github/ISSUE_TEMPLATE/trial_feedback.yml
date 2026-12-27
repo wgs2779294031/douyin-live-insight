@@ -11,7 +11,7 @@ body:
     id: version_environment
     attributes:
       label: 安装包版本与 Windows 版本
-      placeholder: "例如 v0.1.0-beta.3，Windows 11 x64"
+      placeholder: "例如 v0.1.0-beta.4，Windows 11 x64"
     validations:
       required: true
   - type: dropdown
@@ -29,7 +29,7 @@ body:
     id: experience
     attributes:
       label: 一句话体验或遇到的问题
-      description: 哪一步最费劲、资料是否有用，或暂时没有发现问题；若能复现，请补操作步骤。
+      description: 例如装到哪一步、录音结束后能否查到文字、正常停止再启动后文字是否还在。顺利使用也欢迎反馈。
     validations:
       required: true
   - type: textarea
