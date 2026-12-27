@@ -24,24 +24,18 @@ namespace LiveMonitorDesktop
                     Application.Run(new ClientForm(self));
                     return;
                 }
-                Guid id;
                 if (args.Length != 5 || (args[0] != "open" && args[0] != "stop") ||
-                    args[1] != "--target" || args[3] != "--install-id" || !Guid.TryParseExact(args[4], "D", out id) ||
-                    args[4] != id.ToString("D"))
+                    args[1] != "--target" || args[3] != "--install-id" || !Install.ValidId(args[4]))
                     throw new ClientError("请从安装后创建的桌面或开始菜单图标启动。");
                 string expected = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                    Install.HomeName, id.ToString("D"), Install.HelperName);
+                    Install.HomeName, args[4], Install.HelperName);
                 if (!Paths.Same(self, expected))
                     throw new ClientError("这是分发包里的安装助手。请从已创建的图标启动。");
                 Application.Run(new ClientForm(self, args[0], Paths.FullTarget(args[2]), args[4]));
             }
-            catch (ClientError error)
+            catch (Exception error)
             {
-                MessageBox.Show(error.Message, "直播监控", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-            }
-            catch (Exception)
-            {
-                MessageBox.Show("无法打开启动助手。请确认安装目录仍可访问，或联系部署人员。",
+                MessageBox.Show(ClientError.Explain(error, "无法打开启动助手。请确认安装目录仍可访问，或联系部署人员。"),
                     "直播监控", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             }
         }
@@ -131,7 +125,7 @@ namespace LiveMonitorDesktop
             action.Click += (sender, args) =>
             {
                 if (mode == "install" && !completed)
-                    BeginInstall();
+                    BeginOperation();
                 else
                     Close();
             };
@@ -140,7 +134,7 @@ namespace LiveMonitorDesktop
             FormClosing += ConfirmClose;
             FormClosed += (sender, args) => clock.Dispose();
             if (!installing)
-                Shown += (sender, args) => BeginDesktopAction();
+                Shown += (sender, args) => BeginOperation();
         }
 
         private static void Add(TableLayoutPanel parent, Control child, int height)
@@ -222,45 +216,61 @@ namespace LiveMonitorDesktop
             }
         }
 
-        private async void BeginInstall()
+        private async void BeginOperation()
         {
             if (busy)
                 return;
-            string target;
-            try { target = Paths.FullTarget(targetText.Text.Trim()); }
-            catch (ClientError error)
+            bool installing = mode == "install";
+            string target = launchTarget;
+            if (installing)
             {
-                Complete(error.Message, "修改安装位置后再试。", false);
-                return;
+                try { target = Paths.FullTarget(targetText.Text.Trim()); }
+                catch (Exception error)
+                {
+                    Complete(ClientError.Explain(error, "无法访问安装位置。请选择本机磁盘上可访问的短路径。"),
+                        "修改安装位置后再试。", false);
+                    return;
+                }
+                targetText.Text = target;
             }
-            catch (Exception)
-            {
-                Complete("无法访问安装位置。请选择本机磁盘上可访问的短路径。", "修改安装位置后再试。", false);
-                return;
-            }
-            targetText.Text = target;
-            ShowWaiting("正在核验并安装直播监控。机械硬盘上可能需要较长时间。");
+            ShowWaiting(installing ? "正在核验并安装直播监控。机械硬盘上可能需要较长时间。"
+                : mode == "open" ? "正在启动本地看板…" : "正在停止监控，等待读写工作收尾…");
             try
             {
-                var outcome = await Task.Run(() => InstallAndRegister(target));
+                var outcome = await Task.Run(() =>
+                {
+                    if (installing)
+                        return InstallAndRegister(target);
+                    using (OperationGate.Enter("desktop", launchId))
+                        DesktopAction.Execute(mode, target, launchId, ChangeStatus);
+                    return null;
+                });
                 if (IsDisposed)
                     return;
-                if (outcome.Error == null)
+                if (mode == "open")
+                {
+                    busy = false;
+                    Close();
+                }
+                else if (!installing)
+                    Complete("直播监控已停止。", "以后可从桌面或开始菜单重新启动。", true);
+                else if (outcome.Error == null)
                     Complete("已安装到 " + target + "。\r\n" + outcome.Labels, "使用桌面或开始菜单图标开关程序。", true);
                 else
                     Complete("程序已安装，但快捷方式未全部创建。\r\n" + outcome.Error,
                         "可重新打开安装助手选择相同目录补建图标，或按指南进阶命令运行。", true);
             }
-            catch (ClientError error)
+            catch (Exception error)
             {
-                if (!IsDisposed)
-                    Complete(error.Message, "保留当前安装文件和目标目录供排查。", false);
-            }
-            catch (Exception)
-            {
-                if (!IsDisposed)
-                    Complete("安装没有返回可确认的结果。请检查文件、目录权限或联系部署人员。",
+                if (IsDisposed)
+                    return;
+                if (installing)
+                    Complete(ClientError.Explain(error, "安装没有返回可确认的结果。请检查文件、目录权限或联系部署人员。"),
                         "保留当前安装文件和目标目录供排查。", false);
+                else if (error is ClientError)
+                    Complete(error.Message, "请保留安装目录。需要时按安装指南联系部署人员。", false);
+                else
+                    Complete("无法访问正式启动入口或取得运行结果。", "请确认安装目录未移动，再按指南检查。", false);
             }
         }
 
@@ -277,19 +287,17 @@ namespace LiveMonitorDesktop
                 string id = Install.Run(target, self);
                 ChangeStatus("安装完成，正在为当前用户创建快捷方式…");
                 try { return new ShortcutOutcome { Labels = PublishShortcuts(target, id) }; }
-                catch (ClientError error) { return new ShortcutOutcome { Error = error.Message }; }
-                catch (Exception) { return new ShortcutOutcome { Error = "Windows 未能创建全部快捷方式。" }; }
+                catch (Exception error)
+                {
+                    return new ShortcutOutcome { Error = ClientError.Explain(error, "Windows 未能创建全部快捷方式。") };
+                }
             }
         }
 
         private string PublishShortcuts(string target, string id)
         {
             var failures = new List<string>();
-            string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-            string desktop = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
-            string startMenu = Environment.GetFolderPath(Environment.SpecialFolder.Programs);
-            Install.SeparateShortcutLocations(target, localAppData, desktop, startMenu);
-            string helper = Shortcut.CopyHelper(self, localAppData, id);
+            string helper = Shortcut.CopyHelper(self, Install.CheckedLocalAppData(target), id);
             string desktopLabels = null;
             foreach (var knownFolder in new[] { Environment.SpecialFolder.DesktopDirectory, Environment.SpecialFolder.Programs })
             {
@@ -310,36 +318,6 @@ namespace LiveMonitorDesktop
             if (failures.Count != 0)
                 throw new ClientError(string.Join("、", failures) + "有图标未创建。已存在的其他图标保持原样。");
             return desktopLabels;
-        }
-
-        private async void BeginDesktopAction()
-        {
-            ShowWaiting(mode == "open" ? "正在启动本地看板…" : "正在停止监控，等待读写工作收尾…");
-            try
-            {
-                await Task.Run(() =>
-                {
-                    using (OperationGate.Enter("desktop", launchId))
-                        DesktopAction.Execute(mode, launchTarget, launchId, ChangeStatus);
-                });
-                if (IsDisposed)
-                    return;
-                busy = false;
-                if (mode == "open")
-                    Close();
-                else
-                    Complete("直播监控已停止。", "以后可从桌面或开始菜单重新启动。", true);
-            }
-            catch (ClientError error)
-            {
-                if (!IsDisposed)
-                    Complete(error.Message, "请保留安装目录。需要时按安装指南联系部署人员。", false);
-            }
-            catch (Exception)
-            {
-                if (!IsDisposed)
-                    Complete("无法访问正式启动入口或取得运行结果。", "请确认安装目录未移动，再按指南检查。", false);
-            }
         }
 
         private void ConfirmClose(object sender, FormClosingEventArgs args)

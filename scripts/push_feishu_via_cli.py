@@ -15,14 +15,12 @@ from __future__ import annotations
 
 import io
 import json
-import queue
 import sys
-import threading
-import time
 
 sys.path.insert(0, ".")
 
-from analyzer import load_analyzer_config, run_analyzer  # noqa: E402
+from analyzer import load_analyzer_config  # noqa: E402
+from scripts.check_feishu_rows import replay_snapshots  # noqa: E402
 from feishu_sink import (  # noqa: E402
     FeishuSink,
     build_row,
@@ -62,7 +60,6 @@ def main(out_fields: str, out_records: str) -> int:
                       active_top_cap=cfg.active_top_n)
 
     rows: list = []
-    q: "queue.Queue" = queue.Queue(maxsize=20000)
 
     def on_snapshot(snap: dict) -> None:
         if len(rows) < LIMIT:
@@ -72,24 +69,8 @@ def main(out_fields: str, out_records: str) -> int:
     #   会让窗口一次都不开（实测 0 行）。这里按真实时间轴节流：每 CHUNK 条
     #   歇 CHUNK_SLEEP 秒，让 1 秒窗口真的开合。
     CHUNK, CHUNK_SLEEP = 1800, 1.2
-    th = threading.Thread(
-        target=run_analyzer, args=(q, cfg),
-        kwargs={"on_snapshot": on_snapshot, "snapshot_interval_seconds": 1},
-        name="probe", daemon=True,
-    )
-    th.start()
-    n = 0
-    with io.open(DATA, encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
-            if not line:
-                continue
-            q.put(json.loads(line))
-            n += 1
-            if n % CHUNK == 0:
-                time.sleep(CHUNK_SLEEP)
-    q.put(None)
-    th.join(timeout=120)
+    replay_snapshots(DATA, cfg, on_snapshot, name="probe", maxsize=20000,
+                     interval=1, timeout=120, chunk=CHUNK, pause=CHUNK_SLEEP)
     sink.close()
 
     recs = [row_to_fields(r) for r in rows]

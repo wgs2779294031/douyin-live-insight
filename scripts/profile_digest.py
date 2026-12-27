@@ -30,6 +30,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 DATA = ROOT / "data"
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+from report_utils import iter_jsonl
 
 # 称呼语候选：这些词原样出现在句子里才算「他真的这么叫观众」
 ADDRESS = ["同学们", "同学", "家长朋友们", "家长", "各位家长", "各位", "大家",
@@ -60,46 +63,40 @@ def _sentence_split(text: str):
     return [s.strip() for s in re.split(r"[。！？!?；;\n]+", text) if s.strip()]
 
 
+def _records(path):
+    yield from iter_jsonl(path, errors="replace", skip_errors=Exception)
+
+
+def _speech_rows(paths):
+    rows = ((path, row) for path in paths for row in _records(path)
+            if len(str(row.get("text") or "").strip()) >= 2)
+    return sorted(rows, key=lambda pair: float(pair[1].get("ts") or 0))
+
+
 def _load_speech(paths):
-    rows = []
-    for p in paths:
-        with open(p, "r", encoding="utf-8", errors="replace") as f:
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    r = json.loads(line)
-                except Exception:
-                    continue
-                t = str(r.get("text") or "").strip()
-                if len(t) < 2:
-                    continue
-                rows.append(r)
-    rows.sort(key=lambda r: float(r.get("ts") or 0))
-    return rows
+    return [row for _, row in _speech_rows(paths)]
+
+
+def _days(rows):
+    return sorted({str(r["time"])[:10] for r in rows if r.get("time")})
+
+
+def _tagged_files(prefix):
+    for path in glob.glob(str(DATA / (prefix + "*.jsonl"))):
+        base = os.path.basename(path)
+        yield base[len(prefix):-len("_%s.jsonl" % base[-16:-6])], path
 
 
 def _room_ids():
     """tag -> 该 tag 在弹幕里出现最多的平台 room_id（人设文件名要用它）。"""
     out = {}
-    for p in glob.glob(str(DATA / "danmu_douyin_*.jsonl")):
-        base = os.path.basename(p)
-        tag = base[len("danmu_douyin_"):-len("_%s.jsonl" % base[-16:-6])]
+    for tag, p in _tagged_files("danmu_douyin_"):
         c = collections.Counter()
         try:
-            with open(p, "r", encoding="utf-8", errors="replace") as f:
-                for line in f:
-                    line = line.strip()
-                    if not line:
-                        continue
-                    try:
-                        r = json.loads(line)
-                    except Exception:
-                        continue
-                    rid = str(r.get("room_id") or "").strip()
-                    if rid.isdigit() and len(rid) > 8:
-                        c[rid] += 1
+            for r in _records(p):
+                rid = str(r.get("room_id") or "").strip()
+                if rid.isdigit() and len(rid) > 8:
+                    c[rid] += 1
         except OSError:
             continue
         if c:
@@ -132,78 +129,51 @@ def specificity_table(texts: dict, min_chars: int = 2000) -> dict:
     table = {}
     for w in set(TICS) | set(ADDRESS):
         rate = {t: texts[t].count(w) * 10000.0 / max(1, len(texts[t])) for t in tags}
+        # 删除当前主播后取其余主播的上中位数，每个词只需排序一次。
+        ordered = sorted(rate.values())
+        middle = (len(tags) - 1) // 2
         for t in tags:
-            others = sorted(rate[o] for o in tags if o != t)
-            base = others[len(others) // 2]
+            base = ordered[middle + 1] if rate[t] <= ordered[middle] else ordered[middle]
             table.setdefault(w, {})[t] = (rate[t] / base) if base > 0 else rate[t]
     return table
 
 
 def digest(tag: str, rows, room_id: str, spec: dict = None) -> str:
     texts = [str(r.get("text") or "").strip() for r in rows]
-    dur = sum(float(r.get("dur") or 0) for r in rows)
-    days = sorted({str(r.get("time") or "")[:10] for r in rows if r.get("time")})
-    sentences = []
-    for t in texts:
-        sentences.extend(_sentence_split(t))
-    sentences = [s for s in sentences if 3 <= len(s) <= 60]
+    sentences = [s for t in texts for s in _sentence_split(t) if 3 <= len(s) <= 60]
 
-    addr = collections.Counter()
-    for w in ADDRESS:
-        n = sum(t.count(w) for t in texts)
-        if n:
-            addr[w] = n
-    tics = collections.Counter()
-    for w in TICS:
-        n = sum(t.count(w) for t in texts)
-        if n:
-            tics[w] = n
-    topics = collections.Counter()
-    for w in TOPICS:
-        n = sum(t.count(w) for t in texts)
-        if n:
-            topics[w] = n
+    frequencies = {w: sum(t.count(w) for t in texts)
+                   for w in set(ADDRESS + TICS + TOPICS).union(spec or {})}
+
+    def counts(words):
+        return collections.Counter({w: frequencies[w] for w in words if frequencies[w]})
 
     # 句首 2~4 字口头短语（他开口的方式）
-    head = collections.Counter()
-    for s in sentences:
-        h = s[:4]
-        if len(h) >= 2 and h[0] not in STOP_HEAD:
-            head[h] += 1
+    head = collections.Counter(s[:4] for s in sentences if s[0] not in STOP_HEAD)
     # 句尾 3 字（他的收尾习惯）
-    tail = collections.Counter()
-    for s in sentences:
-        if len(s) >= 6:
-            tail[s[-3:]] += 1
+    tail = collections.Counter(s[-3:] for s in sentences if len(s) >= 6)
 
     # 均匀采样：把句子按时间切成 N 段，每段取中间一句
     N = 18
-    picks = []
-    if sentences:
-        step = max(1, len(sentences) // N)
-        for i in range(0, len(sentences), step):
-            picks.append(sentences[i])
-        picks = picks[:N]
+    picks = sentences[::max(1, len(sentences) // N)][:N]
+    lines = [
+        "### %s" % tag, "",
+        "- room_id（人设文件名）：`%s`" % (room_id or "（未在弹幕里找到）"),
+        "- 素材：%d 段 / 约 %.0f 分钟 / 日期 %s" % (len(rows), _minutes(rows), ", ".join(_days(rows))),
+        "- 句数：%d（3~60 字）" % len(sentences), "",
+    ]
 
-    lines = []
-    lines.append("### %s" % tag)
-    lines.append("")
-    lines.append("- room_id（人设文件名）：`%s`" % (room_id or "（未在弹幕里找到）"))
-    lines.append("- 素材：%d 段 / 约 %.0f 分钟 / 日期 %s" %
-                 (len(rows), dur / 60.0, ", ".join(days)))
-    lines.append("- 句数：%d（3~60 字）" % len(sentences))
-    lines.append("")
-    lines.append("**他怎么叫观众**（次数）：")
-    lines.append("  " + ("、".join("%s×%d" % (k, v) for k, v in addr.most_common(8)) or "（无）"))
-    lines.append("")
-    lines.append("**口癖/过渡词**（次数）：")
-    lines.append("  " + ("、".join("%s×%d" % (k, v) for k, v in tics.most_common(14)) or "（无）"))
-    lines.append("")
+    def section(title, counter, limit, empty="（无）"):
+        text = "、".join("%s×%d" % pair for pair in counter.most_common(limit))
+        lines.extend([title, "  " + (text or empty), ""])
+
+    section("**他怎么叫观众**（次数）：", counts(ADDRESS), 8)
+    section("**口癖/过渡词**（次数）：", counts(TICS), 14)
     if spec:
         cand = []
         for w, per_tag in spec.items():
             s = per_tag.get(tag, 0.0)
-            n = sum(t.count(w) for t in texts)
+            n = frequencies[w]
             if s >= 1.5 and n >= 3:
                 cand.append((w, s, n))
         cand.sort(key=lambda x: -x[1])
@@ -212,15 +182,9 @@ def digest(tag: str, rows, room_id: str, spec: dict = None) -> str:
         lines.append("  " + ("、".join("%s×%d（×%.1f）" % (w, n, s)
                                        for w, s, n in cand[:12]) or "（无）"))
         lines.append("")
-    lines.append("**高频话题词**：")
-    lines.append("  " + ("、".join("%s×%d" % (k, v) for k, v in topics.most_common(16)) or "（无）"))
-    lines.append("")
-    lines.append("**句首习惯**（开口头 2~4 字）：")
-    lines.append("  " + "、".join("%s×%d" % (k, v) for k, v in head.most_common(10)))
-    lines.append("")
-    lines.append("**句尾习惯**（末 3 字）：")
-    lines.append("  " + "、".join("%s×%d" % (k, v) for k, v in tail.most_common(8)))
-    lines.append("")
+    section("**高频话题词**：", counts(TOPICS), 16)
+    section("**句首习惯**（开口头 2~4 字）：", head, 10, empty="")
+    section("**句尾习惯**（末 3 字）：", tail, 8, empty="")
     lines.append("**原话采样**（按时段均匀取）：")
     for s in picks:
         lines.append("  - %s" % s)
@@ -231,9 +195,7 @@ def digest(tag: str, rows, room_id: str, spec: dict = None) -> str:
 def _speech_by_tag() -> dict:
     """tag -> [speech_*.jsonl]，文件名约定 `speech_<tag>_<YYYY-MM-DD>.jsonl`。"""
     files = collections.defaultdict(list)
-    for p in glob.glob(str(DATA / "speech_*.jsonl")):
-        base = os.path.basename(p)
-        tag = base[len("speech_"):-len("_%s.jsonl" % base[-16:-6])]
+    for tag, p in _tagged_files("speech_"):
         files[tag].append(p)
     return files
 
@@ -285,34 +247,54 @@ def _card_block(tag: str, card_path, files, min_new_minutes: float = 10.0):
     fan = card.get("fan_call") or ""
     all_paths = sorted(files.get(tag, []))
     card_mtime = card_path.stat().st_mtime
-    new_paths = [p for p in all_paths if os.path.getmtime(p) > card_mtime]
-    all_rows = _load_speech(all_paths)
-    new_rows = _load_speech(new_paths)
+    new_paths = {p for p in all_paths if os.path.getmtime(p) > card_mtime}
+    all_rows, new_rows = [], []
+    for path, row in _speech_rows(all_paths):
+        all_rows.append(row)
+        if path in new_paths:
+            new_rows.append(row)
     if not all_rows:
         out.append("- 没有转写素材（卡里的内容无法核对）")
         return out, False
 
-    days = sorted({str(r.get("time") or "")[:10] for r in all_rows if r.get("time")})
-    cp_all = "、".join("%s×%d" % (c, _count_word(all_rows, c)) for c in cps) or "（卡里没写）"
-    cp_new = ("、".join("%s×%d" % (c, _count_word(new_rows, c)) for c in cps)
-              or "（无）") if new_rows else "（无新素材）"
+    def evidence(rows, empty):
+        if not rows:
+            return "（无新素材）", 0, 0
+        counts = [(c, _count_word(rows, c)) for c in cps]
+        summary = "、".join("%s×%d" % pair for pair in counts) or empty
+        return summary, _count_word(rows, fan), sum(n for _, n in counts)
+
+    days = _days(all_rows)
+    cp_all, all_calls, _ = evidence(all_rows, "（卡里没写）")
+    cp_new, new_calls, new_hits = evidence(new_rows, "（无）")
     new_min = _minutes(new_rows)
     out.append("- 卡：`%s`（改于 %s）" % (card_path.name,
                  time.strftime("%m-%d %H:%M", time.localtime(card_mtime))))
     out.append("- 素材：%d 段 / %.0f 分钟 / %d 天" % (len(all_rows), _minutes(all_rows), len(days)))
-    out.append("- 口头禅（全部素材）：%s；称呼「%s」×%d" % (cp_all, fan, _count_word(all_rows, fan)))
+    out.append("- 口头禅（全部素材）：%s；称呼「%s」×%d" % (cp_all, fan, all_calls))
     out.append("- **卡后新素材**：%d 段 / %.0f 分钟；口头禅 %s；称呼×%d" % (
-        len(new_rows), new_min, cp_new, _count_word(new_rows, fan)))
+        len(new_rows), new_min, cp_new, new_calls))
     if not new_rows or new_min < min_new_minutes:
         out.append("- 判定：**无法验证**（卡后素材不足 %.0f 分钟，继续攒）" % min_new_minutes)
         return out, False
-    hits = sum(_count_word(new_rows, c) for c in cps) + _count_word(new_rows, fan)
-    rate = hits / new_min
+    rate = (new_hits + new_calls) / new_min
     if rate < 0.3:
         out.append("- 判定：**⚠️ 该重写**（%.2f 次/分钟，主播可能换了讲法）" % rate)
         return out, True
     out.append("- 判定：正常（%.2f 次/分钟）" % rate)
     return out, False
+
+
+def _append_cards(out, paths, files, min_new_minutes):
+    stale = []
+    for path in paths:
+        if path.stem != "default":
+            lines, outdated = _card_block(path.stem, path, files, min_new_minutes)
+            out.extend(lines)
+            out.append("")
+            if outdated:
+                stale.append(path.stem)
+    return stale
 
 
 def check_cards(cards_dir, min_new_minutes: float = 10.0) -> "tuple[str, bool]":
@@ -333,16 +315,8 @@ def check_cards(cards_dir, min_new_minutes: float = 10.0) -> "tuple[str, bool]":
     out = ["# 人设卡保鲜检查", "",
            "> 卡写完之后的转写才算「新素材」。卡里的口头禅/称呼在新素材里不再出现，"
            "说明卡过时了（主播换了讲法）。", ""]
-    stale = False
-    for card_path in sorted(Path(cards_dir).glob("*.json")):
-        tag = card_path.stem
-        if tag == "default":
-            continue
-        lines, s = _card_block(tag, card_path, files, min_new_minutes)
-        out.extend(lines)
-        out.append("")
-        stale = stale or s
-    return "\n".join(out), stale
+    stale = _append_cards(out, sorted(Path(cards_dir).glob("*.json")), files, min_new_minutes)
+    return "\n".join(out), bool(stale)
 
 
 def status_report(cards_dir, roster_path=None, min_new_minutes: float = 10.0):
@@ -363,7 +337,8 @@ def status_report(cards_dir, roster_path=None, min_new_minutes: float = 10.0):
                READY_THIN_MIN, READY_OK_MIN, READY_SOLID_MIN), ""]
 
     out.append("## 还没建卡")
-    missing = sorted(set(list(files) + roster) - set(cards))
+    missing = sorted((set(files) | set(roster)) - set(cards))
+    ready = []
     if not missing:
         out.append("- （无）")
     for tag in missing:
@@ -371,28 +346,22 @@ def status_report(cards_dir, roster_path=None, min_new_minutes: float = 10.0):
         if not rows:
             out.append("- **%s**：没有转写素材（开播后自动攒；名册里 record=false 的永远没有）" % tag)
             continue
-        days = len({str(r.get("time") or "")[:10] for r in rows if r.get("time")})
+        days = len(_days(rows))
         mins = _minutes(rows)
+        if mins >= READY_THIN_MIN:
+            ready.append(tag)
         out.append("- **%s**：%d 段 / %.0f 分钟 / %d 天 → **%s**" % (
             tag, len(rows), mins, days, _material_hint(mins)))
     out.append("")
 
     out.append("## 已有卡")
-    stale = []
-    for tag in sorted(cards):
-        lines, s = _card_block(tag, cards[tag], files, min_new_minutes)
-        out.extend(lines)
-        out.append("")
-        if s:
-            stale.append(tag)
+    stale = _append_cards(out, (cards[tag] for tag in sorted(cards)), files, min_new_minutes)
 
     out.append("## 结论")
     if stale:
         out.append("- ⚠️ 该重写：%s" % "、".join(stale))
     else:
         out.append("- 没有卡被判过时")
-    ready = [t for t in missing
-             if _minutes(_load_speech(sorted(files.get(t, [])))) >= READY_THIN_MIN]
     if ready:
         out.append("- 可以开写：%s" % "、".join(ready))
     return "\n".join(out), stale
@@ -412,13 +381,8 @@ def main() -> int:
                     help="人设卡目录（默认 anchor_profiles/）")
     args = ap.parse_args()
 
-    if args.status:
-        text, stale = status_report(args.cards, args.roster)
-        print(text)
-        return 1 if stale else 0
-
-    if args.check:
-        text, stale = check_cards(args.cards)
+    if args.status or args.check:
+        text, stale = status_report(args.cards, args.roster) if args.status else check_cards(args.cards)
         print(text)
         return 1 if stale else 0
 

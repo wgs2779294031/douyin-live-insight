@@ -149,30 +149,29 @@ class Capacity:
             self._plan(current, ceiling)
         ceiling = min(self.capacity, ceiling)
         if not ceiling or current is None:
-            reason = "unknown"
-        elif current.available < max(2 * GIB, current.total // 10):
-            reason = "memory_pressure"
-        elif ceiling == 1:
-            reason = "single"
-        elif previous is None:
-            reason = "warming_up"
-        else:
-            ticks, idle = current.ticks - previous.ticks, current.idle - previous.idle
-            if ticks <= 0 or not 0 <= idle <= ticks:
-                reason = "unknown"
-            elif idle * 100 <= ticks * 15:
-                reason = "cpu_pressure"
-            else:
-                self.limit = min(self.limit, ceiling)
-                self.reason = "normal" if backlog else "idle"
-                if backlog and idle * 100 >= ticks * 35 and current.available >= max(4 * GIB, current.total // 5):
-                    self._healthy += 1
-                    if self._initial or self._healthy >= 3:
-                        self.limit = min(ceiling, self.limit + 1)
-                        self._healthy, self._initial = 0, False
-                else:
-                    self._healthy = 0
-                return self.limit
+            return self._single("unknown")
+        if current.available < max(2 * GIB, current.total // 10):
+            return self._single("memory_pressure")
+        if ceiling == 1:
+            return self._single("single")
+        if previous is None:
+            return self._single("warming_up")
+        ticks, idle = current.ticks - previous.ticks, current.idle - previous.idle
+        if ticks <= 0 or not 0 <= idle <= ticks:
+            return self._single("unknown")
+        if idle * 100 <= ticks * 15:
+            return self._single("cpu_pressure")
+
+        self.limit = min(self.limit, ceiling)
+        self.reason = "normal" if backlog else "idle"
+        healthy = backlog and idle * 100 >= ticks * 35 and current.available >= max(4 * GIB, current.total // 5)
+        self._healthy = self._healthy + 1 if healthy else 0
+        if healthy and (self._initial or self._healthy >= 3):
+            self.limit = min(ceiling, self.limit + 1)
+            self._healthy, self._initial = 0, False
+        return self.limit
+
+    def _single(self, reason):
         self.limit, self.reason = 1, reason
         self._healthy, self._initial = 0, False
         return self.limit

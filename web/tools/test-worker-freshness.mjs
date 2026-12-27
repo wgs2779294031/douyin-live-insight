@@ -42,6 +42,7 @@ const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://127.0.0.1')
   requests.push({ method: req.method, path: url.pathname })
   try {
+    if (req.method === 'GET' && url.pathname === '/api/access') return reply(res, 200, { mode: 'account' })
     if (url.pathname === '/api/me') return reply(res, 200, { user: 'synthetic-ui', role: 'admin' })
     if (url.pathname === '/api/sse') {
       res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store' })

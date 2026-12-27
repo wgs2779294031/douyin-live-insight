@@ -388,6 +388,23 @@ def test_managed_persistence_failures_are_unknown_and_do_not_resume(tmp_path, wo
         assert not result["dispatch_settled"]
 
 
+def test_managed_double_finish_failure_retries_only_the_receipt(tmp_path, worker_env, monkeypatch):
+    _mk_data(tmp_path)
+    run = _Run(worker_env.path)
+    attempts = []
+
+    def fail_finish(state, *, reason, dispatch_settled, **fields):
+        attempts.append((state, reason, dispatch_settled, fields["counts"]["ok"]))
+        raise OSError("synthetic finish failure")
+
+    monkeypatch.setattr(run, "finish", fail_finish)
+    result = pb.execute_task(run, tmp_path, str(worker_env.path))
+    assert attempts == [("succeeded", "completed", True, 2), ("unknown", "task_state_unavailable", False, 2)]
+    assert len(worker_env.calls) == len(run.dispatches) == 2
+    assert result == {"task_id": run.record["task_id"], "state": "unknown", "status": "unknown",
+                      "reason": "task_state_unavailable"}
+
+
 def test_standard_cli_uses_store_reuse_and_explicit_force_new_run(tmp_path, worker_env, capsys):
     _mk_data(tmp_path)
     argv = ["--tag", TAG, "--date", DATE, "--config", str(worker_env.path), "--data-dir", str(tmp_path)]

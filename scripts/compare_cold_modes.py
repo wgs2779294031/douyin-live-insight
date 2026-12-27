@@ -24,7 +24,6 @@ from __future__ import annotations
 
 import argparse
 import glob
-import json
 import os
 import re
 import sys
@@ -50,12 +49,8 @@ def _danmu_files(data_dir: Path, date: str,
     out = []
     for p in sorted(glob.glob(str(data_dir / ("danmu_douyin_*_%s.jsonl" % date)))):
         m = re.match(r"^danmu_douyin_(.+)_(\d{4}-\d{2}-\d{2})\.jsonl$", os.path.basename(p))
-        if not m:
-            continue
-        tag = m.group(1)
-        if tags and tag not in tags:
-            continue
-        out.append((tag, Path(p)))
+        if m and (not tags or m.group(1) in tags):
+            out.append((m.group(1), Path(p)))
     return out
 
 
@@ -110,14 +105,14 @@ def main() -> int:
     print(head)
     print("-" * len(head))
     for tag, path in files:
-        res = {}
+        res = []
         for label, kw in MODES:
             r = _run_mode(path, kw, args.baseline_minutes, args.min_duration)
-            res[label] = r
+            res.append(r)
             print("%-22s %-18s %6d %6d %9d秒 %8d秒 %7d秒" % (
                 tag, label, r["segments"], r["filtered"],
                 r["total_seconds"], r["max_seconds"], r["median_seconds"]))
-        old, new = res[MODES[0][0]], res[MODES[1][0]]
+        old, new = res[:2]
         print("%-22s → 最长段 %d→%d 秒，总时长 %d→%d 秒，阈值样本 %s→%s" % (
             "", old["max_seconds"], new["max_seconds"],
             old["total_seconds"], new["total_seconds"],

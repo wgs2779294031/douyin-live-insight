@@ -6,12 +6,9 @@ calls count against the deadline but cannot be forcibly preempted by Python.
 """
 import copy
 import ctypes
-from ctypes import wintypes
-import hashlib
 import http.client
 import io
 import json
-import math
 import os
 from pathlib import Path
 import re
@@ -19,11 +16,16 @@ import socket
 import stat
 import time
 from urllib.parse import urlencode
-import uuid
 
 from backfill_tasks import process_identity
 from local_process import listener_pid, same_identity
-from scripts import audio_segments as audio
+from scripts import audio_cleanup, audio_segments as audio
+from scripts import material_common as common
+from scripts.audio_storage import (LOW_SPACE_BYTES, STATUS_COUNTS as _COUNTS, STORAGE_COUNTS as _STORAGE_COUNTS,
+                                   disk_sizes, segment_label, unsigned as _count)
+from scripts.local_access import cookie_name
+from scripts.local_context import CONTEXT_FIELDS, CONTEXT_PATHS, valid_instance, valid_ports
+from scripts.material_common import timestamp as _number, valid_uuid as _uuid, version as _version
 
 DEADLINE_SECONDS = 5.0
 MAX_REQUESTS = 6
@@ -33,14 +35,9 @@ MAX_WIRE_BYTES = MAX_BODY_BYTES + MAX_HEADER_BYTES
 MAX_INSTANCE_BYTES = 65536
 INSTANCE_TTL_SECONDS = 10.0
 _ROOT = Path(__file__).resolve().parents[1]
-_CONTEXT_FIELDS = {"schema", "instance_id", "root", "data", "config", "roster", "dist", "python", "profile", "port", "cdp_port"}
-_PATH_FIELDS = {"root", "data", "config", "roster", "dist", "python", "profile"}
 _APP_STATES = {"starting", "waiting", "running", "degraded", "stopping", "stopped", "error"}
 _ASR_STATES = {"not_started", "starting", "identity_unknown", "admission_unknown", "snapshot_unconfirmed", "idle", "scanning",
                "busy", "processing", "backoff", "dependency_error", "stopping", "stopped", "draining", "storage_error", "failed", "restart_limited"}
-_COUNTS = ("pending", "projection_pending", "retryable", "blocked", "complete")
-_STORAGE_COUNTS = ("audio_files", "transcription_pending", "cleanup_pending", "cleanup_failed", "cleanup_blocked")
-_VERSION = re.compile(r"v_[0-9a-f]{32}\Z")
 _TOKEN = re.compile(r"[a-z][a-z0-9_]{0,63}\Z")
 _SAFE_CODES = {"online", "context_unavailable", "unsupported_platform", "instance_missing", "instance_invalid", "instance_stale",
                "identity_unknown", "identity_mismatch", "listener_unavailable", "runtime_changed", "authentication_unavailable",
@@ -53,57 +50,26 @@ class _BridgeError(ValueError):
         super().__init__(code)
 
 
-def _finite(value):
-    try:
-        return type(value) in (int, float) and math.isfinite(value)
-    except OverflowError:
-        return False
-
-
-def _number(value):
-    return value if _finite(value) and value > 0 else None
+def _require(condition, code="response_invalid"):
+    if not condition:
+        raise _BridgeError(code)
 
 
 def _current_at(value, wall, ttl):
-    return _number(value) is not None and _finite(wall) and 0 <= wall - value <= ttl
-
-
-def _count(value, maximum=2**53 - 1):
-    return value if type(value) is int and 0 <= value <= maximum else None
+    return _number(value) is not None and common.finite(wall) and 0 <= wall - value <= ttl
 
 
 def _token(value):
     return value if isinstance(value, str) and _TOKEN.fullmatch(value) else ""
 
 
-def _version(value):
-    return value if isinstance(value, str) and _VERSION.fullmatch(value) else None
-
-
-def _uuid(value):
-    try:
-        return isinstance(value, str) and len(value) == 36 and str(uuid.UUID(value)) == value
-    except ValueError:
-        return False
-
-
 def _decode(raw):
-    def unique(pairs):
-        value = {}
-        for key, item in pairs:
-            if key in value:
-                raise _BridgeError("response_invalid")
-            value[key] = item
-        return value
-    def invalid(_value):
-        raise _BridgeError("response_invalid")
     try:
-        value = json.loads(raw.decode("utf-8"), object_pairs_hook=unique, parse_constant=invalid)
-        if not isinstance(value, dict):
-            raise _BridgeError("response_invalid")
-        return value
+        value = common.decode(raw)
     except (ValueError, UnicodeError, RecursionError):
         raise _BridgeError("response_invalid") from None
+    _require(isinstance(value, dict))
+    return value
 
 
 def _signature(info):
@@ -132,6 +98,9 @@ class _DeadlineRaw(io.RawIOBase):
         self.sock, self.deadline = sock, deadline
         self.received, self.header_done, self.tail = 0, False, b""
 
+    def makefile(self, *_args, **_kwargs):
+        return io.BufferedReader(self)
+
     def readable(self):
         return True
 
@@ -141,14 +110,12 @@ class _DeadlineRaw(io.RawIOBase):
         raw = bytes(memoryview(target)[:length])
         previous = self.received
         self.received += length
-        if self.received > MAX_WIRE_BYTES:
-            raise _BridgeError("response_too_large")
+        _require(self.received <= MAX_WIRE_BYTES, "response_too_large")
         if not self.header_done:
             combined = self.tail + raw
             end = combined.find(b"\r\n\r\n")
             if end >= 0:
-                if previous - len(self.tail) + end + 4 > MAX_HEADER_BYTES:
-                    raise _BridgeError("response_too_large")
+                _require(previous - len(self.tail) + end + 4 <= MAX_HEADER_BYTES, "response_too_large")
                 self.header_done = True
             elif self.received > MAX_HEADER_BYTES:
                 raise _BridgeError("response_too_large")
@@ -157,77 +124,58 @@ class _DeadlineRaw(io.RawIOBase):
         return length
 
 
-class _ResponseSocket:
-    def __init__(self, sock, deadline):
-        self.sock, self.deadline = sock, deadline
-
-    def makefile(self, *_args, **_kwargs):
-        return io.BufferedReader(_DeadlineRaw(self.sock, self.deadline))
-
-
 class _FinalResponse(http.client.HTTPResponse):
     def _read_status(self):
         result = super()._read_status()
-        if 100 <= result[1] < 200:
-            raise _BridgeError("response_invalid")
+        _require(not 100 <= result[1] < 200)
         return result
 
 
 def _current(value):
     value = value if isinstance(value, dict) else {}
-    tag = value.get("tag")
-    return {"tag": tag if isinstance(tag, str) and len(tag) <= 40 and not any(char in '/\\:*?"<>|' or ord(char) < 32 for char in tag) else "",
-            "date": value.get("date") if isinstance(value.get("date"), str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", value["date"]) else "",
-            "segment": value.get("segment") if isinstance(value.get("segment"), str) and re.fullmatch(r"seg_[0-9]{4,}(?:\.flv)?", value["segment"]) and len(value["segment"]) <= 64 else "",
-            "phase": _token(value.get("phase")), "attempt": _count(value.get("attempt"), 1000000)}
+    return {**segment_label(value), "phase": _token(value.get("phase")), "attempt": _count(value.get("attempt"), 1000000)}
 
 
 def _storage(raw, parent_current, wall):
-    if not isinstance(raw, dict) or type(raw.get("schema")) is not int or raw["schema"] != 1:
+    if not common.has_schema(raw):
         return None
     scan, disk = raw.get("scan"), raw.get("disk")
-    if not isinstance(scan, dict) or not isinstance(disk, dict):
-        raise _BridgeError("response_invalid")
+    _require(isinstance(scan, dict) and isinstance(disk, dict))
     snapshot_at, updated, sampled = _number(raw.get("snapshot_at")), _number(scan.get("updated_at")), _number(disk.get("sampled_at"))
     verified = (parent_current and raw.get("verified") is True and raw.get("stale") is False
                 and _current_at(snapshot_at, wall, 15.0) and updated == snapshot_at)
     disk_current = (parent_current and disk.get("verified") is True and disk.get("stale") is False
                     and _current_at(sampled, wall, 60.0))
-    free, total = _count(disk.get("free_bytes")), _count(disk.get("total_bytes"))
-    if free is None or total is None or total == 0 or free > total:
-        free = total = None
-        disk_current = False
-    if _token(disk.get("error")) or disk.get("threshold_bytes") != 1073741824:
+    free, total = disk_sizes(disk.get("free_bytes"), disk.get("total_bytes"))
+    disk_error = _token(disk.get("error"))
+    if free is None or disk_error or disk.get("threshold_bytes") != LOW_SPACE_BYTES:
         disk_current = False
     values = {key: _count(raw.get(key), 1000000000) for key in _STORAGE_COUNTS}
+    audio_bytes = _count(raw.get("audio_bytes"))
     last = raw.get("last_cleanup")
-    last = ({"at": _number(last.get("at")), **{key: value for key, value in _current(last).items() if key in {"tag", "date", "segment"}},
+    last = ({"at": _number(last.get("at")), **segment_label(last),
              "state": last["state"], "reason": _token(last.get("reason"))}
             if isinstance(last, dict) and last.get("state") in ("deleted", "pending", "kept", "busy") else None)
     return {"schema": 1, "verified": bool(verified), "stale": not bool(verified), "snapshot_at": snapshot_at,
-            "audio_bytes": _count(raw.get("audio_bytes")), **values,
-            "scan": {"partial": scan.get("partial") is not False or any(value is None for value in values.values()) or _count(raw.get("audio_bytes")) is None,
+            "audio_bytes": audio_bytes, **values,
+            "scan": {"partial": scan.get("partial") is not False or any(value is None for value in values.values()) or audio_bytes is None,
                      "limited": scan.get("limited") is True,
                      "checked": _count(scan.get("checked"), 1000000000), "started_at": _number(scan.get("started_at")),
-                     "updated_at": _number(scan.get("updated_at")), "last_complete_at": _number(scan.get("last_complete_at")),
+                     "updated_at": updated, "last_complete_at": _number(scan.get("last_complete_at")),
                      "approximate": True, "counts_scope": "scan_round"},
             "disk": {"verified": bool(disk_current), "stale": not bool(disk_current), "free_bytes": free, "total_bytes": total,
-                     "threshold_bytes": 1073741824, "low_space": disk.get("low_space") if disk_current and type(disk.get("low_space")) is bool else None,
-                     "sampled_at": sampled, "error": _token(disk.get("error"))}, "last_cleanup": last}
+                     "threshold_bytes": LOW_SPACE_BYTES, "low_space": disk.get("low_space") if disk_current and type(disk.get("low_space")) is bool else None,
+                     "sampled_at": sampled, "error": disk_error}, "last_cleanup": last}
 
 
 def _asr(value, wall):
     raw = value.get("status")
-    if value.get("ok") is not True or not isinstance(raw, dict) or raw.get("state") not in _ASR_STATES:
-        raise _BridgeError("response_invalid")
-    if any(type(raw.get(key)) is not bool for key in ("resource_held", "verified", "stale", "no_progress")):
-        raise _BridgeError("response_invalid")
+    _require(value.get("ok") is True and isinstance(raw, dict) and raw.get("state") in _ASR_STATES)
+    _require(all(type(raw.get(key)) is bool for key in ("resource_held", "verified", "stale", "no_progress")))
     generation = raw.get("generation")
-    if not isinstance(generation, str) or (generation and not re.fullmatch(r"[0-9a-f]{24}", generation)):
-        raise _BridgeError("response_invalid")
+    _require(isinstance(generation, str) and (not generation or re.fullmatch(r"[0-9a-f]{24}", generation)))
     counts, scan = raw.get("counts"), raw.get("scan")
-    if not isinstance(counts, dict) or not isinstance(scan, dict):
-        raise _BridgeError("response_invalid")
+    _require(isinstance(counts, dict) and isinstance(scan, dict))
     snapshot_at = _number(raw.get("snapshot_at"))
     current = raw["verified"] and not raw["stale"]
     # Completion can only downgrade the manager's claim, never promote a stale
@@ -245,30 +193,26 @@ def _asr(value, wall):
 
 
 def _material_http(raw):
-    if (raw.get("ok") is not True or not _uuid(raw.get("service_id")) or raw.get("active_id") is not None and not _uuid(raw["active_id"])
-            or raw.get("lookup") not in ("latest", "found", "unknown", "service_changed") or type(raw.get("stopping")) is not bool):
-        raise _BridgeError("response_invalid")
+    _require(raw.get("ok") is True and _uuid(raw.get("service_id")))
+    _require(raw.get("active_id") is None or _uuid(raw["active_id"]))
+    _require(raw.get("lookup") in ("latest", "found", "unknown", "service_changed") and type(raw.get("stopping")) is bool)
     material, operation = raw.get("material"), raw.get("operation")
-    if not isinstance(material, dict) or material.get("state") not in ("ready", "not_ready", "unavailable", "corrupt"):
-        raise _BridgeError("response_invalid")
+    _require(isinstance(material, dict) and material.get("state") in ("ready", "not_ready", "unavailable", "corrupt"))
     version = _version(material.get("version"))
-    if material["state"] == "ready" and version is None:
-        raise _BridgeError("response_invalid")
+    _require(material["state"] != "ready" or version is not None)
     safe_operation = None
     if operation is not None:
-        if (not isinstance(operation, dict) or operation.get("service_id") != raw["service_id"] or not _uuid(operation.get("request_id"))
-                or operation.get("state") not in ("running", "published", "failed", "unconfirmed", "busy")):
-            raise _BridgeError("response_invalid")
-        if operation["state"] == "published" and _version(operation.get("version")) is None:
-            raise _BridgeError("response_invalid")
+        _require(isinstance(operation, dict) and operation.get("service_id") == raw["service_id"])
+        _require(_uuid(operation.get("request_id")) and operation.get("state") in ("running", "published", "failed", "unconfirmed", "busy"))
+        op_version = _version(operation.get("version")) if operation["state"] in ("published", "failed") else None
+        _require(operation["state"] != "published" or op_version is not None)
         safe_operation = {"service_id": operation["service_id"], "request_id": operation["request_id"], "state": operation["state"],
-                          "version": None if operation["state"] in ("unconfirmed", "busy", "running") else _version(operation.get("version")),
+                          "version": op_version,
                           "previous": _version(operation.get("previous")), "code": _token(operation.get("code")) or None,
                           "warning": _token(operation.get("warning")) or None, "started_at": _number(operation.get("started_at")),
                           "finished_at": _number(operation.get("finished_at"))}
-    if (raw["lookup"] in ("unknown", "service_changed") and safe_operation is not None
-            or raw["lookup"] == "found" and safe_operation is None):
-        raise _BridgeError("response_invalid")
+    if raw["lookup"] != "latest":
+        _require((raw["lookup"] == "found") == (safe_operation is not None))
     diagnostic = material.get("refresh")
     diagnostic = ({"state": _token(diagnostic.get("state")), "version": _version(diagnostic.get("version")),
                    "updated_at": _number(diagnostic.get("updated_at")), "last_success_at": _number(diagnostic.get("last_success_at")),
@@ -289,11 +233,10 @@ class RuntimeBridge:
         self._cookie = self._cookie_generation = None
         self.context, self.scope, self._valid = None, None, False
         try:
-            if (not isinstance(context, dict) or set(context) != _CONTEXT_FIELDS or type(context.get("schema")) is not int or context["schema"] != 1
-                    or not isinstance(context.get("instance_id"), str) or not re.fullmatch(r"[A-Za-z0-9_-]{8,128}", context["instance_id"])
-                    or any(not isinstance(context[key], str) or not Path(context[key]).is_absolute() for key in _PATH_FIELDS)
-                    or Path(context["root"]).resolve() != _ROOT.resolve() or type(context.get("port")) is not int or not 1 <= context["port"] <= 65535
-                    or type(context.get("cdp_port")) is not int or not 1 <= context["cdp_port"] <= 65535 or context["cdp_port"] == context["port"]
+            if (not common.has_schema(context) or set(context) != CONTEXT_FIELDS
+                    or not valid_instance(context["instance_id"])
+                    or any(not isinstance(context[key], str) or not Path(context[key]).is_absolute() for key in CONTEXT_PATHS)
+                    or Path(context["root"]).resolve() != _ROOT.resolve() or not valid_ports(context)
                     or str(context["data"]).startswith(("\\\\", "//"))):
                 return
             self.context = copy.deepcopy(context)
@@ -301,42 +244,32 @@ class RuntimeBridge:
             self.path = self.data / ".local_app" / "instance.json"
             self.scope = audio.data_scope(self.data)
             namespace = context["instance_id"] + ":" + str(context["port"])
-            self._cookie_name = "dy_local_" + hashlib.sha256(namespace.encode()).hexdigest()[:16]
+            self._cookie_name = cookie_name(namespace)
             self._valid = True
         except Exception:
             pass
 
     def _scope(self, deadline):
         deadline.remaining()
-        if audio.data_scope(self.data) != self.scope:
-            raise _BridgeError("runtime_changed")
+        _require(audio.data_scope(self.data) == self.scope, "runtime_changed")
         deadline.remaining()
 
     def _read_file(self, deadline):
-        if os.name != "nt":
-            raise _BridgeError("unsupported_platform")
+        _require(os.name == "nt", "unsupported_platform")
         import msvcrt
         audio._no_links(self.path)
         before = self.path.lstat()
-        if not _regular(before) or before.st_size > MAX_INSTANCE_BYTES:
-            raise _BridgeError("instance_invalid")
-        api = ctypes.WinDLL("kernel32", use_last_error=True)
-        api.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
-        api.CreateFileW.restype = wintypes.HANDLE
-        api.CloseHandle.argtypes = [wintypes.HANDLE]
-        api.GetFinalPathNameByHandleW.argtypes = [wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD]
-        api.GetFinalPathNameByHandleW.restype = wintypes.DWORD
+        _require(_regular(before) and before.st_size <= MAX_INSTANCE_BYTES, "instance_invalid")
+        api = audio_cleanup._Windows().api
         name = str(self.path.absolute())
         handle = api.CreateFileW("\\\\?\\" + name, 0x80000000, 0x7, None, 3, 0x200000, None)
-        if handle in (None, ctypes.c_void_p(-1).value):
-            raise _BridgeError("instance_invalid")
+        _require(handle not in (None, ctypes.c_void_p(-1).value), "instance_invalid")
         fd = None
         try:
             fd = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
             handle = None
             initial = os.fstat(fd)
-            if not _regular(initial) or _signature(initial) != _signature(before):
-                raise _BridgeError("runtime_changed")
+            _require(_regular(initial) and _signature(initial) == _signature(before), "runtime_changed")
             raw = os.read(fd, MAX_INSTANCE_BYTES + 1)
             deadline.remaining()
             final = os.fstat(fd)
@@ -370,14 +303,13 @@ class RuntimeBridge:
         wall = self._wall()
         owner = value.get("owner")
         nonce = value.get("launch_nonce")
-        if (type(value.get("schema")) is not int or value["schema"] != 1 or value.get("instance_id") != self.context["instance_id"]
+        if (not common.has_schema(value) or value.get("instance_id") != self.context["instance_id"]
                 or value.get("context") != self.context or value.get("state") not in _APP_STATES or type(value.get("board_ready")) is not bool
                 or not isinstance(nonce, str) or (nonce and not re.fullmatch(r"(?:[0-9a-f]{32}|[0-9a-f]{48})", nonce))
                 or not isinstance(owner, dict) or set(owner) != {"state", "pid", "created"}
                 or owner.get("state") != "alive" or type(owner.get("pid")) is not int or owner["pid"] <= 0 or _number(owner.get("created")) is None):
             raise _BridgeError("instance_invalid")
-        if not _finite(wall) or _number(value.get("updated_at")) is None or not 0 <= wall - value["updated_at"] <= INSTANCE_TTL_SECONDS:
-            raise _BridgeError("instance_stale")
+        _require(_current_at(value.get("updated_at"), wall, INSTANCE_TTL_SECONDS), "instance_stale")
         return value
 
     @staticmethod
@@ -387,8 +319,7 @@ class RuntimeBridge:
 
     def _verify(self, deadline, generation=None):
         record = self._record(deadline)
-        if generation is not None and self._generation(record) != generation:
-            raise _BridgeError("runtime_changed")
+        _require(generation is None or self._generation(record) == generation, "runtime_changed")
         fact = self._identity(record["owner"]["pid"])
         deadline.remaining()
         if not same_identity(record["owner"], fact):
@@ -397,13 +328,11 @@ class RuntimeBridge:
         deadline.remaining()
         if endpoint.get("state") != "listening" or endpoint.get("pids") != [record["owner"]["pid"]]:
             raise _BridgeError("listener_unavailable")
-        if not record["board_ready"]:
-            raise _BridgeError("http_unavailable")
+        _require(record["board_ready"], "http_unavailable")
         return record
 
     def _request(self, deadline, method, path, *, cookie=False):
-        if deadline.requests >= MAX_REQUESTS:
-            raise _BridgeError("request_limit")
+        _require(deadline.requests < MAX_REQUESTS, "request_limit")
         if not ((method == "GET" and (path in ("/api/health", "/api/asr", "/api/materials/status")
                 or re.fullmatch(r"/api/materials/status\?request_id=[0-9a-f-]{36}&service_id=[0-9a-f-]{36}", path)))
                 or method == "POST" and path == "/api/local/session"):
@@ -421,7 +350,7 @@ class RuntimeBridge:
                 headers.extend(("Content-Type: application/json", "Content-Length: 2"))
             sock.settimeout(deadline.remaining())
             sock.sendall(("\r\n".join(headers) + "\r\n\r\n").encode("ascii") + body)
-            response = _FinalResponse(_ResponseSocket(sock, deadline), method=method)
+            response = _FinalResponse(_DeadlineRaw(sock, deadline), method=method)
             response.begin()
             deadline.remaining()
             lengths = response.headers.get_all("Content-Length", [])
@@ -430,24 +359,27 @@ class RuntimeBridge:
             length = int(lengths[0])
             if length > MAX_BODY_BYTES:
                 raise _BridgeError("response_too_large")
-            raw = bytearray()
-            while len(raw) < length:
-                deadline.remaining()
-                chunk = response.read1(min(8192, length - len(raw)))
-                if not chunk:
-                    raise _BridgeError("response_invalid")
-                raw.extend(chunk)
+            # BufferedReader fills the bounded request through deadline-checked readinto calls.
             deadline.remaining()
-            return response.status, bytes(raw), response.headers
+            raw = response.read(length)
+            if len(raw) != length:
+                raise _BridgeError("response_invalid")
+            deadline.remaining()
+            return response.status, raw, response.headers
         finally:
             if response is not None:
                 response.close()
             sock.close()
 
+    def _verified_request(self, deadline, generation, method, path, *, cookie=False):
+        self._verify(deadline, generation)
+        response = self._request(deadline, method, path, cookie=cookie)
+        self._verify(deadline, generation)
+        return response
+
     def _bootstrap(self, deadline, generation):
-        self._verify(deadline, generation)
-        code, raw, headers = self._request(deadline, "POST", "/api/local/session")
-        self._verify(deadline, generation)
+        self._cookie = self._cookie_generation = None
+        code, raw, headers = self._verified_request(deadline, generation, "POST", "/api/local/session")
         if code != 200 or _decode(raw).get("mode") != "local":
             raise _BridgeError("authentication_unavailable")
         values = headers.get_all("Set-Cookie", [])
@@ -461,20 +393,14 @@ class RuntimeBridge:
 
     def _read_target(self, deadline, generation, path):
         if self._cookie_generation != generation or self._cookie is None:
-            self._cookie = self._cookie_generation = None
             self._bootstrap(deadline, generation)
-        for attempt in range(2):
-            self._verify(deadline, generation)
-            code, raw, _headers = self._request(deadline, "GET", path, cookie=True)
-            self._verify(deadline, generation)
-            if code == 401 and not attempt:
-                self._cookie = self._cookie_generation = None
-                self._bootstrap(deadline, generation)
-                continue
-            if code != 200:
-                raise _BridgeError("authentication_unavailable" if code in (401, 403) else "http_unavailable")
-            return _decode(raw)
-        raise _BridgeError("authentication_unavailable")
+        code, raw, _ = self._verified_request(deadline, generation, "GET", path, cookie=True)
+        if code == 401:
+            self._bootstrap(deadline, generation)
+            code, raw, _ = self._verified_request(deadline, generation, "GET", path, cookie=True)
+        if code != 200:
+            raise _BridgeError("authentication_unavailable" if code in (401, 403) else "http_unavailable")
+        return _decode(raw)
 
     def _runtime(self, code, observed=None):
         return {"state": "online" if code == "online" else "unknown", "verified": code == "online",
@@ -529,7 +455,7 @@ class RuntimeBridge:
         return self._call("/api/asr", "health")
 
     def status(self, request_id=None, service_id=None):
-        if (request_id is None) != (service_id is None) or request_id is not None and (not _uuid(request_id) or not _uuid(service_id)):
+        if not common.valid_lookup(request_id, service_id):
             return {"schema": 1, "runtime": self._runtime("invalid_lookup"), "http": None}
         path = "/api/materials/status"
         if request_id is not None:

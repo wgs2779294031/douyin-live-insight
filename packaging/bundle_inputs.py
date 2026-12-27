@@ -66,17 +66,33 @@ def disjoint(left, right):
     require(not left.is_relative_to(right) and not right.is_relative_to(left), "overlapping_paths")
 
 
+def hash_stream(stream, output=None):
+    checksum, count = hashlib.sha256(), 0
+    while block := stream.read(BLOCK):
+        count += len(block)
+        checksum.update(block)
+        if output is not None:
+            output.write(block)
+    return count, checksum.hexdigest()
+
+
+def verify_members(archive, expected, scope):
+    for name, row in expected.items():
+        require(archive.getinfo(name).file_size == row["bytes"], scope + "_size_mismatch")
+        with archive.open(name) as member:
+            _, digest = hash_stream(member)
+        require(digest == row["sha256"], scope + "_sha256_mismatch")
+
+
 def digest_file(path, *, allow_hardlinks=False):
     path = ordinary(path, allow_hardlinks=allow_hardlinks)
     before = signature(path.stat())
-    checksum = hashlib.sha256()
     with path.open("rb") as stream:
         require(signature(os.fstat(stream.fileno())) == before, "input_changed")
-        for data in iter(lambda: stream.read(BLOCK), b""):
-            checksum.update(data)
+        _, digest = hash_stream(stream)
         require(signature(os.fstat(stream.fileno())) == before, "input_changed")
     require(signature(path.stat()) == before, "input_changed")
-    return checksum.hexdigest()
+    return digest
 
 
 def read_file(path, *, limit=MAX_MANIFEST):
@@ -141,10 +157,8 @@ class ValidatedBundle:
             self.before = signature(self.path.stat())
             self.handle = self.path.open("rb")
             require(signature(os.fstat(self.handle.fileno())) == self.before, "input_changed")
-            checksum = hashlib.sha256()
-            for data in iter(lambda: self.handle.read(BLOCK), b""):
-                checksum.update(data)
-            require(checksum.hexdigest() == self.expected_sha256, "bundle_sha256_mismatch")
+            _, digest = hash_stream(self.handle)
+            require(digest == self.expected_sha256, "bundle_sha256_mismatch")
             self.stable()
             self.handle.seek(0)
             self.zip = zipfile.ZipFile(self.handle)
@@ -233,18 +247,17 @@ class ValidatedBundle:
         self.expected_files = dict(declared)
         self.expected_files["bundle.manifest.json"] = {
             "path": "bundle.manifest.json", "bytes": len(self.manifest_raw), "sha256": self.manifest_sha256}
-        for name, row in self.expected_files.items():
-            require(files[name].file_size == row["bytes"], "member_size_mismatch")
-            checksum = hashlib.sha256()
-            with self.zip.open(name) as member:
-                for block in iter(lambda: member.read(BLOCK), b""):
-                    checksum.update(block)
-            require(checksum.hexdigest() == row["sha256"], "member_sha256_mismatch")
+        verify_members(self.zip, self.expected_files, "member")
         require("CustomerSetup.exe" in declared, "setup_missing")
         with self.zip.open("CustomerSetup.exe") as setup:
             require(setup.read(2) == b"MZ", "setup_not_windows_executable")
         self.setup_sha256 = declared["CustomerSetup.exe"]["sha256"]
         self.files, self.directories, self.infos = files, directories, infos
+
+    def binding(self):
+        return {"bundle_sha256": self.expected_sha256, "bundle_manifest_sha256": self.manifest_sha256,
+                "setup_sha256": self.setup_sha256, "bundle_version": self.manifest["version"],
+                "bundle_channel": self.manifest["channel"]}
 
     def close(self):
         if self.zip is not None:

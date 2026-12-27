@@ -1,38 +1,67 @@
 """Local material bounds and guarded files; no jobs, network or audio processing."""
 from contextlib import contextmanager, ExitStack
-import ctypes
 import hashlib
-import json
-import math
 import os
 from pathlib import Path, PurePosixPath
+import re
 import stat
+import uuid
 
-from scripts import audio_cleanup, audio_segments as audio
+from scripts import audio_cleanup, audio_segments as audio, record_io
+from scripts.record_io import RecordError, finite, has_schema, json_bytes
 
 CHUNK_BYTES = 65536
 MAX_LINE_BYTES = 131072
 MAX_FILE_BYTES = 32 * 1024 * 1024
 MAX_MANIFEST_BYTES = 2 * 1024 * 1024
+VERSION = re.compile(r"v_[0-9a-f]{32}\Z")
+FRESHNESS = "snapshot_at_build_raw_not_rechecked"
+REDACTION = {
+    "canonical": {"policy": "none", "applied": False},
+    "shared": {"policy": "legacy_url_email_phone", "actual_replacements": None, "original_row": None},
+}
+TIME_BASIS = {"canonical": "writer_wall_clock_plus_offset", "shared": "stored_record_timestamp_unverified"}
+VIEW_FORMATS = {"canonical": "canonical_records", "shared": "shared_projection"}
+COUNTS = ("canonical_records", "segment_associations", "current_success", "no_speech", "audio_cleaned",
+          "projection_pending", "incomplete", "failed", "legacy_unknown", "bad_intent", "blocked", "shared_records")
 
 
-class MaterialError(ValueError):
-    def __init__(self, reason):
-        self.reason = reason
-        super().__init__(reason)
+class MaterialError(RecordError):
+    pass
+
+
+_require = MaterialError.require
+
+
+def timestamp(value):
+    return value if finite(value) and value > 0 else None
+
+
+def version(value):
+    return value if isinstance(value, str) and VERSION.fullmatch(value) else None
+
+
+def valid_uuid(value):
+    try:
+        return isinstance(value, str) and len(value) == 36 and str(uuid.UUID(value)) == value
+    except ValueError:
+        return False
+
+
+def valid_lookup(request_id, service_id):
+    return (request_id is None and service_id is None) or (valid_uuid(request_id) and valid_uuid(service_id))
 
 
 def encode(value):
-    return (json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n").encode("utf-8")
+    return json_bytes(value) + b"\n"
 
 
 def seal(value):
-    return dict(value, checksum=hashlib.sha256(encode(value)).hexdigest())
+    return record_io.sealed(value, encode)
 
 
 def checked(value):
-    if not isinstance(value, dict) or value.get("checksum") != hashlib.sha256(encode({key: item for key, item in value.items() if key != "checksum"})).hexdigest():
-        raise MaterialError("material_record_invalid")
+    _require(record_io.checksum_matches(value, encode), "material_record_invalid")
     return value
 
 
@@ -52,8 +81,7 @@ def relative(name):
 
 def local_path(path):
     value = str(path)
-    if not Path(path).is_absolute() or value.startswith(("\\\\", "//")):
-        raise MaterialError("local_path_required")
+    _require(Path(path).is_absolute() and not value.startswith(("\\\\", "//")), "local_path_required")
     try:
         audio._no_links(Path(path))
     except (OSError, ValueError):
@@ -78,40 +106,17 @@ class _DirectoryGuard(audio_cleanup._Guard):
         super().__init__(path, directory=True)
 
     def __enter__(self):
-        import msvcrt
         audio._no_links(self.path)
         before = audio.data_scope(self.path)
-        self.native = audio_cleanup._Windows()
-        # FILE_LIST_DIRECTORY is read access for sharing checks. Attribute-only
-        # handles do not provide this namespace lease on Windows.
-        handle = self.native.api.CreateFileW(audio_cleanup._extended(self.path), 0x81, 0x3,
-            None, 3, 0x200000 | 0x2000000, None)
-        if handle in (None, ctypes.c_void_p(-1).value):
-            raise ctypes.WinError(ctypes.get_last_error())
-        try:
-            self.fd = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
-        except BaseException:
-            self.native.api.CloseHandle(handle)
-            raise
-        try:
-            info = os.fstat(self.fd)
-            if (not stat.S_ISDIR(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400
-                    or (info.st_dev, info.st_ino) != (before["dev"], before["ino"])
-                    or self.native.final_path(self.handle) != os.path.normcase(str(self.path.resolve(strict=True)))):
-                raise MaterialError("material_path_unconfirmed")
-            self.signature = audio._signature(info)
-            self.expected_path = self.native.final_path(self.handle)
-            return self
-        except BaseException:
-            self.close()
-            raise
+        # Include FILE_LIST_DIRECTORY. Attribute-only access would not hold
+        # the namespace lease required while reading a material snapshot.
+        return self._open_checked((before["dev"], before["ino"]), 0x81, MaterialError("material_path_unconfirmed"))
 
 
 @contextmanager
 def guard_directory(path):
     path = local_path(path)
-    if os.name != "nt":
-        raise MaterialError("material_platform_unsupported")
+    _require(os.name == "nt", "material_platform_unsupported")
     try:
         with _DirectoryGuard(path) as guard:
             yield guard
@@ -142,12 +147,10 @@ def open_file(base, name, expected=None):
     try:
         with directory_chain(base, path.parent), audio_cleanup._Guard(path) as guard:
             before = identity(guard.fd)
-            if expected is not None and before != expected:
-                raise MaterialError("material_changed")
+            _require(expected is None or before == expected, "material_changed")
             with os.fdopen(os.dup(guard.fd), "rb") as stream:
                 yield stream
-            if identity(guard.fd) != before:
-                raise MaterialError("material_changed")
+            _require(identity(guard.fd) == before, "material_changed")
             guard.verify()
     except MaterialError:
         raise
@@ -155,20 +158,9 @@ def open_file(base, name, expected=None):
         raise MaterialError("material_unavailable") from None
 
 
-def _unique(pairs):
-    value = {}
-    for key, item in pairs:
-        if key in value:
-            raise MaterialError("material_record_invalid")
-        value[key] = item
-    return value
-
-
 def decode(raw):
-    def invalid(_value):
-        raise MaterialError("material_record_invalid")
     try:
-        return json.loads(raw.decode("utf-8"), object_pairs_hook=_unique, parse_constant=invalid)
+        return record_io.decode(raw.decode("utf-8"), MaterialError("material_record_invalid"))
     except (UnicodeError, ValueError) as error:
         raise MaterialError("material_record_invalid") from error
 
@@ -179,11 +171,9 @@ def read_json(path, limit=MAX_MANIFEST_BYTES, expected_sha=None):
         raw = stream.read(limit + 1)
     if len(raw) > limit:
         raise MaterialError("material_capacity")
-    if expected_sha is not None and hashlib.sha256(raw).hexdigest() != expected_sha:
-        raise MaterialError("material_checksum_mismatch")
+    _require(expected_sha is None or hashlib.sha256(raw).hexdigest() == expected_sha, "material_checksum_mismatch")
     value = decode(raw)
-    if not isinstance(value, dict):
-        raise MaterialError("material_record_invalid")
+    _require(isinstance(value, dict), "material_record_invalid")
     return value
 
 
@@ -201,20 +191,17 @@ def describe_file(base, name):
     tail = 0
     with open_file(base, name) as stream:
         before = identity(stream.fileno())
-        if before["size"] > MAX_FILE_BYTES:
-            raise MaterialError("material_capacity")
+        _require(before["size"] <= MAX_FILE_BYTES, "material_capacity")
         while raw := stream.read(CHUNK_BYTES):
             length += len(raw)
             digest.update(raw)
             chunks.append(hashlib.sha256(raw).hexdigest())
             for part in raw.splitlines(keepends=True):
                 tail += len(part)
-                if tail > MAX_LINE_BYTES:
-                    raise MaterialError("material_line_too_large")
+                _require(tail <= MAX_LINE_BYTES, "material_line_too_large")
                 if part.endswith(b"\n"):
                     tail = 0
-        if tail:
-            raise MaterialError("material_truncated_line")
+        _require(not tail, "material_truncated_line")
     return {"path": str(relative(name)), "bytes": length, "sha256": digest.hexdigest(),
             "identity": before, "chunks": chunks}
 
@@ -225,18 +212,10 @@ def delete_owned_file(base, name, expected_sha):
     may_mark = False
     with directory_chain(base, path.parent), audio_cleanup._Guard(path, delete=True) as guard:
         before = identity(guard.fd)
-        digest = hashlib.sha256()
-        remaining = before["size"]
-        if remaining > 512 * 1024 * 1024:
-            raise MaterialError("material_capacity")
-        while remaining:
-            raw = os.read(guard.fd, min(CHUNK_BYTES, remaining))
-            if not raw:
-                raise MaterialError("material_changed")
-            remaining -= len(raw)
-            digest.update(raw)
-        if os.read(guard.fd, 1) or identity(guard.fd) != before or digest.hexdigest() != expected_sha:
-            raise MaterialError("material_changed")
+        _require(before["size"] <= 512 * 1024 * 1024, "material_capacity")
+        digest = record_io.exact_digest(lambda n: os.read(guard.fd, n), before["size"],
+                                        MaterialError("material_changed"), CHUNK_BYTES)
+        _require(identity(guard.fd) == before and digest == expected_sha, "material_changed")
         try:
             # TRUE may take effect and then raise before returning. Retain
             # cancellation responsibility until postmark identity is checked.
@@ -266,26 +245,22 @@ def delete_empty_directory(base, name, expected_scope, *, owner_sha=None):
     path = Path(base).joinpath(*relative(name).parts)
     with directory_chain(base, path):
         before = audio.data_scope(path)
-        if (before["dev"], before["ino"]) != (expected_scope["dev"], expected_scope["ino"]):
-            raise MaterialError("material_changed")
+        _require((before["dev"], before["ino"]) == (expected_scope["dev"], expected_scope["ino"]), "material_changed")
         with os.scandir(path) as entries:
             names = sorted(entry.name for entry in entries)
-        if names != ([".owner.json"] if owner_sha is not None else []):
-            raise MaterialError("material_unknown_artifact")
+        _require(names == ([".owner.json"] if owner_sha is not None else []), "material_unknown_artifact")
     # Listing while holding a share-zero directory DELETE handle conflicts
     # with Windows enumeration. Reopen the same identity exclusively only
     # after this guarded listing; SetDisposition still refuses nonempty dirs.
     with directory_chain(base, path.parent), audio_cleanup._Guard(path, directory=True, delete=True) as guard:
         info = os.fstat(guard.fd)
-        if (info.st_dev, info.st_ino) != (expected_scope["dev"], expected_scope["ino"]):
-            raise MaterialError("material_changed")
+        _require((info.st_dev, info.st_ino) == (expected_scope["dev"], expected_scope["ino"]), "material_changed")
         if owner_sha is not None:
             # The parent directory's DELETE handle is already pinned. Opening
             # another parent read guard would conflict with our own handle.
             with audio_cleanup._Guard(path / ".owner.json", delete=True) as owner:
                 before = identity(owner.fd)
-                if before["size"] > 65536:
-                    raise MaterialError("material_owner_unconfirmed")
+                _require(before["size"] <= 65536, "material_owner_unconfirmed")
                 raw = os.read(owner.fd, 65537)
                 if hashlib.sha256(raw).hexdigest() != owner_sha or identity(owner.fd) != before:
                     raise MaterialError("material_owner_unconfirmed")

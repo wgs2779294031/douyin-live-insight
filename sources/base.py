@@ -22,6 +22,7 @@ record，统一为以下 8 个字段）::
 from __future__ import annotations
 
 import abc
+import queue
 from typing import Any, Dict, Optional
 
 # platform 取值（本期枚举；未来接入官方源时在此扩充）
@@ -79,6 +80,21 @@ class SourceAdapter(abc.ABC):
     @abc.abstractmethod
     def msg_count(self) -> int:
         """本次运行累计接收消息数。"""
+
+
+def offer_record(record_queue, record):
+    """高峰时允许旁路丢弃本次投递，绝不阻塞采集。"""
+    if record_queue is not None:
+        try:
+            record_queue.put_nowait(record)
+        except queue.Full:
+            pass
+
+
+def write_record(storage, record_queue, record):
+    # 规则层旁路：落盘后推入队列供 analyzer 独立线程消费
+    storage.write(record)
+    offer_record(record_queue, record)
 
 
 def normalize_record(platform: str, record: Dict[str, Any],

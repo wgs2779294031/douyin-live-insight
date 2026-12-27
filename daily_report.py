@@ -38,16 +38,20 @@ from __future__ import annotations
 import argparse
 import collections
 import glob
-import hashlib
+import inspect
 import json
 import logging
 import os
 import re
 import time
+from bisect import bisect_left
 from datetime import datetime
+from itertools import chain
+from statistics import median_high
 from typing import Any, Dict, List, Optional, Tuple
 
 # 复用既有规则层口径（场次统计 + 高能时刻），避免两套算法漂移
+import report_utils
 from session_report import compute_session, discover_inputs
 from scripts.board_usage import aggregate_records, merge_usage_summaries, usage_text
 
@@ -153,19 +157,9 @@ _EMOJI_BRACKET_RE = re.compile(r"[\[【][^\]】]{1,8}[\]】]")
 
 # ================================================================ 基础工具
 def _load_jsonl(path: Optional[str]) -> List[Dict[str, Any]]:
-    out: List[Dict[str, Any]] = []
     if not path or not os.path.exists(path):
-        return out
-    with open(path, "r", encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                out.append(json.loads(line))
-            except json.JSONDecodeError:
-                continue
-    return out
+        return []
+    return report_utils.load_jsonl(path)
 
 
 def _load_json(path: Optional[str]) -> Optional[Dict[str, Any]]:
@@ -180,7 +174,7 @@ def _load_json(path: Optional[str]) -> Optional[Dict[str, Any]]:
 
 def mask_uid(uid: Any) -> str:
     """用户 ID 脱敏：sha256 前 12 位（稳定不可逆，与 summarize.py 口径一致）。"""
-    return hashlib.sha256(str(uid).encode("utf-8")).hexdigest()[:12]
+    return report_utils.mask_uid(uid)
 
 
 # ★ 平台占位/空 user_id（2026-10-01 实测）：抖音在部分房间下发「隐私化」用户，
@@ -215,17 +209,11 @@ def speaker_key_note(used_fallback: bool) -> str:
 
 
 def ts2clock(ts: Any) -> str:
-    try:
-        return datetime.fromtimestamp(float(ts)).strftime("%H:%M:%S")
-    except Exception:
-        return "—"
+    return report_utils.format_timestamp(ts, "%H:%M:%S", "—")
 
 
 def ts2min(ts: Any) -> str:
-    try:
-        return datetime.fromtimestamp(float(ts)).strftime("%H:%M")
-    except Exception:
-        return "—"
+    return report_utils.format_timestamp(ts, "%H:%M", "—")
 
 
 def _has_substance(text: str) -> bool:
@@ -318,13 +306,9 @@ def build_row(session: Dict[str, Any], events: List[Dict[str, Any]],
     """单场横向对比行（总览表一行）。口径全部来自落盘原值聚合。"""
     s = session.get("session") or {}
     tc = s.get("type_counts") or {}
-    danmaku = int(tc.get("danmaku", 0) or 0)
-    like = int(tc.get("like", 0) or 0)
-    gift = int(tc.get("gift", 0) or 0)
-    enter = int(tc.get("enter", 0) or 0)
-
-    follows = sum(1 for e in events if e.get("type") == "social" and int(e.get("action") or 0) == 1)
-    shares = sum(1 for e in events if e.get("type") == "social" and int(e.get("action") or 0) in (2, 3))
+    counts = {kind + "_total": int(tc.get(kind) or 0) for kind in ("danmaku", "like", "gift", "enter")}
+    actions = collections.Counter(int(e.get("action") or 0) for e in events if e.get("type") == "social")
+    follows, shares = actions[1], actions[2] + actions[3]
     lottery_n = sum(1 for e in events if e.get("type") in LOTTERY_EVENT_TYPES)
 
     pv_first = s.get("total_pv_first")
@@ -332,43 +316,29 @@ def build_row(session: Dict[str, Any], events: List[Dict[str, Any]],
     pv_delta = (int(pv_last) - int(pv_first)) if (isinstance(pv_first, int)
                                                   and isinstance(pv_last, int)) else None
 
-    interactions = danmaku + like + gift + follows + shares
-    if pv_delta and pv_delta > 0:
-        interaction_rate = round(interactions / pv_delta * 100, 2)
-    else:
-        interaction_rate = None
+    interactions = counts["danmaku_total"] + counts["like_total"] + counts["gift_total"] + follows + shares
+    interaction_rate = round(interactions / pv_delta * 100, 2) if pv_delta and pv_delta > 0 else None
 
-    return {
+    row = {
         "tag": tag,
         "anchor_name": (meta or {}).get("anchor_name") or tag,
         "title": (meta or {}).get("title") or "",
-        "duration_seconds": s.get("duration_seconds"),
-        "start_ts": s.get("start_ts"),
-        "end_ts": s.get("end_ts"),
-        "online_peak": s.get("online_peak"),
-        "online_peak_ts": s.get("online_peak_ts"),
+        **{k: s.get(k) for k in ("duration_seconds", "start_ts", "end_ts", "online_peak", "online_peak_ts")},
         "pv_first": pv_first,
         "pv_last": pv_last,
         "pv_delta": pv_delta,
-        "danmaku_total": danmaku,
-        "like_total": like,
-        "gift_total": gift,
-        "enter_total": enter,
+        **counts,
         "follow_total": follows,
         "share_total": shares,
         "interactions": interactions,
         "interaction_rate": interaction_rate,
         "lottery_count": lottery_n,
         "top_topic": topics[0] if topics else None,
-        # 次日涨跌对比所需的分母指标
-        "_cmp": {
-            "duration_seconds": s.get("duration_seconds"),
-            "online_peak": s.get("online_peak"),
-            "danmaku_total": danmaku,
-            "pv_delta": pv_delta,
-            "interaction_rate": interaction_rate,
-        },
     }
+    # 次日涨跌对比所需的分母指标
+    compare = ("duration_seconds", "online_peak", "danmaku_total", "pv_delta", "interaction_rate")
+    row["_cmp"] = {key: row[key] for key in compare}
+    return row
 
 
 # ================================================================ 模块 ② 单场概览
@@ -392,21 +362,21 @@ def build_overview(session: Dict[str, Any], meta: Optional[Dict[str, Any]]) -> D
 
 
 # ================================================================ 模块 ③ 高能时刻 TOP3
-def _cluster_texts(texts: List[str], max_reps: int = 2) -> Dict[str, Any]:
-    """把一窗弹幕聚成「几句话」：高频关键词 + 少量代表短句（不堆原文）。"""
-    counter = _tokens(texts)
-    keywords = [w for w, _ in counter.most_common(4)]
-    reps: List[str] = []
-    seen = set()
+def _examples(texts, low, high, limit):
+    examples = {}
     for t in texts:
         t = (t or "").strip()
-        if not (3 <= len(t) <= 28) or t in seen:
-            continue
-        seen.add(t)
-        reps.append(t)
-        if len(reps) >= max_reps:
-            break
-    return {"keywords": keywords, "examples": reps}
+        if low <= len(t) <= high:
+            examples[t] = None
+            if len(examples) >= limit:
+                break
+    return list(examples)
+
+
+def _cluster_texts(texts: List[str], max_reps: int = 2) -> Dict[str, Any]:
+    """把一窗弹幕聚成「几句话」：高频关键词 + 少量代表短句（不堆原文）。"""
+    keywords = [w for w, _ in _tokens(texts).most_common(4)]
+    return {"keywords": keywords, "examples": _examples(texts, 3, 28, max_reps)}
 
 
 def _highlight_intensity(h: Dict[str, Any]) -> float:
@@ -442,26 +412,20 @@ def analyze_topics(danmaku_texts: List[str], portrait: Optional[Dict[str, Any]] 
 
     两个来源都过滤问候语/口头禅（老师好 / 上午好 / 对对对 …），去重保序。
     """
-    topics: List[str] = []
-    seen = set()
+    def candidates():
+        if isinstance(portrait, dict):
+            yield from map(str, portrait.get("interest_topics") or ())
+        for word, _ in _tokens(danmaku_texts).most_common(n * 2):
+            yield word
 
-    def _push(x: str) -> None:
-        x = (x or "").strip()
-        if not x or x in seen or _is_greeting(x):
-            return
-        seen.add(x)
-        topics.append(x)
-
-    if isinstance(portrait, dict):
-        for t in (portrait.get("interest_topics") or []):
-            _push(str(t))
-            if len(topics) >= n:
-                return topics[:n]
-    for w, _ in _tokens(danmaku_texts).most_common(n * 2):
-        _push(w)
+    topics = {}
+    for candidate in candidates():
+        topic = (candidate or "").strip()
+        if topic and topic not in topics and not _is_greeting(topic):
+            topics[topic] = None
         if len(topics) >= n:
             break
-    return topics[:n]
+    return list(topics)[:n]
 
 
 def _classify_question(text: str) -> Optional[str]:
@@ -503,34 +467,27 @@ def analyze_questions(danmaku_texts: List[str],
                     "clusters": clusters, "unmatched": 0}
 
     # —— 路径 2：规则兜底
-    buckets: Dict[str, List[str]] = collections.defaultdict(list)
-    total_q = 0
+    counts = collections.Counter()
+    buckets = collections.defaultdict(collections.Counter)
     for t in danmaku_texts:
-        if not _is_question(t):
-            continue
-        total_q += 1
-        text = (t or "").strip()
-        cat = _classify_question(text) or "其他"
-        buckets[cat].append(text)
+        if _is_question(t):
+            text = t.strip()
+            cat = _classify_question(text) or "其他"
+            counts[cat] += 1
+            buckets[cat][text] += 1
 
     clusters = []
-    for name, items in sorted(buckets.items(), key=lambda kv: len(kv[1]), reverse=True):
-        seen = set()
+    for name, count in counts.most_common():
+        # 主题和例句都按频次降序，同频保留首次出现顺序，避免按长度让碎片句子抢占例证位。
         examples = []
-        # 例证取「出现次数最多」再取「最短」——最高频的那句最能代表这一类，
-        # 按长度升序会让「？」之类的碎片句子抢到例证位。
-        for t, _n in collections.Counter(items).most_common():
-            if t in seen:
-                continue
-            seen.add(t)
-            examples.append(t)
+        for text, _ in buckets[name].most_common():
+            examples.append(text)
             if len(examples) >= max_examples:
                 break
-        clusters.append({"category": name, "count": len(items), "examples": examples})
-    unmatched = buckets.get("其他", [])
-    return {"source": "规则推断（无画像）", "total_questions": total_q,
-            "clusters": clusters, "unmatched": len(unmatched),
-            "unmatched_unique": len(set(unmatched))}
+        clusters.append({"category": name, "count": count, "examples": examples})
+    return {"source": "规则推断（无画像）", "total_questions": sum(counts.values()),
+            "clusters": clusters, "unmatched": counts["其他"],
+            "unmatched_unique": len(buckets.get("其他", ()))}
 
 
 def analyze_sentiment(danmaku_texts: List[str],
@@ -560,16 +517,7 @@ def analyze_sentiment(danmaku_texts: List[str],
 
 def analyze_consumption(danmaku_texts: List[str]) -> Dict[str, Any]:
     hits = [t.strip() for t in danmaku_texts if any(w in t for w in CONSUME_WORDS)]
-    examples = []
-    seen = set()
-    for t in sorted(hits, key=lambda x: len(x)):
-        if t in seen or not (2 <= len(t) <= 30):
-            continue
-        seen.add(t)
-        examples.append(t)
-        if len(examples) >= 5:
-            break
-    return {"count": len(hits), "examples": examples}
+    return {"count": len(hits), "examples": _examples(sorted(hits, key=len), 2, 30, 5)}
 
 
 # ================================================================ 模块 ⑤ 运营动作时间线
@@ -591,11 +539,9 @@ def analyze_ops_timeline(events: List[Dict[str, Any]], danmaku: List[Dict[str, A
         cond = e.get("conditions")
         if isinstance(cond, dict) and cond:
             item["conditions"] = cond
-        for k_src, k_dst in (("participants", "participants"),
-                             ("winner_count", "winner_count"),
-                             ("winners", "winners"), ("candidate_num", "candidate_num")):
-            if e.get(k_src) not in (None, "", []):
-                item[k_dst] = e.get(k_src)
+        for key in ("participants", "winner_count", "winners", "candidate_num"):
+            if e.get(key) not in (None, "", []):
+                item[key] = e[key]
         lottery.append(item)
     lottery_source = "结构化事件(WSS)" if lottery else None
     if not lottery:
@@ -641,43 +587,24 @@ def _detect_cold_windows(danmaku: List[Dict[str, Any]], bucket_s: int = 60,
                          ratio: float = 0.3, min_len_s: int = 120,
                          max_out: int = 5) -> List[Dict[str, Any]]:
     ts_list = sorted(int(d.get("ts")) for d in danmaku if d.get("ts"))
-    if not ts_list:
-        return []
-    t0 = (ts_list[0] // bucket_s) * bucket_s
-    buckets: collections.Counter = collections.Counter()
-    for ts in ts_list:
-        buckets[((ts - t0) // bucket_s) * bucket_s + t0] += 1
+    buckets = report_utils.time_buckets(ts_list, bucket_s)
     if not buckets:
         return []
-    counts = sorted(buckets.values())
-    baseline = counts[len(counts) // 2]  # 中位数
-    threshold = max(1.0, baseline * ratio)
+    threshold = max(1.0, median_high(buckets.values()) * ratio)
 
     # 只考察场次覆盖的连续桶（无弹幕的桶 = 0 条，也要算进冷场）
-    start, end = min(buckets), max(buckets)
-    windows = []
-    run_start = None
-    b = start
-    while b <= end:
-        cold = buckets.get(b, 0) <= threshold
-        if cold and run_start is None:
-            run_start = b
-        elif not cold and run_start is not None:
-            if b - run_start >= min_len_s:
-                windows.append((run_start, b))
-            run_start = None
-        b += bucket_s
-    if run_start is not None and (end + bucket_s) - run_start >= min_len_s:
-        windows.append((run_start, end + bucket_s))
-
-    out = []
-    for ws, we in windows:
-        seg = [x for x in ts_list if ws <= x < we]
+    # 非冷场桶把整场切成若干段，跳过长空档时仍保留全部空桶时长。
+    boundaries = (ts for ts, count in buckets.items() if count > threshold)
+    out, start = [], min(buckets)
+    for we in chain(boundaries, (max(buckets) + bucket_s,)):
+        ws, start = start, we + bucket_s
+        if we <= ws or we - ws < min_len_s:
+            continue
         out.append({
             "start": ts2clock(ws),
             "end": ts2clock(we - 1),
             "duration_min": round((we - ws) / 60, 1),
-            "danmaku_count": len(seg),
+            "danmaku_count": bisect_left(ts_list, we) - bisect_left(ts_list, ws),
         })
         if len(out) >= max_out:
             break
@@ -685,12 +612,16 @@ def _detect_cold_windows(danmaku: List[Dict[str, Any]], bucket_s: int = 60,
 
 
 # ================================================================ 模块 ⑥ 观众画像
-def analyze_audience(danmaku: List[Dict[str, Any]], top_speakers: int = 5) -> Dict[str, Any]:
-    """活跃分层 + 高频发言观众 + 身份标签（推断不出**不硬编**）。"""
-    per_user: Dict[str, int] = collections.Counter()
+_TOP_SPEAKERS = 5
+_SUSPECT_SHARE = 0.6
+_SUSPECT_TOTAL = 4
+
+
+def _speaker_stats(danmaku):
+    per_user = collections.Counter()
     uname_map: Dict[str, str] = {}
     texts = []
-    fb_hits = 0
+    used_fallback = False
     for d in danmaku:
         if d.get("type") != "danmaku":
             continue
@@ -700,19 +631,22 @@ def analyze_audience(danmaku: List[Dict[str, Any]], top_speakers: int = 5) -> Di
             per_user[key] += 1
             if uname:
                 uname_map[key] = uname
-            if fb:
-                fb_hits += 1
+            used_fallback |= fb
         if text:
             texts.append(text)
+    return per_user, uname_map, used_fallback, texts
 
-    levels = {"high": [], "mid": [], "low": []}
-    for key, n in per_user.items():
-        if n >= 3:
-            levels["high"].append(key)
-        elif n == 2:
-            levels["mid"].append(key)
-        else:
-            levels["low"].append(key)
+
+def analyze_audience(danmaku: List[Dict[str, Any]], top_speakers: int = _TOP_SPEAKERS) -> Dict[str, Any]:
+    """活跃分层 + 高频发言观众 + 身份标签（推断不出**不硬编**）。"""
+    return _audience(_speaker_stats(danmaku), top_speakers)
+
+
+def _audience(stats, top_speakers=_TOP_SPEAKERS):
+    per_user, uname_map, used_fallback, texts = stats
+    layers = {"high": 0, "mid": 0, "low": 0}
+    for n in per_user.values():
+        layers["high" if n >= 3 else "mid" if n == 2 else "low"] += 1
 
     speakers = []
     for key, n in per_user.most_common(top_speakers):
@@ -732,10 +666,9 @@ def analyze_audience(danmaku: List[Dict[str, Any]], top_speakers: int = 5) -> Di
 
     return {
         "speaker_count": len(per_user),
-        "danmaku_speakers": sum(1 for n in per_user.values()),
-        "speaker_key_source": speaker_key_note(fb_hits > 0),
-        "layers": {"high": len(levels["high"]), "mid": len(levels["mid"]),
-                   "low": len(levels["low"])},
+        "danmaku_speakers": len(per_user),
+        "speaker_key_source": speaker_key_note(used_fallback),
+        "layers": layers,
         "top_speakers": speakers,
         "identities": identities[:6],
         "identity_note": "" if identities else "未能从弹幕推断身份标签（保持原值，不硬编）",
@@ -743,30 +676,20 @@ def analyze_audience(danmaku: List[Dict[str, Any]], top_speakers: int = 5) -> Di
 
 
 def analyze_concentration(danmaku: List[Dict[str, Any]],
-                          suspect_share: float = 0.6,
-                          suspect_total: int = 4) -> Dict[str, Any]:
+                          suspect_share: float = _SUSPECT_SHARE,
+                          suspect_total: int = _SUSPECT_TOTAL) -> Dict[str, Any]:
     """互动集中度 / 疑似自己人撑场。
 
     判据（可调）：高集中 = 单场弹幕 >= suspect_total 且（发言人 <=2 或 头名占比 >= suspect_share）。
     典型：整场弹幕全出自 1 人 → 极高集中，判「疑似自己人撑场」。
     """
-    per_user: collections.Counter = collections.Counter()
-    uname_map: Dict[str, str] = {}
-    fb_hits = 0
-    for d in danmaku:
-        if d.get("type") != "danmaku":
-            continue
-        key, uname, fb = resolve_speaker(d)
-        if not key:
-            continue
-        per_user[key] += 1
-        if uname:
-            uname_map[key] = uname
-        if fb:
-            fb_hits += 1
+    return _concentration(_speaker_stats(danmaku), suspect_share, suspect_total)
+
+
+def _concentration(stats, suspect_share=_SUSPECT_SHARE, suspect_total=_SUSPECT_TOTAL):
+    per_user, uname_map, used_fallback, _ = stats
     total = sum(per_user.values())
     speakers = len(per_user)
-    used_fallback = fb_hits > 0
     if total == 0:
         return {"total_danmaku": 0, "speakers": 0, "top_share": None,
                 "level": "—", "top_uname": "", "warning": "",
@@ -838,16 +761,16 @@ class LlmSummarizer:
         self._records.clear()
         text = None
         try:
-            # 普通 client（含测试替身）支持每次调用回调
-            text = self.client.chat(self.SYSTEM, user, on_metrics=self._on_metrics,
-                                    purpose="review")
-        except TypeError:
-            # LLMRouter 不接受 on_metrics —— 用量经构造时注入的 _on_metrics 捕获；
-            # purpose="review" 让闸门可以「只关实时、留复盘」（2026-10-25）
-            try:
-                text = self.client.chat(self.SYSTEM, user, purpose="review")
-            except Exception:  # noqa: BLE001
-                base["error"] = "模型请求未完成，用量覆盖可能不完整"
+            # Router 用构造时回调，保留 review 闸门；普通 client 支持每次调用回调。
+            # 先检查签名，客户端内部的 TypeError 可能发生在计费之后，不能重发。
+            chat = self.client.chat
+            params = inspect.signature(chat).parameters
+            options = {"purpose": "review", "on_metrics": self._on_metrics}
+            if not any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+                options = {k: v for k, v in options.items() if k in params}
+            if not options:
+                raise TypeError("客户端不支持复盘用途或用量回调")
+            text = chat(self.SYSTEM, user, **options)
         except Exception:  # noqa: BLE001
             base["error"] = "模型请求未完成，用量覆盖可能不完整"
 
@@ -862,7 +785,7 @@ class LlmSummarizer:
         if records:
             base["provider"] = records[-1].get("provider", "")
             base["model"] = records[-1].get("model", "")
-            base["ok"] = bool(records[-1].get("success"))
+            base["ok"] = not base["error"] and bool(records[-1].get("success"))
         if text:
             base["ok"] = True
             base["lines"] = _parse_conclusion(text, self.max_lines)
@@ -936,25 +859,15 @@ def discover_bundles(data_dir: str, date: str, platform: str = "douyin",
     """发现当天的所有主播场次。优先按 session_*.json，其次按 danmu 文件。"""
     found: Dict[str, Dict[str, Any]] = {}
 
-    def _ensure(tag: str) -> Dict[str, Any]:
-        return found.setdefault(tag, {"tag": tag})
-
     # 1) stats 文件是「一场必有」的锚点
-    for fp in sorted(glob.glob(os.path.join(data_dir, f"stats_{platform}_*_{date}.jsonl"))):
-        tag = _tag_from_filename(os.path.basename(fp), f"stats_{platform}_",
-                                 f"_{date}.jsonl")
-        if not tag:
-            continue
-        b = _ensure(tag)
-        b["stats_path"] = fp
-
     # 2) 补齐其余文件
-    for fp in sorted(glob.glob(os.path.join(data_dir, f"danmu_{platform}_*_{date}.jsonl"))):
-        tag = _tag_from_filename(os.path.basename(fp), f"danmu_{platform}_",
-                                 f"_{date}.jsonl")
-        if not tag:
-            continue
-        _ensure(tag)["danmu_path"] = fp
+    suffix = f"_{date}.jsonl"
+    for kind in ("stats", "danmu"):
+        prefix = f"{kind}_{platform}_"
+        for fp in sorted(glob.glob(os.path.join(data_dir, prefix + "*" + suffix))):
+            tag = _tag_from_filename(os.path.basename(fp), prefix, suffix)
+            if tag:
+                found.setdefault(tag, {"tag": tag})[kind + "_path"] = fp
 
     for tag, b in found.items():
         stats, danmu = discover_inputs(data_dir, platform, tag, date)
@@ -1002,7 +915,8 @@ def build_session_section(bundle: Dict[str, Any], llm: LlmSummarizer,
     row = build_row(session, events, meta, tag, topics)
     overview = build_overview(session, meta)
     overview["pv_delta"] = row["pv_delta"]
-    conc = analyze_concentration(danmaku)
+    speakers = _speaker_stats(danmaku)
+    conc = _concentration(speakers)
     row["concentration_level"] = conc["level"]
     row["concentration_warning"] = conc["warning"]
 
@@ -1016,7 +930,7 @@ def build_session_section(bundle: Dict[str, Any], llm: LlmSummarizer,
         "sentiment": analyze_sentiment(danmaku_texts, portrait),
         "consumption": analyze_consumption(danmaku_texts),
         "ops": analyze_ops_timeline(events, danmaku, session),
-        "audience": analyze_audience(danmaku),
+        "audience": _audience(speakers),
         "concentration": conc,
         "portrait_source": portrait_note or ("画像(LLM)" if portrait else "无画像（话题/提问/情感走规则）"),
         "data_flags": _data_flags(bundle, danmu_records, events, session),
@@ -1057,8 +971,6 @@ def _data_flags(bundle: Dict[str, Any], danmu: List[Dict[str, Any]],
 # ================================================================ 渲染
 def render_overview_md(rows: List[Dict[str, Any]], date: str,
                        prev: Optional[Dict[str, Any]], llm_total: Dict[str, Any]) -> str:
-    order = ["tag", "anchor_name", "duration_min", "online_peak", "pv_delta",
-             "danmaku_total", "interaction_rate", "lottery_count", "top_topic"]
     header = ["主播", "时长(分)", "峰值在线", "本场PV增量", "弹幕量",
               "互动率", "福袋", "集中度", "最火话题"]
     lines = [f"# 竞品监控日报 · 总览（{date}）", ""]
@@ -1076,9 +988,8 @@ def render_overview_md(rows: List[Dict[str, Any]], date: str,
         cells = [
             r["anchor_name"],
             _fmt_num(dur_min),
-            _fmt_num(r["online_peak"]) + _arrow(r["online_peak"], pr.get("online_peak")),
-            _fmt_num(r["pv_delta"]) + _arrow(r["pv_delta"], pr.get("pv_delta")),
-            _fmt_num(r["danmaku_total"]) + _arrow(r["danmaku_total"], pr.get("danmaku_total")),
+            *(_fmt_num(r[key]) + _arrow(r[key], pr.get(key))
+              for key in ("online_peak", "pv_delta", "danmaku_total")),
             (f"{r['interaction_rate']}%" if r["interaction_rate"] is not None else "—")
             + _arrow(cmp_.get("interaction_rate"), pr.get("interaction_rate")),
             _fmt_num(r["lottery_count"]),
@@ -1250,15 +1161,9 @@ def render_session_md(section: Dict[str, Any]) -> str:
     # 数据边界
     flags = section["data_flags"]
     L.append("## 数据边界")
-    miss = []
-    if not flags["has_meta"]:
-        miss.append("房间元数据")
-    if not flags["has_session"]:
-        miss.append("session 预计算结果（已现算）")
-    if not flags["has_danmu"]:
-        miss.append("弹幕文件")
-    if not flags["has_events"]:
-        miss.append("运营事件文件")
+    sources = {"has_meta": "房间元数据", "has_session": "session 预计算结果（已现算）",
+               "has_danmu": "弹幕文件", "has_events": "运营事件文件"}
+    miss = [label for field, label in sources.items() if not flags[field]]
     L.append("- 缺失：" + ("、".join(miss) if miss else "无"))
     L.append(f"- 说明：{flags['note']}；「—」= 无数据，不等同于 0。")
     L.append("")
@@ -1269,12 +1174,15 @@ def render_combined_md(date: str, rows: List[Dict[str, Any]],
                        sections: List[Dict[str, Any]],
                        prev: Optional[Dict[str, Any]],
                        llm_total: Dict[str, Any]) -> str:
-    parts = [render_overview_md(rows, date, prev, llm_total)]
-    parts.append("\n---\n")
-    parts.append(f"# 分场明细（共 {len(sections)} 个主播）\n")
-    for sec in sections:
-        parts.append(render_session_md(sec))
-        parts.append("\n---\n")
+    overview = render_overview_md(rows, date, prev, llm_total)
+    return _combine_md(overview, [render_session_md(sec) for sec in sections])
+
+
+def _combine_md(overview, rendered):
+    separator = "\n---\n"
+    parts = [overview, separator, f"# 分场明细（共 {len(rendered)} 个主播）\n"]
+    for text in rendered:
+        parts.extend((text, separator))
     return "\n".join(parts)
 
 
@@ -1298,28 +1206,25 @@ def write_reports(data_dir: str, date: str, sections: List[Dict[str, Any]],
         "usage": report_usage,
     }
 
-    combined = render_combined_md(date, rows, sections, prev, llm_total)
-    combined_path = os.path.join(out_dir, f"竞品监控日报_{date}.md")
-    with open(combined_path, "w", encoding="utf-8") as f:
-        f.write(combined)
+    def write_md(name, content):
+        path = os.path.join(out_dir, name)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(content)
+        return path
 
-    per_paths = []
-    for sec in sections:
-        p = os.path.join(out_dir, f"{_safe_tag(sec['tag'])}_分场_{date}.md")
-        with open(p, "w", encoding="utf-8") as f:
-            f.write(render_session_md(sec))
-        per_paths.append(p)
+    overview = render_overview_md(rows, date, prev, llm_total)
+    rendered = [render_session_md(sec) for sec in sections]
+    combined_path = write_md(f"竞品监控日报_{date}.md", _combine_md(overview, rendered))
+    per_paths = [write_md(f"{_safe_tag(sec['tag'])}_分场_{date}.md", text)
+                 for sec, text in zip(sections, rendered)]
 
     rows_idx: Dict[str, Dict[str, Any]] = {}
     for s in sections:
         r = s["row"]
         rows_idx[r["tag"]] = {
             **r.get("_cmp", {}),
-            "anchor_name": r.get("anchor_name"),
-            "top_topic": r.get("top_topic"),
-            "interaction_rate": r.get("interaction_rate"),
-            "lottery_count": r.get("lottery_count"),
-            "concentration_level": r.get("concentration_level"),
+            **{key: r.get(key) for key in ("anchor_name", "top_topic", "interaction_rate",
+                                           "lottery_count", "concentration_level")},
             "concentration_warning": bool(r.get("concentration_warning")),
             "portrait_source": s.get("portrait_source"),
             "questions_source": (s.get("questions") or {}).get("source"),
@@ -1390,10 +1295,7 @@ def load_portrait_for(bundle: Dict[str, Any], date: str, platform: str = "douyin
     tag = bundle["tag"]
     meta = _load_json(bundle.get("meta_path"))
     room_id = (meta or {}).get("web_rid")
-    dirs: List[str] = []
-    for d in [portrait_dir] + list(search_dirs or []):
-        if d and d not in dirs:
-            dirs.append(d)
+    dirs = dict.fromkeys(d for d in [portrait_dir, *(search_dirs or [])] if d)
 
     for d in dirs:                                   # ① 按房间独立文件
         p = os.path.join(d, f"portrait_{tag}_{date}.jsonl")

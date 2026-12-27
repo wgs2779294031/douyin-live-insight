@@ -461,10 +461,11 @@ def test_request_budget_and_native_time_are_part_of_whole_deadline(service, monk
     def delayed(pid):
         time.sleep(.1)
         return bridge.process_identity(pid)
-    start = time.monotonic()
+    # On Windows through CPython 3.12 monotonic() can round 100 ms to 94 ms.
+    start = time.perf_counter()
     result = new_bridge(service, identity_reader=delayed).health()
     assert result["runtime"]["code"] == "deadline_exceeded" and not service.requests
-    assert time.monotonic() - start >= .1  # Native call cannot be hard preempted.
+    assert time.perf_counter() - start >= .1  # Native call cannot be hard preempted.
 
 
 def test_real_publisher_retry_succeeds_after_short_read_before_http(service, monkeypatch):

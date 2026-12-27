@@ -84,12 +84,12 @@
     },
     {
       "path": "analyzer.py",
-      "bytes": 48225,
-      "sha256": "aa8f6e70533fa89c7cf5c66e78cd10ec0bbe1a255dde377efb1f00942a9c66cc",
+      "bytes": 46696,
+      "sha256": "4de80876ea8896add51f43cba160f2174671ec8a7ba08127da97c9b147a575dd",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "aa8f6e70533fa89c7cf5c66e78cd10ec0bbe1a255dde377efb1f00942a9c66cc",
-      "modification_status": "unchanged"
+      "modification_status": "modified_for_public_refactor"
     },
     {
       "path": "anchor_profiles.example/default.json",
@@ -129,8 +129,8 @@
     },
     {
       "path": "baseline/customer-program-files.json",
-      "bytes": 28006,
-      "sha256": "9585c6d54095da21565f542d66d02d1aa395f80a5f8456d4897702d5ae124ad8",
+      "bytes": 28627,
+      "sha256": "fbfb3061d2966a7e26d4ffd579b65c1f9033c0a4a1ea3c5f77053a1f3c0e6fce",
       "origin": "public_document_or_packaging_or_regenerated_manifest"
     },
     {
@@ -171,8 +171,8 @@
     },
     {
       "path": "baseline/release-scope.json",
-      "bytes": 16336,
-      "sha256": "590ac8cc6ccd1756ac928ca56107a82d33dc47de67132a8aa43294eeaed99f13",
+      "bytes": 16535,
+      "sha256": "24254568ba7cec10419208888dd812072537bbde03f30114907f96d450bbe208",
       "origin": "public_document_or_packaging_or_regenerated_manifest"
     },
     {
@@ -192,12 +192,12 @@
     },
     {
       "path": "client.py",
-      "bytes": 23157,
-      "sha256": "800c42f27648a46ac26b9aadbdd1b0d0a344420705934164c9175d2a532b82b2",
+      "bytes": 23227,
+      "sha256": "db720f06e8f3f05a23d216ba0876e7380844a01bfbc4ff65f27efd6fc121f023",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "800c42f27648a46ac26b9aadbdd1b0d0a344420705934164c9175d2a532b82b2",
-      "modification_status": "unchanged"
+      "modification_status": "modified_for_public_refactor"
     },
     {
       "path": "config.example.json",
@@ -210,12 +210,12 @@
     },
     {
       "path": "config.py",
-      "bytes": 12998,
-      "sha256": "58ccfe411ac575a0d3094f5e38aeef58e3e302fc0bbb7845230aa1218eb54d4e",
+      "bytes": 12680,
+      "sha256": "6206e087e2a12fa346c29e9faec257f1334e1c6966fc44458200c0abae05a213",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "58ccfe411ac575a0d3094f5e38aeef58e3e302fc0bbb7845230aa1218eb54d4e",
-      "modification_status": "unchanged"
+      "modification_status": "modified_for_public_refactor"
     },
     {
       "path": "CONTRIBUTING.md",
@@ -225,12 +225,12 @@
     },
     {
       "path": "daily_report.py",
-      "bytes": 68012,
-      "sha256": "b0742e8b24fb1889ffd65389dde739fe796dd7cba070ffb36e70b2c9663c2a43",
+      "bytes": 65459,
+      "sha256": "3fc52d9be3afb60d71a2d5a039da21985b662e3234443cd4661e20664b20951e",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "b0742e8b24fb1889ffd65389dde739fe796dd7cba070ffb36e70b2c9663c2a43",
-      "modification_status": "unchanged"
+      "modification_status": "modified_for_public_refactor"
     },
     {
       "path": "dependency-licenses/ctranslate2-4.9.0/LICENSE",
@@ -558,21 +558,21 @@
     },
     {
       "path": "feishu_sink.py",
-      "bytes": 41834,
-      "sha256": "9e7596d11febb986eb1f5c7bce73b8c31439247cd1e3d102b3c5819349ec7e25",
+      "bytes": 40483,
+      "sha256": "c2fd72ee36c917eebdefdb568f9b547f0a716d1433484b126bccd2fdb4e0d1c0",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "9e7596d11febb986eb1f5c7bce73b8c31439247cd1e3d102b3c5819349ec7e25",
-      "modification_status": "unchanged"
+      "modification_status": "modified_for_public_refactor"
     },
     {
       "path": "file_lock.py",
-      "bytes": 5929,
-      "sha256": "ea7fbf30ce3f7c2a962415adf33b9838024504d969ea83186cf30ff47e045b96",
+      "bytes": 7818,
+      "sha256": "4f86a088980638779d30eb65bfe18f27a1cc859f9760dce8972bef345366ebbf",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "ea7fbf30ce3f7c2a962415adf33b9838024504d969ea83186cf30ff47e045b96",
-      "modification_status": "unchanged"
+      "modification_status": "modified_for_public_refactor"
     },
     {
       "path": "launcher/CustomerLauncher.cs",
@@ -591,48 +591,48 @@
     },
     {
       "path": "llm_client.py",
-      "bytes": 77819,
-      "sha256": "4983d3a1adc5574654ce976d28385a60e974b490da5bae3f36fc3c6963b4633e",
+      "bytes": 71460,
+      "sha256": "a4b0606639c7a3356769751a2738f9771317ab0fcec1c1f56d465309e950f955",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "4983d3a1adc5574654ce976d28385a60e974b490da5bae3f36fc3c6963b4633e",
-      "modification_status": "unchanged"
+      "modification_status": "modified_for_public_refactor"
     },
     {
       "path": "llm_pricing.py",
-      "bytes": 9739,
-      "sha256": "0d5fc91b05ebd37bfb8aa4b22f9abf882b9bd174c4c5ecbb7f8777d5b82ef2d2",
+      "bytes": 8590,
+      "sha256": "bef0710cd1776540293cc222a7fbffc7c6bc64a79d68003a7923ec4580aed06f",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "0d5fc91b05ebd37bfb8aa4b22f9abf882b9bd174c4c5ecbb7f8777d5b82ef2d2",
-      "modification_status": "unchanged"
+      "modification_status": "modified_for_public_refactor"
     },
     {
       "path": "llm_service.py",
-      "bytes": 81433,
-      "sha256": "3485c58fc71a8c14d95bd60fcccd5aa0ae1a1e78c2a5e4eefe27b84d85b51034",
+      "bytes": 76629,
+      "sha256": "db8bd1e576111be1d0b75f1ab96fe53084d8a3451000039b4a31ec72b2f41dee",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "3485c58fc71a8c14d95bd60fcccd5aa0ae1a1e78c2a5e4eefe27b84d85b51034",
-      "modification_status": "unchanged"
+      "modification_status": "modified_for_public_refactor"
     },
     {
       "path": "main.py",
-      "bytes": 14166,
-      "sha256": "5dd059381db1bcc7781e4c97f0c258adbda41e7b1017d5b37c88e42b6a6340af",
+      "bytes": 14143,
+      "sha256": "13af64fe0adc15eedc9996826be6d69b70226e92d118c7f5fb63260813fa78b1",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "5dd059381db1bcc7781e4c97f0c258adbda41e7b1017d5b37c88e42b6a6340af",
-      "modification_status": "unchanged"
+      "modification_status": "modified_for_public_refactor"
     },
     {
       "path": "monitor.py",
-      "bytes": 12054,
-      "sha256": "d5985b9ebefd9cc06da932f853ed6696438236591bd22b22b36e41232480fbf0",
+      "bytes": 10526,
+      "sha256": "fb045cddf4f97e972f8f83d220426c9c53ccc2b8e8301a29d1773d266ee9d8c0",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "d5985b9ebefd9cc06da932f853ed6696438236591bd22b22b36e41232480fbf0",
-      "modification_status": "unchanged"
+      "modification_status": "modified_for_public_refactor"
     },
     {
       "path": "packaging/.gitignore",
@@ -642,26 +642,26 @@
     },
     {
       "path": "packaging/build_desktop_client.py",
-      "bytes": 7832,
-      "sha256": "9025779810b6719206ef94fc5104c60c7b76a318f15049ccf8bdf6f505a5d786",
+      "bytes": 7505,
+      "sha256": "cb4a6af346dc2cc9d914a7c796c54f8a0452a6ef89984a4c252ed8ddc6589e37",
       "origin": "public_document_or_packaging_or_regenerated_manifest"
     },
     {
       "path": "packaging/bundle_inputs.py",
-      "bytes": 11398,
-      "sha256": "5bc9250132ab2bc1e706a87192ea4c6645b26298112df6741756134dfff627f9",
+      "bytes": 11729,
+      "sha256": "c5e806c912b80fad6abeacf8434a15ea23901e7d8be8c5d3bc6278d2a47b8d06",
       "origin": "public_document_or_packaging_or_regenerated_manifest"
     },
     {
       "path": "packaging/desktop-client/ClientBackend.cs",
-      "bytes": 27035,
-      "sha256": "58d82bd09658a5439316c2e5354f7283c7a2f2fd17c142e174be9c4f865673eb",
+      "bytes": 26959,
+      "sha256": "f107427f88fa24e8f42086fae596677a99a145b1e534eca0bf5666d97838f985",
       "origin": "public_document_or_packaging_or_regenerated_manifest"
     },
     {
       "path": "packaging/desktop-client/DesktopClient.cs",
-      "bytes": 16013,
-      "sha256": "460df9679c539f10a87dc648c7100cd41fb7b9e231e3b9dfbce076a00a0d2c43",
+      "bytes": 15136,
+      "sha256": "c767fd6cdbf4f7f2bb779ec58af1d06e52961eea3849f08c3ae4a837e4be1eec",
       "origin": "public_document_or_packaging_or_regenerated_manifest"
     },
     {
@@ -678,8 +678,8 @@
     },
     {
       "path": "packaging/package_with_guide.py",
-      "bytes": 7960,
-      "sha256": "16e62dd97d4d0b3603145f76b12ddd6487c6578c2302ee5dff1e4623ada26924",
+      "bytes": 6977,
+      "sha256": "ee94ebb1fbc3810d500a3b1204beee2b898823b14d0aa10dd590b1a0b8e8f2a0",
       "origin": "public_document_or_packaging_or_regenerated_manifest"
     },
     {
@@ -696,12 +696,12 @@
     },
     {
       "path": "parser.py",
-      "bytes": 25807,
-      "sha256": "0f13122c63e413cdb401a6ac142384be15034ef77042fbcb678d066c11ff1904",
+      "bytes": 14935,
+      "sha256": "2337ec74d674d65e67a1404c88599eef11c547d46fb26256dc257adf739b05f7",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "0f13122c63e413cdb401a6ac142384be15034ef77042fbcb678d066c11ff1904",
-      "modification_status": "unchanged"
+      "modification_status": "modified_for_public_refactor"
     },
     {
       "path": "products.example.json",
@@ -755,6 +755,12 @@
       "origin": "public_document_or_packaging_or_regenerated_manifest"
     },
     {
+      "path": "report_utils.py",
+      "origin": "public_refactor",
+      "bytes": 1530,
+      "sha256": "360ef73e60807e5ace66e2a40eb959bfb56d342aed25eba5d1ee36b4e4b893a3"
+    },
+    {
       "path": "requirements-mcp.txt",
       "bytes": 89,
       "sha256": "8655af395bccec4ba3b26e7daa9837f290543956e86d055582bdc62d135df735",
@@ -774,12 +780,12 @@
     },
     {
       "path": "room_runtime.py",
-      "bytes": 38509,
-      "sha256": "3758e7bd43d0f8dc8cfcaf932a58d5fb0ea0559df6dd12aae17a1afe05fd928c",
+      "bytes": 35367,
+      "sha256": "32ec411015e5498b425810134f692a1951df986cfeb440ba1359ee2d7c4086fd",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "3758e7bd43d0f8dc8cfcaf932a58d5fb0ea0559df6dd12aae17a1afe05fd928c",
-      "modification_status": "unchanged"
+      "modification_status": "modified_for_public_refactor"
     },
     {
       "path": "runtime-bootstrap/sitecustomize.py",
@@ -792,45 +798,45 @@
     },
     {
       "path": "scripts/anchor_manager.py",
-      "bytes": 34533,
-      "sha256": "a6f505b7239249a038b20ccda9434f03db06e4d69633494739cfc0d5028709ef",
+      "bytes": 32403,
+      "sha256": "800d6be84d7512013c6893cc98053b21fd74e2bfb28c9bebe82ee0a9fc47eac3",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "ac282823ca26a5464da17312eba94893f720fce841ced70d6b87306ca0d4feac",
-      "modification_status": "modified_for_public_candidate"
+      "modification_status": "modified_for_public_refactor"
     },
     {
       "path": "scripts/anchor_roster.py",
-      "bytes": 10483,
-      "sha256": "c015454d3ecab9067f759ae60f1d527a3f9462bcdfa594af1044a3646df018d7",
+      "bytes": 10023,
+      "sha256": "ba59d7a4e9186aa560ef85dce746b792c085c3ff2d57a2b4b6aa05409855244a",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "c015454d3ecab9067f759ae60f1d527a3f9462bcdfa594af1044a3646df018d7",
-      "modification_status": "unchanged"
+      "modification_status": "modified_for_public_refactor"
     },
     {
       "path": "scripts/asr_capacity.py",
       "origin": "public_beta3_parallel_asr",
-      "bytes": 6640,
-      "sha256": "099f3b8c5ff7a592b5562f1c34c568cdeabab9075bd73b4e24eaf7cb7898ed29"
+      "bytes": 6598,
+      "sha256": "aac86ea95b83088795979e466218729971f65f2701e662752a85613aafbf9eb0"
     },
     {
       "path": "scripts/asr_protocol.py",
-      "bytes": 11873,
-      "sha256": "8c33be8693542ff3e405359f144796a4a5d4987c807634765f99dd01780f247e",
+      "bytes": 10288,
+      "sha256": "a09b52d61f7a5b3f2d977ec1d6edf470da41878434ceaec9f7a8fa32c4d7f8f3",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "8c33be8693542ff3e405359f144796a4a5d4987c807634765f99dd01780f247e",
-      "modification_status": "unchanged"
+      "modification_status": "modified_for_public_refactor"
     },
     {
       "path": "scripts/asr_sweep.py",
-      "bytes": 56186,
-      "sha256": "f2a49b5ab1c73e859164e07e61796f55fd176f11a4137c4878fe4c7af0257998",
+      "bytes": 55355,
+      "sha256": "fa07d8faa3479ef0729601260868ce76677f744774d7b065f90451dbb9bb65c2",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "c78df44ce43219fb2f8fc458ed8ca8890e2063345c65869575aee759723716cf",
-      "modification_status": "modified_for_public_beta3"
+      "modification_status": "modified_for_public_refactor"
     },
     {
       "path": "scripts/asr_worker.py",
@@ -843,75 +849,75 @@
     },
     {
       "path": "scripts/assist_board.html",
-      "bytes": 15217,
-      "sha256": "fc47ef57c7b768ded07f5f5dbfa6466279caa0c456f31b7b350cf15140d53e1e",
+      "bytes": 15036,
+      "sha256": "97ac25982199679d7df26320dc2465d09b549f10ec572fd4c5f00ccd73d14917",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "fc47ef57c7b768ded07f5f5dbfa6466279caa0c456f31b7b350cf15140d53e1e",
-      "modification_status": "unchanged"
+      "modification_status": "modified_for_public_refactor"
     },
     {
       "path": "scripts/assist_board_server.py",
-      "bytes": 66324,
-      "sha256": "08419f615ce34d1e2d058540eae14396379c792e239f572edce061d04fc3a99c",
+      "bytes": 61597,
+      "sha256": "2729241f194446735bc9357a1a6bee36f3efc4b0c4708516ef697fc24b2b44d3",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "08419f615ce34d1e2d058540eae14396379c792e239f572edce061d04fc3a99c",
-      "modification_status": "unchanged"
+      "modification_status": "modified_for_public_refactor"
     },
     {
       "path": "scripts/audio_cleanup.py",
-      "bytes": 17890,
-      "sha256": "922c16f88954c9ffcdfffc8f2bdf73b8afa94bba823ea62009e408da350f0899",
+      "bytes": 17133,
+      "sha256": "8fe66d7b4de157403bb80e2dabbf877d935904bd267922be8ee78f43db0ff133",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "922c16f88954c9ffcdfffc8f2bdf73b8afa94bba823ea62009e408da350f0899",
-      "modification_status": "unchanged"
+      "modification_status": "modified_for_public_refactor"
     },
     {
       "path": "scripts/audio_segments.py",
-      "bytes": 13329,
-      "sha256": "23db8a2a7f4b1c5ad96f42d41ff47a084387b1d6fb51a0054c32d491aa6b5550",
+      "bytes": 10470,
+      "sha256": "58aa63fb97be678e8b3e4f52732ea72fd53743f559a10cea03e2cdb362ee5b43",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "23db8a2a7f4b1c5ad96f42d41ff47a084387b1d6fb51a0054c32d491aa6b5550",
-      "modification_status": "unchanged"
+      "modification_status": "modified_for_public_refactor"
     },
     {
       "path": "scripts/audio_storage.py",
-      "bytes": 9458,
-      "sha256": "8afa40f39cb16cff334a8ad8c4228190e1c2b8a29cb218bbe3556c08312e7dab",
+      "bytes": 10356,
+      "sha256": "0534e38de59876051fcb3894373820e514080535199d92863fd14b4339262bc6",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "8afa40f39cb16cff334a8ad8c4228190e1c2b8a29cb218bbe3556c08312e7dab",
-      "modification_status": "unchanged"
+      "modification_status": "modified_for_public_refactor"
     },
     {
       "path": "scripts/backfill_cold_events.py",
-      "bytes": 7068,
-      "sha256": "73fe675ff08d81485adb00a311d5efdd31c87985dc4c271234ad2fd07271e956",
+      "bytes": 6633,
+      "sha256": "db74b637c1b55068db85c0329bd50cfe1f7663a15cfe94bb374d5631f66d27e0",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "73fe675ff08d81485adb00a311d5efdd31c87985dc4c271234ad2fd07271e956",
-      "modification_status": "unchanged"
+      "modification_status": "modified_for_public_refactor"
     },
     {
       "path": "scripts/backfill_tasks.py",
-      "bytes": 43199,
-      "sha256": "2143a5d1e0066c40696c915ddb7519f348e560f32905a52103e29a4dea179d73",
+      "bytes": 38417,
+      "sha256": "9c5035384d7669edc366bf8edf1c2e9d7a30e1e3c571bd137e6a7d54c612b43f",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "2143a5d1e0066c40696c915ddb7519f348e560f32905a52103e29a4dea179d73",
-      "modification_status": "unchanged"
+      "modification_status": "modified_for_public_refactor"
     },
     {
       "path": "scripts/board_alert.py",
-      "bytes": 5216,
-      "sha256": "7cd6e08cfee6dc2a14150818ce3f514ed1c5382dc441008896f021c649e03159",
+      "bytes": 5231,
+      "sha256": "0dfbbd60ac2d7ade7d62d7c2fe86e6d7b5b520f608e06d8faf1b03ed268994a4",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "7cd6e08cfee6dc2a14150818ce3f514ed1c5382dc441008896f021c649e03159",
-      "modification_status": "unchanged"
+      "modification_status": "modified_for_public_refactor"
     },
     {
       "path": "scripts/board_auth.py",
@@ -924,57 +930,57 @@
     },
     {
       "path": "scripts/board_broadcast.py",
-      "bytes": 5430,
-      "sha256": "1b7e4750b4eef781b8304e64b2bf60c1120220452202f15c3a50019c1b60bf30",
+      "bytes": 5294,
+      "sha256": "dd8bab88f9d965de30bf87e868f3e45ad42b4ba5f832a0491fd11a20a97d5dba",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "1b7e4750b4eef781b8304e64b2bf60c1120220452202f15c3a50019c1b60bf30",
-      "modification_status": "unchanged"
+      "modification_status": "modified_for_public_refactor"
     },
     {
       "path": "scripts/board_llm.py",
-      "bytes": 48158,
-      "sha256": "1665e64d0baee6f3b79c13ca6e0e9b425f3af2682835503ffc0c156372f56c59",
+      "bytes": 44877,
+      "sha256": "b0fb66f7dd44086e638defb75bf7352dc858124af2c6c791dab9f20079f60145",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "1665e64d0baee6f3b79c13ca6e0e9b425f3af2682835503ffc0c156372f56c59",
-      "modification_status": "unchanged"
+      "modification_status": "modified_for_public_refactor"
     },
     {
       "path": "scripts/board_review.py",
-      "bytes": 13158,
-      "sha256": "7e8225496c15473a1db7cfafdc779bf0697f323f0690ea209332efaba3815a20",
+      "bytes": 11171,
+      "sha256": "2feb941057d9de0450695ea9b4bc09f696f289d6d099b4f5fb7e0edc6ed406b1",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "7e8225496c15473a1db7cfafdc779bf0697f323f0690ea209332efaba3815a20",
-      "modification_status": "unchanged"
+      "modification_status": "modified_for_public_refactor"
     },
     {
       "path": "scripts/board_tunnel.py",
-      "bytes": 6243,
-      "sha256": "6988814e376ecfedbff42e8a14eaf15494fba09be211ba58e6854c0c70940433",
+      "bytes": 5669,
+      "sha256": "d1fc13697586ca45940f380f0d1b9bb05fb09cac1a9caf9ca07dcceb7902c7c5",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "6988814e376ecfedbff42e8a14eaf15494fba09be211ba58e6854c0c70940433",
-      "modification_status": "unchanged"
+      "modification_status": "modified_for_public_refactor"
     },
     {
       "path": "scripts/board_usage.py",
-      "bytes": 24246,
-      "sha256": "6bf9c914fb16c1b02d64c4fc4f45789b3ed8dfdb1f78f8ab31249f85d3da9bbd",
+      "bytes": 22554,
+      "sha256": "62d4ba5dfadde38092d76e5478d264b648fffb5b5e1d901609c469c39dbfc50a",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "6bf9c914fb16c1b02d64c4fc4f45789b3ed8dfdb1f78f8ab31249f85d3da9bbd",
-      "modification_status": "unchanged"
+      "modification_status": "modified_for_public_refactor"
     },
     {
       "path": "scripts/board_watchdog.py",
-      "bytes": 13258,
-      "sha256": "11fae4dea2a9061bd63fd2a48c0554fd6f6ffc67529db960afe6511df895f1a4",
+      "bytes": 12325,
+      "sha256": "6486ce8274dcab0cbe7aeae053a23a602bc8dbe0c475fdf644a1f5af4ec79779",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "11fae4dea2a9061bd63fd2a48c0554fd6f6ffc67529db960afe6511df895f1a4",
-      "modification_status": "unchanged"
+      "modification_status": "modified_for_public_refactor"
     },
     {
       "path": "scripts/browser_tools.py",
@@ -987,12 +993,12 @@
     },
     {
       "path": "scripts/build_customer_bundle.py",
-      "bytes": 12792,
-      "sha256": "b9d03a8bc3384093bd957655db10f200da3ef2f620645867b957ccab24ab8fd5",
+      "bytes": 11151,
+      "sha256": "33d5e57016f280e33188dc440051347d7d37039848fdc8d5f8b26aed32213be8",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "b9d03a8bc3384093bd957655db10f200da3ef2f620645867b957ccab24ab8fd5",
-      "modification_status": "unchanged"
+      "modification_status": "modified_for_public_refactor"
     },
     {
       "path": "scripts/build_customer_launcher.py",
@@ -1005,12 +1011,12 @@
     },
     {
       "path": "scripts/build_customer_payload.py",
-      "bytes": 12363,
-      "sha256": "7b7acad6717b0b3ccb044430818becb725dbb75fbe6ac39c5e9402fedd0038f0",
+      "bytes": 12235,
+      "sha256": "25c3cdc251b0714ee9705b60f511fd177803c2aec13632600a4774163b0c1db4",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "7b7acad6717b0b3ccb044430818becb725dbb75fbe6ac39c5e9402fedd0038f0",
-      "modification_status": "unchanged"
+      "modification_status": "modified_for_public_refactor"
     },
     {
       "path": "scripts/capture_stream.mjs",
@@ -1032,21 +1038,21 @@
     },
     {
       "path": "scripts/check_feishu_app.py",
-      "bytes": 19184,
-      "sha256": "51b301899cb3c4d285e6560046485f12785d0296d399e7f00f3cf61901da9e33",
+      "bytes": 18555,
+      "sha256": "108d12d9ec1bf2c02142ce657139402f993de7d11130132882c429cc01c28cbb",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "51b301899cb3c4d285e6560046485f12785d0296d399e7f00f3cf61901da9e33",
-      "modification_status": "unchanged"
+      "modification_status": "modified_for_public_refactor"
     },
     {
       "path": "scripts/check_feishu_rows.py",
-      "bytes": 9624,
-      "sha256": "1bea46a186b98c795aa3550a0137fef84218f8584027aa348bb0108bb81e80f9",
+      "bytes": 9763,
+      "sha256": "1f647aac0d2970e496b90d1f38b4053dd0a6d0f962fc3b190ef27f4d994cb3f1",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "1bea46a186b98c795aa3550a0137fef84218f8584027aa348bb0108bb81e80f9",
-      "modification_status": "unchanged"
+      "modification_status": "modified_for_public_refactor"
     },
     {
       "path": "scripts/check_need_human.py",
@@ -1065,84 +1071,84 @@
     },
     {
       "path": "scripts/compare_cold_modes.py",
-      "bytes": 5319,
-      "sha256": "f5a93e1b80aebf72939fd3eee320d7636f8cd3b3eb16cf67596862bd14ec18af",
+      "bytes": 5219,
+      "sha256": "8e684c5e96b35c0fd177916c11f8ab9b13ac831d2344a8c1160517c3170cbe2e",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "f5a93e1b80aebf72939fd3eee320d7636f8cd3b3eb16cf67596862bd14ec18af",
-      "modification_status": "unchanged"
+      "modification_status": "modified_for_public_refactor"
     },
     {
       "path": "scripts/compare_coldline.py",
-      "bytes": 6694,
-      "sha256": "66573773c3c991c551311f5b2aeacc09d77ac7d0ba7204d886383fb3f0ba0ce7",
+      "bytes": 6484,
+      "sha256": "fb6ab1183bd0275403b08738026a7ac65ec98d39999d9cf47c9100312338410a",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "66573773c3c991c551311f5b2aeacc09d77ac7d0ba7204d886383fb3f0ba0ce7",
-      "modification_status": "unchanged"
+      "modification_status": "modified_for_public_refactor"
     },
     {
       "path": "scripts/customer_bundle.py",
-      "bytes": 34987,
-      "sha256": "edf1304720c9e7e6bb2f59b0687cea042685fdfe8b574ca88f5a29ab83b44490",
+      "bytes": 34639,
+      "sha256": "8d7002576f09b56881f511e83c68ec6d025f1d53dc1cee1482981bbfd0239c2f",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "edf1304720c9e7e6bb2f59b0687cea042685fdfe8b574ca88f5a29ab83b44490",
-      "modification_status": "unchanged"
+      "modification_status": "modified_for_public_refactor"
     },
     {
       "path": "scripts/customer_install.py",
-      "bytes": 17097,
-      "sha256": "8e755e02ae3fee23c1ba6a17c916b3bfa1ccbfd1d0fcbcbebfdea280f7915e9b",
+      "bytes": 15465,
+      "sha256": "4a4e0ec847c68bab8ace0d3c707a79419ee6baf395fc610c937440a7234ff782",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "8e755e02ae3fee23c1ba6a17c916b3bfa1ccbfd1d0fcbcbebfdea280f7915e9b",
-      "modification_status": "unchanged"
+      "modification_status": "modified_for_public_refactor"
     },
     {
       "path": "scripts/customer_upgrade.py",
-      "bytes": 32373,
-      "sha256": "e97b8878133fa135d41249d8e4d8eac7254a6a09d48ace20d37403dc7625251b",
+      "bytes": 31017,
+      "sha256": "88c50b6b0089257d563792094d4c61cb4feb55fcb95bf6690914dcced71abf97",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "e97b8878133fa135d41249d8e4d8eac7254a6a09d48ace20d37403dc7625251b",
-      "modification_status": "unchanged"
+      "modification_status": "modified_for_public_refactor"
     },
     {
       "path": "scripts/customer_upgrade_gate.py",
-      "bytes": 27120,
-      "sha256": "45558ef73ff98ce992c79cf130a3417be120255096ee8795a658dcd62855260f",
+      "bytes": 27002,
+      "sha256": "d16fc694f7357fafb78ac1c4eb1bde80475287b000b3ad842c825851cc74e9af",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "45558ef73ff98ce992c79cf130a3417be120255096ee8795a658dcd62855260f",
-      "modification_status": "unchanged"
+      "modification_status": "modified_for_public_refactor"
     },
     {
       "path": "scripts/dashboard.py",
-      "bytes": 16692,
-      "sha256": "51957d91681adaea08da565d7a2d036b21651d44ea2a188be13b44082d9209ec",
+      "bytes": 15402,
+      "sha256": "108867c3fabdf7777d7a14f812bf2de0e72508534c840944de11f51535c2198d",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "51957d91681adaea08da565d7a2d036b21651d44ea2a188be13b44082d9209ec",
-      "modification_status": "unchanged"
+      "modification_status": "modified_for_public_refactor"
     },
     {
       "path": "scripts/dashboard_assets/index.html",
-      "bytes": 24428,
-      "sha256": "c734184fb75ec267bc1cf2bf9736dbdfe481ec0b236f06cbe773b93696549ca3",
+      "bytes": 24135,
+      "sha256": "593707fd11d60cc416e09a4187a6755c03f19f02e28848290f189061cc728066",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "c734184fb75ec267bc1cf2bf9736dbdfe481ec0b236f06cbe773b93696549ca3",
-      "modification_status": "unchanged"
+      "modification_status": "modified_for_public_refactor"
     },
     {
       "path": "scripts/dashboard_build.py",
-      "bytes": 27127,
-      "sha256": "1234e2ae6b8e06a13854c2c4bea501ca31ab894392407ff360f8952e52c53e50",
+      "bytes": 25092,
+      "sha256": "4a903baf04bf3aa423a90ca56022f00bf15d95e549ab90e21938087b4cbf20de",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "1234e2ae6b8e06a13854c2c4bea501ca31ab894392407ff360f8952e52c53e50",
-      "modification_status": "unchanged"
+      "modification_status": "modified_for_public_refactor"
     },
     {
       "path": "scripts/decode_frames.py",
@@ -1182,21 +1188,21 @@
     },
     {
       "path": "scripts/health_check.py",
-      "bytes": 14038,
-      "sha256": "8d3320f7f0430639c3ae0c9a0ef37e82f417dd317c80cdec12bf0310c550f91b",
+      "bytes": 11836,
+      "sha256": "3951cf694459de10215448895885d521d2fcb77951bee09aa0d08186d2a0a0bc",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "8d3320f7f0430639c3ae0c9a0ef37e82f417dd317c80cdec12bf0310c550f91b",
-      "modification_status": "unchanged"
+      "modification_status": "modified_for_public_refactor"
     },
     {
       "path": "scripts/health_probe.py",
-      "bytes": 26628,
-      "sha256": "1c35e5cb9d08f48f8196f81f3072951cd1478c359ac9ff9609013d66c895f86e",
+      "bytes": 24058,
+      "sha256": "9ed93056ad4e55043412b16f4ecf64552c2be2058fa17f298e83bb53ac7c16bf",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "1c35e5cb9d08f48f8196f81f3072951cd1478c359ac9ff9609013d66c895f86e",
-      "modification_status": "unchanged"
+      "modification_status": "modified_for_public_refactor"
     },
     {
       "path": "scripts/hunt_lottery_ws.py",
@@ -1218,30 +1224,30 @@
     },
     {
       "path": "scripts/local_access.py",
-      "bytes": 4850,
-      "sha256": "21f68bc7f0628710ba5026ad7dece749e4c0fda544c0518f3f9379f9963485b3",
+      "bytes": 4890,
+      "sha256": "e929882e9d590fc9c3feb1fc4e3169cb1fda81c81507da495d07d26fa3d47a5b",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "21f68bc7f0628710ba5026ad7dece749e4c0fda544c0518f3f9379f9963485b3",
-      "modification_status": "unchanged"
+      "modification_status": "modified_for_public_refactor"
     },
     {
       "path": "scripts/local_app.py",
-      "bytes": 58180,
-      "sha256": "24e72a48554dce21475929df44f5d1bc842d7518564831290ccb8e1afb583894",
+      "bytes": 55549,
+      "sha256": "b7fb4c588a18d9f30e8ebd77371ed12fcb43f2c51a8ec186bc6915263ec536f3",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "90095ae4c3a1c305708a7ed42f65b60715626421807cb0370c093d6f6b91aae9",
-      "modification_status": "modified_for_public_beta3"
+      "modification_status": "modified_for_public_refactor"
     },
     {
       "path": "scripts/local_asr.py",
-      "bytes": 52961,
-      "sha256": "8ef834a872174dc238208b057bbebe5c91eb31edf1efcebfe879ba9735e4c180",
+      "bytes": 46183,
+      "sha256": "49e4c5c384526de3041c88c18eb856a2deadfb826395b952aa1ae62416a572ab",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "87cb10454bd9e9fd2da251122aab247f3be9957b133a0a10dcd086ebc6aac1e9",
-      "modification_status": "modified_for_public_beta3"
+      "modification_status": "modified_for_public_refactor"
     },
     {
       "path": "scripts/local_autostart.py",
@@ -1254,12 +1260,12 @@
     },
     {
       "path": "scripts/local_context.py",
-      "bytes": 8658,
-      "sha256": "1e0e5e06963bdac52a649a96accd069e2e6ac5c4ebfb9bed6ce3cadf74608ff2",
+      "bytes": 8334,
+      "sha256": "cc4416c055c8361245c83bf43e6f88d7bf279480b63afb56ae6632a2d5c66b10",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "1e0e5e06963bdac52a649a96accd069e2e6ac5c4ebfb9bed6ce3cadf74608ff2",
-      "modification_status": "unchanged"
+      "modification_status": "modified_for_public_refactor"
     },
     {
       "path": "scripts/local_data/__init__.py",
@@ -1314,84 +1320,84 @@
     },
     {
       "path": "scripts/local_doctor.py",
-      "bytes": 23329,
-      "sha256": "900d9c238bd0642ba4c7d093f83062406909d88b50a03b01e2987dbb24c0025f",
+      "bytes": 23148,
+      "sha256": "601779f82535de029ceb4f0c491be84c1d4840f33d7de0f0ca65feacae886873",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "900d9c238bd0642ba4c7d093f83062406909d88b50a03b01e2987dbb24c0025f",
-      "modification_status": "unchanged"
+      "modification_status": "modified_for_public_refactor"
     },
     {
       "path": "scripts/local_installation.py",
-      "bytes": 14481,
-      "sha256": "fdf2e58f8f46af7602c811a1f477e1689ce03f5dbb6ad4589c44bd544d6b4a0c",
+      "bytes": 13931,
+      "sha256": "f1f2c272366cc4423b97a32084e6bd3ab797ce51236f4eb8cc3ac735a7bf8cc9",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "fdf2e58f8f46af7602c811a1f477e1689ce03f5dbb6ad4589c44bd544d6b4a0c",
-      "modification_status": "unchanged"
+      "modification_status": "modified_for_public_refactor"
     },
     {
       "path": "scripts/local_login.py",
-      "bytes": 10113,
-      "sha256": "41fa08f8ed7d2bfc961553e6e99d557b0ac540e21eaa77d57c39b8beefb6b7e6",
+      "bytes": 9887,
+      "sha256": "4c634ca0274948e857314c0a78d40bfed59cb5b0cd6582b9288fee758b411f8c",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "41fa08f8ed7d2bfc961553e6e99d557b0ac540e21eaa77d57c39b8beefb6b7e6",
-      "modification_status": "unchanged"
+      "modification_status": "modified_for_public_refactor"
     },
     {
       "path": "scripts/local_material_api.py",
-      "bytes": 17479,
-      "sha256": "3f8f3bb6fab4e42ffc1b9cf016b41f11ca03a989a9a0bebe9699634da156a175",
+      "bytes": 13358,
+      "sha256": "eb172342c00ada1339a486af3d679d6ff405931fd99dbaaeee7bab690ccd36f9",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "3f8f3bb6fab4e42ffc1b9cf016b41f11ca03a989a9a0bebe9699634da156a175",
-      "modification_status": "unchanged"
+      "modification_status": "modified_for_public_refactor"
     },
     {
       "path": "scripts/local_materials.py",
-      "bytes": 31437,
-      "sha256": "8596f8e626ab2f60b22402c01643251dd96a43b6535c75deed4e65a55c9807b4",
+      "bytes": 30853,
+      "sha256": "a428d9ac2fb0fb0914020cdd99123cc33c26d4c0fde88ba409344c7df6e0dba9",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "8596f8e626ab2f60b22402c01643251dd96a43b6535c75deed4e65a55c9807b4",
-      "modification_status": "unchanged"
+      "modification_status": "modified_for_public_refactor"
     },
     {
       "path": "scripts/local_mcp.py",
-      "bytes": 15995,
-      "sha256": "b59fc04478f435c7e3c66172ac290d114245af8d6e7c93c55b80d0c0e370f5f5",
+      "bytes": 15855,
+      "sha256": "1423507a4cfcc19d09042f82180d1ba818f34eb09861ebb16f6f847279ac7eef",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "b59fc04478f435c7e3c66172ac290d114245af8d6e7c93c55b80d0c0e370f5f5",
-      "modification_status": "unchanged"
+      "modification_status": "modified_for_public_refactor"
     },
     {
       "path": "scripts/local_mcp_bridge.py",
-      "bytes": 29080,
-      "sha256": "8eee5b86b7576227f1ed8b596987ef81b36cd561b5a679a52c84ff6829b2f302",
+      "bytes": 25342,
+      "sha256": "1f1982e1b8da3c393a9d06bf79f81d73702f57f7342512f40628ffbcfa7bfb7c",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "8eee5b86b7576227f1ed8b596987ef81b36cd561b5a679a52c84ff6829b2f302",
-      "modification_status": "unchanged"
+      "modification_status": "modified_for_public_refactor"
     },
     {
       "path": "scripts/local_mcp_data.py",
-      "bytes": 10179,
-      "sha256": "3bb05b6bc551ce73db98abf40ff7b83c2956347af974c2c4823d640428dd5d88",
+      "bytes": 6772,
+      "sha256": "6f408477f5349450c39679e20a43ce28f622c44595576cfc9036a5dc770cb4cd",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "3bb05b6bc551ce73db98abf40ff7b83c2956347af974c2c4823d640428dd5d88",
-      "modification_status": "unchanged"
+      "modification_status": "modified_for_public_refactor"
     },
     {
       "path": "scripts/local_process.py",
-      "bytes": 7879,
-      "sha256": "5cfd3d2cc28928acdb0995cf0a0e40e7e7c89f2bdb53f9a54dbe9e1fd0aa5d1c",
+      "bytes": 7420,
+      "sha256": "f0aa9cf4ca67feb27ccb2d07e9f4823edf099c756f87f3ffd696e75e686927c3",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "5cfd3d2cc28928acdb0995cf0a0e40e7e7c89f2bdb53f9a54dbe9e1fd0aa5d1c",
-      "modification_status": "unchanged"
+      "modification_status": "modified_for_public_refactor"
     },
     {
       "path": "scripts/login_browser.py",
@@ -1404,42 +1410,42 @@
     },
     {
       "path": "scripts/material_common.py",
-      "bytes": 11900,
-      "sha256": "7f1d3a12a660b0fad54f5ca13d488b01d129cccb80d0edd01454f81bc99e391e",
+      "bytes": 10986,
+      "sha256": "c25434ab49529a3edc03337a6d19164b61114c514cd8371589b16d79e4b110e2",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "7f1d3a12a660b0fad54f5ca13d488b01d129cccb80d0edd01454f81bc99e391e",
-      "modification_status": "unchanged"
+      "modification_status": "modified_for_public_refactor"
     },
     {
       "path": "scripts/material_facts.py",
-      "bytes": 33057,
-      "sha256": "c2c49bf219a27fdb650f1b181567bf9c5cfe33f4041b8a7528a066b347c1228c",
+      "bytes": 30444,
+      "sha256": "8ec088a2b5ab96f58530291b239f6eda6493b44d00c7cbf2df0832ae7bc4f5ec",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "c2c49bf219a27fdb650f1b181567bf9c5cfe33f4041b8a7528a066b347c1228c",
-      "modification_status": "unchanged"
+      "modification_status": "modified_for_public_refactor"
     },
     {
       "path": "scripts/material_query.py",
-      "bytes": 27542,
-      "sha256": "4da53fbfc95e1f242aa9e3e9da40ab08460b1eefea61d929e1330729de7d25d8",
+      "bytes": 22784,
+      "sha256": "0dbab777634293e07b49eb2f25c4145f048bf436a21a59e813c28264e61e1de1",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "4da53fbfc95e1f242aa9e3e9da40ab08460b1eefea61d929e1330729de7d25d8",
-      "modification_status": "unchanged"
+      "modification_status": "modified_for_public_refactor"
     },
     {
       "path": "scripts/monitoring_alerts.py",
       "origin": "public_beta2_notification_feature",
-      "bytes": 12359,
-      "sha256": "59e3f329c4ff84d0062b8af8336a5b2b6f8580b1228d8249dce8ba7d022ce329"
+      "bytes": 11553,
+      "sha256": "7f3c5da10461939b04103e48ed2d7f10f51eb8057c8cfb730240fae22f4dc2f3"
     },
     {
       "path": "scripts/notification_settings.py",
       "origin": "public_beta2_notification_feature",
-      "bytes": 11882,
-      "sha256": "37bd064142352b62dd6bc7e0307c46532f49063983f816d0bca9bed003225cbb"
+      "bytes": 11210,
+      "sha256": "8e8d4dbcaa59788759df1adabd079b426ac16e9923be10ef69d564ce610315fd"
     },
     {
       "path": "scripts/notification_tests/test_notification_http.py",
@@ -1473,21 +1479,21 @@
     },
     {
       "path": "scripts/portrait_backfill.py",
-      "bytes": 23108,
-      "sha256": "39fa0c439586e4c0215d7cdc46a991d71f3ff389b2e1b9155faa8b72f621a132",
+      "bytes": 22675,
+      "sha256": "4a778e1cc166ea1fdb6c52f2cb5c1fba8fc6666f534d566e89667da24bf9feb0",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "39fa0c439586e4c0215d7cdc46a991d71f3ff389b2e1b9155faa8b72f621a132",
-      "modification_status": "unchanged"
+      "modification_status": "modified_for_public_refactor"
     },
     {
       "path": "scripts/prepare_customer_assets.py",
-      "bytes": 16570,
-      "sha256": "5ae2cb91b9e36f88c08828139f7774e7d96f21722ee24d123718841ee1d58dd9",
+      "bytes": 16540,
+      "sha256": "4c33f6e7514fff97e4b5badc30922ef205a6acea9b6749e235cc063efafe2e89",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "5ae2cb91b9e36f88c08828139f7774e7d96f21722ee24d123718841ee1d58dd9",
-      "modification_status": "unchanged"
+      "modification_status": "modified_for_public_refactor"
     },
     {
       "path": "scripts/prepare_customer_python.py",
@@ -1508,13 +1514,19 @@
       "modification_status": "unchanged"
     },
     {
+      "path": "scripts/process_info.py",
+      "origin": "public_refactor",
+      "bytes": 2987,
+      "sha256": "f4602ccd0cca0890269b45874de979fe3280c491a989c1079b4d4a6127b2569c"
+    },
+    {
       "path": "scripts/profile_digest.py",
-      "bytes": 19537,
-      "sha256": "36c95cec35e8e6ecb82c2f93997cdb0daf82a0c311cc3c5ca7b008c9fb2798c7",
+      "bytes": 18333,
+      "sha256": "c4d11db4f46741bc2be66afa1dbc13f42359da1d33b4fcd53f521caa0193e9c9",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "36c95cec35e8e6ecb82c2f93997cdb0daf82a0c311cc3c5ca7b008c9fb2798c7",
-      "modification_status": "unchanged"
+      "modification_status": "modified_for_public_refactor"
     },
     {
       "path": "scripts/profile_draft.py",
@@ -1527,21 +1539,27 @@
     },
     {
       "path": "scripts/push_feishu_via_cli.py",
-      "bytes": 4260,
-      "sha256": "35e171dbf7d98c02b5b358e9d15c6d6987391a008c605eae82745b6fe8b2fe79",
+      "bytes": 3842,
+      "sha256": "4bc92e2050630b0cf2efbe26ec5b4af3cf01b8e692d77cfefb3b8b2e5f86d19f",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "35e171dbf7d98c02b5b358e9d15c6d6987391a008c605eae82745b6fe8b2fe79",
-      "modification_status": "unchanged"
+      "modification_status": "modified_for_public_refactor"
+    },
+    {
+      "path": "scripts/record_io.py",
+      "origin": "public_refactor",
+      "bytes": 4167,
+      "sha256": "27cb95d84244cb1c97c9e5192462bd7063469b2402205d0df7789230112a412e"
     },
     {
       "path": "scripts/run_watchdog.py",
-      "bytes": 46165,
-      "sha256": "d2775179ecd75233999779aa11583859500acbe0483b8e14ee0de17b45ae92ce",
+      "bytes": 45156,
+      "sha256": "d37d69908639c5513eeaae1395b4df83c1bbc0d0670480b6d23a1fe24cd16325",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "d2775179ecd75233999779aa11583859500acbe0483b8e14ee0de17b45ae92ce",
-      "modification_status": "unchanged"
+      "modification_status": "modified_for_public_refactor"
     },
     {
       "path": "scripts/scan_feed.py",
@@ -1617,12 +1635,12 @@
     },
     {
       "path": "scripts/stream_recorder.py",
-      "bytes": 65730,
-      "sha256": "333153df6610f049683b9a2daa1795de37e78a09bc799b0047c7d2b4568a284b",
+      "bytes": 58246,
+      "sha256": "03c811dd24a3f7eb353aed638d8163538ec03304613267b5157a72c20e98586e",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "480d837208ae1fe430b04e1eaaa85758f5a46a828d31e7563be4707baedbdd2e",
-      "modification_status": "modified_for_public_candidate"
+      "modification_status": "modified_for_public_refactor"
     },
     {
       "path": "scripts/sweep_lottery_pool.py",
@@ -1644,30 +1662,36 @@
     },
     {
       "path": "scripts/transcribe_backfill.py",
-      "bytes": 22664,
-      "sha256": "2300b0788d83d7d6662b22474a570577d111bdce7f0558d6cb279f646c872eac",
+      "bytes": 22273,
+      "sha256": "c8cbfc72c2405752664b092cfc4d19b958ec00427f17dd05356f4dece194242a",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "8b4b548451d3647db4af017f64bd0459d7979aabc162950cb80d837686e98132",
-      "modification_status": "modified_for_public_beta3"
+      "modification_status": "modified_for_public_refactor"
     },
     {
       "path": "scripts/transcript_results.py",
-      "bytes": 29114,
-      "sha256": "79d59b9f947ad7a000d1632b32fc6355175f09b9aa4f4863102bc6c5b3df619a",
+      "bytes": 26523,
+      "sha256": "22b430b6af4789dd3b82e2dbfd825b666d38ce0fc2ad0d2e08791d28adeb81f2",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "f67b272e7bc012aea640c169267b057f5e433f5468bc69a0ec9739803a01077b",
-      "modification_status": "modified_for_public_beta3"
+      "modification_status": "modified_for_public_refactor"
     },
     {
       "path": "scripts/watch_anchor_live.py",
-      "bytes": 42168,
-      "sha256": "7bb77d8b6d1b4e13d16aa52e159beae6df1d3997a13e5fc93bdf3705b60ac1b8",
+      "bytes": 40974,
+      "sha256": "0b5367171578e98acd17fa8dbcdf6321a4ac49009dc535d5cb6ddfe66738cd3f",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "af37b619a54977a754d0511b8344342b208e69cfa0e97b2fe5cf094ef4a5644d",
-      "modification_status": "modified_for_public_beta2"
+      "modification_status": "modified_for_public_refactor"
+    },
+    {
+      "path": "scripts/watch_records.py",
+      "origin": "public_refactor",
+      "bytes": 1864,
+      "sha256": "d6c6b86af39b8db65ab5206bacb9c687ed80dbb93f28ce9ff29b83b46d2fa2d5"
     },
     {
       "path": "scripts/windows_job.py",
@@ -1686,12 +1710,12 @@
     },
     {
       "path": "session_report.py",
-      "bytes": 21905,
-      "sha256": "2667c0c514f3dd8e73a5097b0d4273e642874d411e54931f3eca326b1e6768e6",
+      "bytes": 21266,
+      "sha256": "22f00e4505f7096f56ec8b400ba2b5d012abb4f46bc699278e1a3a2aaef7cdcf",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "2667c0c514f3dd8e73a5097b0d4273e642874d411e54931f3eca326b1e6768e6",
-      "modification_status": "unchanged"
+      "modification_status": "modified_for_public_refactor"
     },
     {
       "path": "sign.js",
@@ -1722,30 +1746,30 @@
     },
     {
       "path": "sources/__init__.py",
-      "bytes": 4009,
-      "sha256": "df6356dee7d5d3d62017f2e472366c60bb7487b8c5af130eed5b7ef74bce4b2c",
+      "bytes": 3554,
+      "sha256": "cdbf008934ccd43a8769b1c745f6011be62295a4089254ce3e4c4e4072a6e19f",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "df6356dee7d5d3d62017f2e472366c60bb7487b8c5af130eed5b7ef74bce4b2c",
-      "modification_status": "unchanged"
+      "modification_status": "modified_for_public_refactor"
     },
     {
       "path": "sources/base.py",
-      "bytes": 6452,
-      "sha256": "6bd838a9b71b979eaec83b72a41ac345a700f19c5085e3abcb91e7df24de0b0f",
+      "bytes": 6908,
+      "sha256": "8116a6e782ab42a762edcb1ff980d97baced888a3a09e15c51bd8b8409c5da53",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "6bd838a9b71b979eaec83b72a41ac345a700f19c5085e3abcb91e7df24de0b0f",
-      "modification_status": "unchanged"
+      "modification_status": "modified_for_public_refactor"
     },
     {
       "path": "sources/bilibili_web.py",
-      "bytes": 24579,
-      "sha256": "b8191088b031936b4fb8e66020e61a9d4d41d71a6cbc6c15d46bcdf3854333d6",
+      "bytes": 23364,
+      "sha256": "346fdca41b5f4162e2694b9e38de02a498701d8628e34b8c4abfd5d82776f7e2",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "b8191088b031936b4fb8e66020e61a9d4d41d71a6cbc6c15d46bcdf3854333d6",
-      "modification_status": "unchanged"
+      "modification_status": "modified_for_public_refactor"
     },
     {
       "path": "sources/douyin_reverse.py",
@@ -1758,21 +1782,21 @@
     },
     {
       "path": "storage.py",
-      "bytes": 4598,
-      "sha256": "d717c8f4af85b8a86052e27a87d15a6435181c6a74223b53dee133efcf3401aa",
+      "bytes": 4697,
+      "sha256": "7bf012a528112d99669cba8a1356eeeca38cfb14f01f2cf9c9808e7dd342d852",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "d717c8f4af85b8a86052e27a87d15a6435181c6a74223b53dee133efcf3401aa",
-      "modification_status": "unchanged"
+      "modification_status": "modified_for_public_refactor"
     },
     {
       "path": "summarize.py",
-      "bytes": 11170,
-      "sha256": "10ad553b6f35a83dab1d54801883769d71646498b7dc183698a7afb012a3978f",
+      "bytes": 10346,
+      "sha256": "90d8aa4be5f399baf992320be1b5e73d16ca24e5a7c4a787f7f78f430a6f61cd",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "10ad553b6f35a83dab1d54801883769d71646498b7dc183698a7afb012a3978f",
-      "modification_status": "unchanged"
+      "modification_status": "modified_for_public_refactor"
     },
     {
       "path": "tests/fixtures/capture_minimal.example.json",
@@ -1794,12 +1818,12 @@
     },
     {
       "path": "tests/test_anchor_stop_identity.py",
-      "bytes": 6201,
-      "sha256": "347f1a55225b9789c757e58b1492a696b51a6726bede0addcbb959167c4c8717",
+      "bytes": 7141,
+      "sha256": "072ab6ec8c29c28ec65d933f9c07c4cbe0348f5e0e5d4fa2312f8d9f32d377b2",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "347f1a55225b9789c757e58b1492a696b51a6726bede0addcbb959167c4c8717",
-      "modification_status": "unchanged"
+      "modification_status": "modified_for_public_refactor"
     },
     {
       "path": "tests/test_asr_auto_cleanup.py",
@@ -1887,12 +1911,12 @@
     },
     {
       "path": "tests/test_asr_sweep.py",
-      "bytes": 17212,
-      "sha256": "71d9d42137618c6aa5263c66488a3f7d18116aa85371d5c843561a1c29614065",
+      "bytes": 27597,
+      "sha256": "27218a77f29e6a2588f0f05a4e5742f4c6cd14b81ac28d70f7ee04f63f3ef704",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "71d9d42137618c6aa5263c66488a3f7d18116aa85371d5c843561a1c29614065",
-      "modification_status": "unchanged"
+      "modification_status": "modified_for_public_refactor"
     },
     {
       "path": "tests/test_asr_worker.py",
@@ -1914,12 +1938,12 @@
     },
     {
       "path": "tests/test_audio_cleanup.py",
-      "bytes": 20736,
-      "sha256": "d6eadda859e15848c707e6ee6c074ddfdb6cc193e32f034618b92b381ac033c6",
+      "bytes": 22516,
+      "sha256": "d2c950e2ae18612d233f12d1e3a5784a9e7fae947343a61b5546502e6f0651aa",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "c148c78dc6272309252add264eb5bcaea9d33626de332ef014ccd983c6ed69cb",
-      "modification_status": "modified_for_public_candidate"
+      "modification_status": "modified_for_public_refactor"
     },
     {
       "path": "tests/test_audio_segments.py",
@@ -2013,21 +2037,21 @@
     },
     {
       "path": "tests/test_board_llm_write.py",
-      "bytes": 4637,
-      "sha256": "d8fa3262ecdd10261cfba291eef6f6ec3c7f21a5209933ec2723f1373c157913",
+      "bytes": 5126,
+      "sha256": "0a36e1a350ce2a399eeb1c1d77676b07da303d6b0b36353218b1a0bd744219ff",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "d8fa3262ecdd10261cfba291eef6f6ec3c7f21a5209933ec2723f1373c157913",
-      "modification_status": "unchanged"
+      "modification_status": "modified_for_public_refactor"
     },
     {
       "path": "tests/test_board_review.py",
-      "bytes": 5167,
-      "sha256": "9594f173afed610dceb29edd262d3b61058968c088948156cdcba54c41dd008c",
+      "bytes": 5968,
+      "sha256": "cd22f90d2139f3c3d96462219ee0bbe4a38af22bd1f829e6c4dc55d4af131a71",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "9594f173afed610dceb29edd262d3b61058968c088948156cdcba54c41dd008c",
-      "modification_status": "unchanged"
+      "modification_status": "modified_for_public_refactor"
     },
     {
       "path": "tests/test_board_server_auth.py",
@@ -2049,12 +2073,12 @@
     },
     {
       "path": "tests/test_board_usage.py",
-      "bytes": 23687,
-      "sha256": "27e27aa4383f86488f0f42d9806492dcf2a4d9aa9a3e61975378b9e3bc960d7e",
+      "bytes": 25234,
+      "sha256": "197d388f7313a10527883756a49518db9f8f0db181a85798d6de92ad5936115d",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "27e27aa4383f86488f0f42d9806492dcf2a4d9aa9a3e61975378b9e3bc960d7e",
-      "modification_status": "unchanged"
+      "modification_status": "modified_for_public_refactor"
     },
     {
       "path": "tests/test_board_watchdog.py",
@@ -2112,12 +2136,12 @@
     },
     {
       "path": "tests/test_config_transactions.py",
-      "bytes": 10967,
-      "sha256": "beb47cc880322ee4340e9f480a041d9ba34a2cd9dc15e0fa2dfa7479caf2ec08",
+      "bytes": 10985,
+      "sha256": "602c79d205e246e861975fc25f3568c2ec3002671aa5f782b47443702ff58c39",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "beb47cc880322ee4340e9f480a041d9ba34a2cd9dc15e0fa2dfa7479caf2ec08",
-      "modification_status": "unchanged"
+      "modification_status": "modified_for_public_refactor"
     },
     {
       "path": "tests/test_contract.py",
@@ -2139,12 +2163,12 @@
     },
     {
       "path": "tests/test_daily_report.py",
-      "bytes": 24484,
-      "sha256": "7a23d931ddceddaa5b380865e3aeeb937fb5648819cfc6431b12e7b62c91ba37",
+      "bytes": 30160,
+      "sha256": "e7a0297a48ed200df49c9d31cd2781c01d78e3dac49da3d8d3a576dc5ed02045",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "7a23d931ddceddaa5b380865e3aeeb937fb5648819cfc6431b12e7b62c91ba37",
-      "modification_status": "unchanged"
+      "modification_status": "modified_for_public_refactor"
     },
     {
       "path": "tests/test_daily_rotation.py",
@@ -2193,12 +2217,12 @@
     },
     {
       "path": "tests/test_health_probe.py",
-      "bytes": 20979,
-      "sha256": "cd9d6b07b8bc719b7ec8ad810a7ec3cf311f6359cb5a617ccb352f287bc11a23",
+      "bytes": 27505,
+      "sha256": "702037ba64a5e7c7ab8418d017ba9d7d0e016f0400f302c6693209e7841411d9",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "cd9d6b07b8bc719b7ec8ad810a7ec3cf311f6359cb5a617ccb352f287bc11a23",
-      "modification_status": "unchanged"
+      "modification_status": "modified_for_public_refactor"
     },
     {
       "path": "tests/test_installed_launcher_routing.py",
@@ -2265,12 +2289,12 @@
     },
     {
       "path": "tests/test_llm_lifecycle.py",
-      "bytes": 31563,
-      "sha256": "0942cb5be4ff4113d287bdfa7b028982a76b86375cccf014b37db7f538f592f4",
+      "bytes": 35470,
+      "sha256": "6f6d7984e01b19c2af57311d165aaee5956dedb3940841387de6cf5dd1b9cbd3",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "0942cb5be4ff4113d287bdfa7b028982a76b86375cccf014b37db7f538f592f4",
-      "modification_status": "unchanged"
+      "modification_status": "modified_for_public_refactor"
     },
     {
       "path": "tests/test_llm_pricing.py",
@@ -2310,21 +2334,21 @@
     },
     {
       "path": "tests/test_local_app.py",
-      "bytes": 32791,
-      "sha256": "da0e9ae5b6fa637284fcc6e06fce5bda4a35ab4f79a950e37d09c5460e6309ae",
+      "bytes": 36614,
+      "sha256": "c9fd4ddd5aa7c848a1ce3ba8f78edf793644a9ee5bd58c83a409c58afdce3fef",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "da0e9ae5b6fa637284fcc6e06fce5bda4a35ab4f79a950e37d09c5460e6309ae",
-      "modification_status": "unchanged"
+      "modification_status": "modified_for_public_refactor"
     },
     {
       "path": "tests/test_local_asr_lane.py",
-      "bytes": 28700,
-      "sha256": "0267a39026dbf71caed4e742c15a2ad550d75a57f479c247b5839530c9f8a41d",
+      "bytes": 32281,
+      "sha256": "f8b1d5fbde4dd071c5a750b574bd24a59623e4071d6870898f6b460a36a399b4",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "ab619fb09169dab437dc71dd2cfa2068f666d26498e4d045a7b669a4dd75aa8b",
-      "modification_status": "modified_for_public_beta3"
+      "modification_status": "modified_for_public_refactor"
     },
     {
       "path": "tests/test_local_autostart.py",
@@ -2364,12 +2388,12 @@
     },
     {
       "path": "tests/test_local_material_api.py",
-      "bytes": 22151,
-      "sha256": "4fd2bcec7f5446d0be12f6296e74b34a440b4991cce1fbb67f5441a22cbc09bb",
+      "bytes": 22426,
+      "sha256": "cd2e6a8fa6e8b4adbe7cd5ce4a6ceeb87be3f26a76ca0d3bfae414013d109aec",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "bd7afbd1842e8a3b04bb766ccad1633c3b7a88da8dde7c2833de60f3668d08f1",
-      "modification_status": "modified_for_public_candidate"
+      "modification_status": "modified_for_public_refactor"
     },
     {
       "path": "tests/test_local_materials.py",
@@ -2382,21 +2406,21 @@
     },
     {
       "path": "tests/test_local_mcp_bridge.py",
-      "bytes": 25426,
-      "sha256": "5cca70739176304de771f462dd0fa6b9b09c154f2996b020198fdd1e8b30c2d4",
+      "bytes": 25509,
+      "sha256": "d2c763212497eda4d204b4c867620a9422cc52af41c936cebdb68e787a1de70c",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "946e5b34e54cb911204c6c12797c00560f2c6c5ddc1dc92052a914d5256d0487",
-      "modification_status": "modified_for_public_candidate"
+      "modification_status": "modified_for_public_refactor"
     },
     {
       "path": "tests/test_local_mcp_bridge_completion.py",
-      "bytes": 15523,
-      "sha256": "ba63e25e0a39e70f37e197d7113e78b9ecee7f862327f705111e7c3e3945ac1d",
+      "bytes": 15578,
+      "sha256": "d13b645de55f8b99e125d503121b712edfebffb41b3dccecb543260cb45adf81",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "ba63e25e0a39e70f37e197d7113e78b9ecee7f862327f705111e7c3e3945ac1d",
-      "modification_status": "unchanged"
+      "modification_status": "modified_for_public_refactor"
     },
     {
       "path": "tests/test_local_mcp_data.py",
@@ -2409,12 +2433,12 @@
     },
     {
       "path": "tests/test_local_mcp_stdio.py",
-      "bytes": 26631,
-      "sha256": "48ce4abded8ad1f8a4a44bd531aba8e739ab859a487b51dcae7995690ca7bcc8",
+      "bytes": 26786,
+      "sha256": "4fadf3979a4c25b6b75a6f8daf7cde6781c624d66839d89ee6ca06161c1abbb3",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "48ce4abded8ad1f8a4a44bd531aba8e739ab859a487b51dcae7995690ca7bcc8",
-      "modification_status": "unchanged"
+      "modification_status": "modified_for_public_refactor"
     },
     {
       "path": "tests/test_local_process.py",
@@ -2445,21 +2469,21 @@
     },
     {
       "path": "tests/test_login_deadline.py",
-      "bytes": 14680,
-      "sha256": "ddf3405f1290ee9fbfdd6ba4239679fcc67f11c5ae6bc12e7f917aca55db6541",
+      "bytes": 14740,
+      "sha256": "a39d931d39bead8b8e8b3a2d48b6d0e761b132e56b8291423f35e4804eaafe73",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "ddf3405f1290ee9fbfdd6ba4239679fcc67f11c5ae6bc12e7f917aca55db6541",
-      "modification_status": "unchanged"
+      "modification_status": "modified_for_public_refactor"
     },
     {
       "path": "tests/test_material_facts.py",
-      "bytes": 27282,
-      "sha256": "0fd5ebc1452802be26f0857157ae61231249824867aa561f098389f0f20f936a",
+      "bytes": 28854,
+      "sha256": "1c715a450f0196b1db1478bd093a5d50ce34bb7beba0ee96a3e9abd11caee6e0",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "872ec1d28e172be72f84d1723b36a2ab1f7251f8d270893a789b029b381464d2",
-      "modification_status": "modified_for_public_candidate"
+      "modification_status": "modified_for_public_refactor"
     },
     {
       "path": "tests/test_material_gc_cancellation.py",
@@ -2472,12 +2496,12 @@
     },
     {
       "path": "tests/test_material_query.py",
-      "bytes": 27459,
-      "sha256": "39fc1998ca16772d39671fcf72b355a664164636288e43932166b571e4c169fb",
+      "bytes": 27991,
+      "sha256": "39590776e46325ba893fc94a77ef6a7ad8042bc2f689d33d09829595a1d4c0e4",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "39fc1998ca16772d39671fcf72b355a664164636288e43932166b571e4c169fb",
-      "modification_status": "unchanged"
+      "modification_status": "modified_for_public_refactor"
     },
     {
       "path": "tests/test_model_settings.py",
@@ -2541,12 +2565,12 @@
     },
     {
       "path": "tests/test_portrait_backfill.py",
-      "bytes": 28096,
-      "sha256": "bd385970096dd2de30790ab54e5d039deeff05f91606177053cca264ccfa892a",
+      "bytes": 28917,
+      "sha256": "65716b0c15e901007db2566b2eb4fdba47a4985ca00150f061af9927d927cca5",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "bd385970096dd2de30790ab54e5d039deeff05f91606177053cca264ccfa892a",
-      "modification_status": "unchanged"
+      "modification_status": "modified_for_public_refactor"
     },
     {
       "path": "tests/test_pricing_usage_http.py",
@@ -2559,12 +2583,12 @@
     },
     {
       "path": "tests/test_probe_completeness.py",
-      "bytes": 5019,
-      "sha256": "f2aa5346dfe408aca0b1da710b2701b4ac642164717b1cc25ba69bdb0775cf6d",
+      "bytes": 5068,
+      "sha256": "2c6c4d47c43739c158cf3c0619d5471ecce394e89a1f0569bf9479d2115ca4ae",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "f2aa5346dfe408aca0b1da710b2701b4ac642164717b1cc25ba69bdb0775cf6d",
-      "modification_status": "unchanged"
+      "modification_status": "modified_for_public_refactor"
     },
     {
       "path": "tests/test_products.py",
@@ -2592,6 +2616,12 @@
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "56dd192f6e211fc4d5c1bcd19f280b86bcd50a4f8d63c11cdec70c0a530c8e46",
       "modification_status": "unchanged"
+    },
+    {
+      "path": "tests/test_record_compatibility.py",
+      "origin": "public_refactor",
+      "bytes": 7267,
+      "sha256": "0cad85ee28d80f854aca9e21dbafd5b87515bbd198fc8642385147111a0725af"
     },
     {
       "path": "tests/test_recording_reliability.py",
@@ -2622,12 +2652,12 @@
     },
     {
       "path": "tests/test_rooms.py",
-      "bytes": 26894,
-      "sha256": "ad2316b163452c2fe0257bc4af98ca217e7d3d373e61c6a38c87be3870ecb00a",
+      "bytes": 30512,
+      "sha256": "48d4f09d2a4da43e0837170f23397bf59e22485bf57153513e4fc0e304263d84",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "ad2316b163452c2fe0257bc4af98ca217e7d3d373e61c6a38c87be3870ecb00a",
-      "modification_status": "unchanged"
+      "modification_status": "modified_for_public_refactor"
     },
     {
       "path": "tests/test_runtime_existing_state.py",
@@ -2640,12 +2670,12 @@
     },
     {
       "path": "tests/test_session_report.py",
-      "bytes": 10416,
-      "sha256": "8e93eddfaa6721609f2572727560fb8b6325abf67a3262d469675f7546cbc3fb",
+      "bytes": 10976,
+      "sha256": "125a8182fbae2bd58dea7b5efcfa7ccfed59ecc93a36a8076e4ae8b4c91cad69",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "8e93eddfaa6721609f2572727560fb8b6325abf67a3262d469675f7546cbc3fb",
-      "modification_status": "unchanged"
+      "modification_status": "modified_for_public_refactor"
     },
     {
       "path": "tests/test_shared_file_lock.py",
@@ -2721,12 +2751,12 @@
     },
     {
       "path": "tests/test_stream_recorder.py",
-      "bytes": 6881,
-      "sha256": "553bc40eb4b08c8485e90d200aad902f0695d7207ca63d04bae5ec93bb294598",
+      "bytes": 9593,
+      "sha256": "dcd2d14f2e159d269a1f0988a6be62c7bdab4f2e2d35da19e1462be20d665899",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "553bc40eb4b08c8485e90d200aad902f0695d7207ca63d04bae5ec93bb294598",
-      "modification_status": "unchanged"
+      "modification_status": "modified_for_public_refactor"
     },
     {
       "path": "tests/test_sweep_lottery_pool.py",
@@ -2784,21 +2814,21 @@
     },
     {
       "path": "tests/test_transcript_generation.py",
-      "bytes": 11252,
-      "sha256": "133c7c319134e36836bd89e22ea9774b53583bcdb0b61c6283be18f8f53bc9a0",
+      "bytes": 13300,
+      "sha256": "9a564c6cc49f2c914bb30c2a59dc86dfe93857851869dd3d8bf16a102987ef4e",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "133c7c319134e36836bd89e22ea9774b53583bcdb0b61c6283be18f8f53bc9a0",
-      "modification_status": "unchanged"
+      "modification_status": "modified_for_public_refactor"
     },
     {
       "path": "tests/test_transcript_results.py",
-      "bytes": 22622,
-      "sha256": "3ddd95878bf0ab6696e064f9a0aec5b4060c2224453d9b057ed844656320af52",
+      "bytes": 25492,
+      "sha256": "280c7b88071f67765788778288bc68c93d4ea3df1c0669d86757e3fe1fb47ab9",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "521494920cbb3af27a30285a45a3125ef677e569290706ba2ec2443649a27793",
-      "modification_status": "modified_for_public_beta3"
+      "modification_status": "modified_for_public_refactor"
     },
     {
       "path": "tests/test_usage_attribution.py",
@@ -2937,12 +2967,12 @@
     },
     {
       "path": "tests/test_web_client.py",
-      "bytes": 19305,
-      "sha256": "38875e0ed2b9597a480c598b326c2a5a5d5af56fe1e1e65c132f8821f95a57be",
+      "bytes": 19770,
+      "sha256": "8a9abbd467cbf112182305bd64e97d997eb1141e7eaa03a279937bca1793405e",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "38875e0ed2b9597a480c598b326c2a5a5d5af56fe1e1e65c132f8821f95a57be",
-      "modification_status": "unchanged"
+      "modification_status": "modified_for_public_refactor"
     },
     {
       "path": "tests/test_worker_auto_cleanup.py",
@@ -2960,25 +2990,25 @@
       "origin": "public_document_or_packaging_or_regenerated_manifest"
     },
     {
-      "path": "web/dist/assets/index-B4NbPR9A.css",
-      "origin": "public_beta3_parallel_asr",
-      "bytes": 18705,
-      "sha256": "fa0d1efc111ee9fb942b1cd4d05dc519d8286fcb14d113454be18bced8d7d9ef"
+      "path": "web/dist/assets/index-53NLhkTh.js",
+      "origin": "public_refactor",
+      "bytes": 260767,
+      "sha256": "8072a198ead3894b39b6d5cb53e8f425c2de6f26bc982f16b09d4c07a2305f77"
     },
     {
-      "path": "web/dist/assets/index-CM-m927V.js",
-      "origin": "public_beta3_parallel_asr",
-      "bytes": 273861,
-      "sha256": "e981355036c8ed6d5a4be47334c1fbf0318b576ab7980c5ac1bd3679a4bcfc78"
+      "path": "web/dist/assets/index-BB9-R21H.css",
+      "origin": "public_refactor",
+      "bytes": 19527,
+      "sha256": "0e4fdf6a0b79fc4a9334a0675672bb60d8ce30427e065bba7a4b7595c770472a"
     },
     {
       "path": "web/dist/index.html",
       "bytes": 667,
-      "sha256": "90b6a613d884480f165e469e8ec2e72d54e0262c1959c04d24566a7e52c37b1f",
+      "sha256": "572795e919133d814cdf3c460c4aa832c3b035ed5dae65e8244003d61701de45",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "b303ac9e683b7bdc9151667643b0d5c1992c897bae8bac6352f0c5d5b8dda08f",
-      "modification_status": "modified_for_public_beta3"
+      "modification_status": "modified_for_public_refactor"
     },
     {
       "path": "web/index.html",
@@ -3009,72 +3039,78 @@
     },
     {
       "path": "web/src/App.vue",
-      "bytes": 4451,
-      "sha256": "d6479015c2ff7602abffab25aef6db1ed64846bd5b4e0ed7bdb5dfdf5f053cff",
+      "bytes": 4193,
+      "sha256": "cf3591a9ca811e5ad899fea39c8de99ad206d96a1506ab3845861e78eaf0af5b",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "d6479015c2ff7602abffab25aef6db1ed64846bd5b4e0ed7bdb5dfdf5f053cff",
-      "modification_status": "unchanged"
+      "modification_status": "modified_for_public_refactor"
     },
     {
       "path": "web/src/components/AsrStatusCard.vue",
-      "bytes": 34156,
-      "sha256": "01ab2da4f60fef6a8fb9760ced5cdd03792293ad49efeea760da5c026b4d7ce4",
+      "bytes": 30750,
+      "sha256": "eb42e3a7447bac3a7ec430b942adce097f14d908cdd949a79e4cb4720f567d4f",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "61c0025a0f524e69842f24c90ffbff00d7707be7202c943f38818df5b4cb04bf",
-      "modification_status": "modified_for_public_beta3"
+      "modification_status": "modified_for_public_refactor"
     },
     {
       "path": "web/src/components/BrowserLoginGuide.vue",
-      "bytes": 11055,
-      "sha256": "7d619010576de028f3ca24b2e9b1afac0abee8d648e2a1618a56c0bdf642f44d",
+      "bytes": 10311,
+      "sha256": "a7e1871327d6ed9baad67396236818aa1eee5ba7ef97d2bb2d5fde02c874f079",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "7d619010576de028f3ca24b2e9b1afac0abee8d648e2a1618a56c0bdf642f44d",
-      "modification_status": "unchanged"
+      "modification_status": "modified_for_public_refactor"
     },
     {
       "path": "web/src/components/DanmuFeed.vue",
-      "bytes": 3906,
-      "sha256": "3787ddb20c260a71f08501cee0bc49ba79d7127cfc82abb3d60ac6e3db9607a5",
+      "bytes": 3667,
+      "sha256": "b1181b9355a8cbdd96a5958c1ace551e4e4e8c34de8bd2602683477e335ae1f6",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "3787ddb20c260a71f08501cee0bc49ba79d7127cfc82abb3d60ac6e3db9607a5",
-      "modification_status": "unchanged"
+      "modification_status": "modified_for_public_refactor"
     },
     {
       "path": "web/src/components/FeishuNotifications.vue",
       "origin": "public_beta2_notification_feature",
-      "bytes": 14766,
-      "sha256": "040a868e0cb0b231a2910173a8648773746e05d0c902266a61f7a7969a138d67"
+      "bytes": 14203,
+      "sha256": "9835424b881041596673d3f51e5bd7f94ddd1bb32d5e8c5c29dc36517df3c321"
     },
     {
       "path": "web/src/components/KpiCard.vue",
-      "bytes": 770,
-      "sha256": "c8038b926adf3393140113c8babdd69167adff27348be9f7a88e804d556c9955",
+      "bytes": 627,
+      "sha256": "69d51ff625712946a1342dab200de04462c27445958ab1f914b766c0c46a5b0d",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "c8038b926adf3393140113c8babdd69167adff27348be9f7a88e804d556c9955",
-      "modification_status": "unchanged"
+      "modification_status": "modified_for_public_refactor"
     },
     {
       "path": "web/src/components/LocalMaterials.vue",
-      "bytes": 16448,
-      "sha256": "984ddc069edbe3740900ed5aadeeeb0ab3dfd7181943b08de9fc037e92f34510",
+      "bytes": 16320,
+      "sha256": "4042b9270ebd8c7b338ffcbbe76588c322294e80bcd376a1ae2fb47845293e6a",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "984ddc069edbe3740900ed5aadeeeb0ab3dfd7181943b08de9fc037e92f34510",
-      "modification_status": "unchanged"
+      "modification_status": "modified_for_public_refactor"
     },
     {
       "path": "web/src/components/TrendChart.vue",
-      "bytes": 4974,
-      "sha256": "765d9e0dbd9588fdd4b0bcf8a080f68b4738ab7adc2fb039630d8baf7b8395e1",
+      "bytes": 4660,
+      "sha256": "1e3c9a68b5b3e6163024c6ffda14ea2710e52731411e004e2e31f326f871d341",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "765d9e0dbd9588fdd4b0bcf8a080f68b4738ab7adc2fb039630d8baf7b8395e1",
-      "modification_status": "unchanged"
+      "modification_status": "modified_for_public_refactor"
+    },
+    {
+      "path": "web/src/components/UsageDetails.vue",
+      "origin": "public_refactor",
+      "bytes": 3473,
+      "sha256": "e6a7a190f4e0e558403d8919696312bf1345982513973231dc6c55e60f1d1c62"
     },
     {
       "path": "web/src/main.js",
@@ -3087,12 +3123,12 @@
     },
     {
       "path": "web/src/materials.js",
-      "bytes": 16436,
-      "sha256": "df7233a264d2b1c839df27b7b1593d439106aaee4aa8beec45b768fe4a8c586b",
+      "bytes": 15844,
+      "sha256": "f6e0b4399ef224caf5bc1b49d4f342df11c6ed3876110b54d4774be33b35e7b2",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "df7233a264d2b1c839df27b7b1593d439106aaee4aa8beec45b768fe4a8c586b",
-      "modification_status": "unchanged"
+      "modification_status": "modified_for_public_refactor"
     },
     {
       "path": "web/src/router.js",
@@ -3105,66 +3141,66 @@
     },
     {
       "path": "web/src/store.js",
-      "bytes": 21323,
-      "sha256": "a5c9163237131bd7ebd8d72d46f93eebfa0590f9a3ac88627e25cabdc00c7b79",
+      "bytes": 18568,
+      "sha256": "888609525e91b782fb0f9bf55a57e69873083ef2213b04bbc9bcbbe08145bab3",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "427dc1d9496b07d74d1a4c0a84997b8f30e38a48ce01ad344957882e4cb52c0e",
-      "modification_status": "modified_for_public_beta3"
+      "modification_status": "modified_for_public_refactor"
     },
     {
       "path": "web/src/styles.css",
-      "bytes": 12678,
-      "sha256": "a87265b3412d068cd3da70e8b4542b18ea67f165a3e43b1bc26ea8cc6d0ff1f5",
+      "bytes": 12819,
+      "sha256": "ef7b6bfa799ea32164fe9dda4d0248d5ddcf8902a6b6f4525f53d494dc29a697",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "a87265b3412d068cd3da70e8b4542b18ea67f165a3e43b1bc26ea8cc6d0ff1f5",
-      "modification_status": "unchanged"
+      "modification_status": "modified_for_public_refactor"
     },
     {
       "path": "web/src/utils.js",
-      "bytes": 1302,
-      "sha256": "20cd421d4b9ff577b8681941883b660e19cbbd8fd8ae86eddb21fdb24c640128",
+      "bytes": 1588,
+      "sha256": "d60335af347b0e48d336e71dc9c55d10fd3285a3b0faed6739a50742e44c9998",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "20cd421d4b9ff577b8681941883b660e19cbbd8fd8ae86eddb21fdb24c640128",
-      "modification_status": "unchanged"
+      "modification_status": "modified_for_public_refactor"
     },
     {
       "path": "web/src/views/Anchors.vue",
-      "bytes": 16197,
-      "sha256": "b248560948c73fb054d34b9a9529a921bb74162439a5e35b85e107efcfec8595",
+      "bytes": 14510,
+      "sha256": "053fc1c16669ef6ddcc450cb9a04a3d1662a49acf5556c1a3c574e89a67435d5",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "b248560948c73fb054d34b9a9529a921bb74162439a5e35b85e107efcfec8595",
-      "modification_status": "unchanged"
+      "modification_status": "modified_for_public_refactor"
     },
     {
       "path": "web/src/views/Live.vue",
-      "bytes": 10244,
-      "sha256": "196447f2e3aad34c2d966da4ac18a52ca49e98295670c0de1db244aa26bed9a6",
+      "bytes": 8799,
+      "sha256": "6839d074f7bc6fbdf83f46013bcf05a5d81058701c861b78eee745b9a28e41c9",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "196447f2e3aad34c2d966da4ac18a52ca49e98295670c0de1db244aa26bed9a6",
-      "modification_status": "unchanged"
+      "modification_status": "modified_for_public_refactor"
     },
     {
       "path": "web/src/views/Review.vue",
-      "bytes": 36211,
-      "sha256": "c551bc67180c9917de69b02a91de79db64d7df3fd386dc3161e2029eaf0aabff",
+      "bytes": 32323,
+      "sha256": "9b6dcae74bc355e7e54ac246a66a09d47c52335b58f04aab64fa50d573a2ead4",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "c551bc67180c9917de69b02a91de79db64d7df3fd386dc3161e2029eaf0aabff",
-      "modification_status": "unchanged"
+      "modification_status": "modified_for_public_refactor"
     },
     {
       "path": "web/src/views/Settings.vue",
-      "bytes": 39042,
-      "sha256": "b1f33300fa3741c1a9bef38a9105edb71fb1045e8d5576640d7601ff0d20d7e8",
+      "bytes": 34719,
+      "sha256": "47ca13a472beedd3d7d34345dedc750beffc7387388e81341a7c81914f34c713",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "d52197e36c7998226e3364019843767c9556a1c4dfe0d5244e5364910854131d",
-      "modification_status": "modified_for_public_beta2"
+      "modification_status": "modified_for_public_refactor"
     },
     {
       "path": "web/tools/shot.mjs",
@@ -3177,12 +3213,12 @@
     },
     {
       "path": "web/tools/test-ai-controls.mjs",
-      "bytes": 18806,
-      "sha256": "0c8b363ef2ad6c9b2aa5e358d4754c946ce9c8ae1ebc70456b4c1fbdc6c51099",
+      "bytes": 19294,
+      "sha256": "1bf6a614cb86a7cd25bae8715a2b7fbd35f8584c84855347b7d8ebe92c6691d7",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "0c8b363ef2ad6c9b2aa5e358d4754c946ce9c8ae1ebc70456b4c1fbdc6c51099",
-      "modification_status": "unchanged"
+      "modification_status": "modified_for_public_refactor"
     },
     {
       "path": "web/tools/test-asr-status.mjs",
@@ -3219,12 +3255,12 @@
     },
     {
       "path": "web/tools/test-live-roster.mjs",
-      "bytes": 5234,
-      "sha256": "2d1822f418f47bcfd19960273d5520d1c2a4f9b267087c340528368fb69e28f4",
+      "bytes": 5430,
+      "sha256": "67b8047feb6101f38fbf87f40925808829f5b00a2856ae447031d48964e28aaa",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "2d1822f418f47bcfd19960273d5520d1c2a4f9b267087c340528368fb69e28f4",
-      "modification_status": "unchanged"
+      "modification_status": "modified_for_public_refactor"
     },
     {
       "path": "web/tools/test-local-access.mjs",
@@ -3282,21 +3318,21 @@
     },
     {
       "path": "web/tools/test-usage-prices.mjs",
-      "bytes": 21816,
-      "sha256": "ebbaf685acf7581a5faa953064bfd443760cd312d3d805dc1d1c6fca11077679",
+      "bytes": 21924,
+      "sha256": "59619241680b7725a123f292fced7ca4281d8030cbfff21801451e4394c2ba99",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "ebbaf685acf7581a5faa953064bfd443760cd312d3d805dc1d1c6fca11077679",
-      "modification_status": "unchanged"
+      "modification_status": "modified_for_public_refactor"
     },
     {
       "path": "web/tools/test-worker-freshness.mjs",
-      "bytes": 16801,
-      "sha256": "8fec8b3755159b21106e995ff1330e8424c50809aec52f1a84e2c48c36e23ab2",
+      "bytes": 16909,
+      "sha256": "ee8121921003e22fe96c8d9448015967fb0495e02f0cc72e161a2607c52de45e",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "8fec8b3755159b21106e995ff1330e8424c50809aec52f1a84e2c48c36e23ab2",
-      "modification_status": "unchanged"
+      "modification_status": "modified_for_public_refactor"
     },
     {
       "path": "web/vite.config.js",

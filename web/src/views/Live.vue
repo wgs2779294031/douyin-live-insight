@@ -1,6 +1,7 @@
 <script setup>
-import { ref, computed, watch, onMounted, onUnmounted } from 'vue'
-import { useBoard, api } from '../store'
+import { ref, computed, watch, onMounted } from 'vue'
+import { useBoard, api, useInterval } from '../store'
+import { fmtN, fmtTime } from '../utils'
 import KpiCard from '../components/KpiCard.vue'
 import TrendChart from '../components/TrendChart.vue'
 import DanmuFeed from '../components/DanmuFeed.vue'
@@ -10,17 +11,13 @@ const active = ref('')
 
 // 采集存活总览：八路里几路停写（2026-10-22 全停 7.5 小时没人发现的教训）
 const health = ref(null)
-let healthTimer = null
-onMounted(async () => {
-  const tick = async () => {
-    try {
-      health.value = await api.anchorsHealth()
-    } catch (e) { /* 接口失败不打扰主视图 */ }
-  }
-  tick()
-  healthTimer = setInterval(tick, 30000)
-})
-onUnmounted(() => clearInterval(healthTimer))
+async function readHealth() {
+  try {
+    health.value = await api.anchorsHealth()
+  } catch (e) { /* 接口失败不打扰主视图 */ }
+}
+onMounted(readHealth)
+useInterval(readHealth, 30000)
 
 const collectProblem = computed(() => {
   const h = health.value
@@ -31,7 +28,7 @@ const collectProblem = computed(() => {
 })
 
 const snap = computed(() => board.snapshot)
-const tags = computed(() => (snap.value && snap.value.tags) || [])
+const tags = computed(() => snap.value?.tags || [])
 
 watch(
   tags,
@@ -70,26 +67,10 @@ const probeNotice = computed(() => {
     : '尚无有效开播探测，开播状态待确认。'
 })
 
-function fmtN(n) {
-  if (n == null) return '—'
-  if (n >= 100000000) return (n / 100000000).toFixed(1) + '亿'
-  if (n >= 10000) return (n / 10000).toFixed(1) + 'w'
-  return String(n)
-}
-function fmtTime(ts) {
-  if (!ts) return '—'
-  return new Date(ts * 1000).toTimeString().slice(0, 8)
-}
-
-const onlineSeries = computed(() => {
-  if (!t.value) return []
-  return [{ name: '在线', color: '#4c8dff', points: t.value.online_series || [] }]
-})
-
-const isCold = computed(() => t.value && t.value.cold && t.value.cold.state === 'cold')
-const questions = computed(() => (t.value && t.value.questions) || [])
-const suggestions = computed(() => (t.value && t.value.suggestions) || [])
-const feed = computed(() => (t.value && t.value.recent_danmaku) || [])
+const eventLabels = { danmaku: '弹幕', enter: '进入', like: '点赞', gift: '礼物' }
+const onlineSeries = computed(() => [{ name: '在线', color: '#4c8dff', points: t.value?.online_series || [] }])
+const isCold = computed(() => t.value?.cold?.state === 'cold')
+const feed = computed(() => t.value?.recent_danmaku || [])
 </script>
 
 <template>
@@ -145,10 +126,7 @@ const feed = computed(() => (t.value && t.value.recent_danmaku) || [])
       </div>
 
       <div class="grid-kpi">
-        <KpiCard k="今日弹幕" :v="fmtN(t.totals.danmaku)" />
-        <KpiCard k="今日进入" :v="fmtN(t.totals.enter)" />
-        <KpiCard k="今日点赞" :v="fmtN(t.totals.like)" />
-        <KpiCard k="今日礼物" :v="fmtN(t.totals.gift)" />
+        <KpiCard v-for="(label, key) in eventLabels" :key="key" :k="'今日' + label" :v="fmtN(t.totals[key])" />
       </div>
       <div class="card" style="margin-top: 14px">
         <h3>在线人数走势<span class="sub">近 3 分钟</span></h3>
@@ -185,24 +163,13 @@ const feed = computed(() => (t.value && t.value.recent_danmaku) || [])
         <TrendChart :series="onlineSeries" :height="150" />
       </div>
 
-      <div class="card" style="margin-bottom: 14px; display: flex; gap: 22px; flex-wrap: wrap">
-        <span class="meta" style="font-size: 12px; color: var(--dim)">
-          弹幕 <b style="color: var(--ink); font-size: 15px; margin-left: 4px">{{ fmtN(t.totals.danmaku) }}</b>
+      <div class="card totals">
+        <span v-for="(label, key) in eventLabels" :key="key" class="meta">{{ label }} <b>{{ fmtN(t.totals[key]) }}</b></span>
+        <span v-if="t.portrait_ts" class="meta">
+          画像快照 <b>{{ fmtTime(t.portrait_ts) }}</b>
         </span>
-        <span class="meta" style="font-size: 12px; color: var(--dim)">
-          进入 <b style="color: var(--ink); font-size: 15px; margin-left: 4px">{{ fmtN(t.totals.enter) }}</b>
-        </span>
-        <span class="meta" style="font-size: 12px; color: var(--dim)">
-          点赞 <b style="color: var(--ink); font-size: 15px; margin-left: 4px">{{ fmtN(t.totals.like) }}</b>
-        </span>
-        <span class="meta" style="font-size: 12px; color: var(--dim)">
-          礼物 <b style="color: var(--ink); font-size: 15px; margin-left: 4px">{{ fmtN(t.totals.gift) }}</b>
-        </span>
-        <span v-if="t.portrait_ts" class="meta" style="font-size: 12px; color: var(--dim)">
-          画像快照 <b style="color: var(--ink); font-size: 15px; margin-left: 4px">{{ fmtTime(t.portrait_ts) }}</b>
-        </span>
-        <span v-if="t.consumption_intent" class="meta" style="font-size: 12px; color: var(--dim)">
-          消费意向 <b style="color: var(--ink); font-size: 15px; margin-left: 4px">{{ t.consumption_intent.level || '—' }}</b>
+        <span v-if="t.consumption_intent" class="meta">
+          消费意向 <b>{{ t.consumption_intent.level || '—' }}</b>
         </span>
       </div>
 
@@ -216,8 +183,8 @@ const feed = computed(() => (t.value && t.value.recent_danmaku) || [])
         <div class="stack">
           <div class="card">
             <h3>观众在问什么<span class="sub">提问聚类 Top5</span></h3>
-            <ul v-if="questions.length" class="list">
-              <li v-for="(q, i) in questions" :key="i">
+            <ul v-if="t.questions?.length" class="list">
+              <li v-for="(q, i) in t.questions" :key="i">
                 <span class="q">{{ q.topic || '—' }}</span>
                 <span class="n">×{{ q.count || 0 }}</span>
                 <div v-if="q.examples && q.examples.length" class="ex">如：{{ q.examples[0] }}</div>
@@ -228,8 +195,8 @@ const feed = computed(() => (t.value && t.value.recent_danmaku) || [])
 
           <div class="card">
             <h3>LLM 给主播的建议</h3>
-            <ul v-if="suggestions.length" class="list">
-              <li v-for="(s, i) in suggestions" :key="i" class="arrow">{{ s }}</li>
+            <ul v-if="t.suggestions?.length" class="list">
+              <li v-for="(s, i) in t.suggestions" :key="i" class="arrow">{{ s }}</li>
             </ul>
             <div v-else class="empty">暂无建议</div>
           </div>
@@ -237,9 +204,9 @@ const feed = computed(() => (t.value && t.value.recent_danmaku) || [])
           <div v-if="t.activity_layers" class="card">
             <h3>活跃分层</h3>
             <div style="display: flex; gap: 16px; font-size: 12px; color: var(--dim)">
-              <span>高 <b style="color: var(--ink)">{{ (t.activity_layers.high || []).length }}</b></span>
-              <span>中 <b style="color: var(--ink)">{{ (t.activity_layers.mid || []).length }}</b></span>
-              <span>低 <b style="color: var(--ink)">{{ (t.activity_layers.low || []).length }}</b></span>
+              <span v-for="(label, key) in { high: '高', mid: '中', low: '低' }" :key="key">
+                {{ label }} <b style="color: var(--ink)">{{ (t.activity_layers[key] || []).length }}</b>
+              </span>
             </div>
           </div>
         </div>
@@ -247,3 +214,9 @@ const feed = computed(() => (t.value && t.value.recent_danmaku) || [])
     </template>
   </template>
 </template>
+
+<style scoped>
+.totals { margin-bottom: 14px; display: flex; gap: 22px; flex-wrap: wrap; }
+.totals .meta { font-size: 12px; color: var(--dim); }
+.totals b { color: var(--ink); font-size: 15px; margin-left: 4px; }
+</style>

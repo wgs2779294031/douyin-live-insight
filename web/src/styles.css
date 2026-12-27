@@ -53,12 +53,12 @@ input, select { font: inherit; }
   padding: 14px 0; gap: 6px;
   position: sticky; top: 0; height: 100vh;
 }
-.nav .logo {
-  width: 34px; height: 34px; border-radius: 9px;
+.nav .logo, .login .logo {
   background: linear-gradient(135deg, var(--blue), #7a5cff);
   display: grid; place-items: center;
-  font-weight: 800; font-size: 15px; color: #fff; margin-bottom: 10px;
+  font-weight: 800; color: #fff;
 }
+.nav .logo { width: 34px; height: 34px; border-radius: 9px; font-size: 15px; margin-bottom: 10px; }
 .nav .item {
   width: 58px; padding: 9px 0; border-radius: 10px;
   display: flex; flex-direction: column; align-items: center; gap: 3px;
@@ -68,7 +68,7 @@ input, select { font: inherit; }
 .nav .item:hover { color: var(--ink-2); background: var(--panel); }
 .nav .item.on { color: var(--blue); background: rgba(76, 141, 255, .12); border-color: rgba(76, 141, 255, .3); }
 .nav .item .ico { font-size: 17px; line-height: 1; }
-.nav .spacer { flex: 1; }
+.nav .spacer, .topbar .spacer { flex: 1; }
 .nav .who { font-size: 10px; color: var(--dim-2); text-align: center; padding: 0 4px; word-break: break-all; }
 
 .main { flex: 1; min-width: 0; display: flex; flex-direction: column; }
@@ -81,7 +81,6 @@ input, select { font: inherit; }
 }
 .topbar h1 { font-size: 16px; font-weight: 600; }
 .topbar .meta { font-size: 12px; color: var(--dim); }
-.topbar .spacer { flex: 1; }
 
 .content { padding: 18px 20px 40px; flex: 1; }
 
@@ -119,6 +118,12 @@ input, select { font: inherit; }
   margin-bottom: 10px; letter-spacing: .02em;
 }
 .card > h3 .sub { font-weight: 400; color: var(--dim-2); font-size: 11px; }
+
+.board-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+.board-table thead tr { color: var(--dim); font-size: 12px; text-align: left; }
+.board-table .data-row { border-top: 1px solid var(--line-soft); }
+.board-table th, .board-table td:not([colspan]) { padding: var(--cell-padding, 8px); }
+.board-table th:last-child, .board-table td:last-child:not([colspan]) { text-align: right; }
 
 .grid-kpi { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; }
 .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
@@ -176,14 +181,13 @@ input, select { font: inherit; }
 .feed .t { color: var(--dim-2); font-size: 11px; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .feed .u { color: var(--blue); white-space: nowrap; }
 .feed .x { color: var(--ink-2); word-break: break-word; }
-.feed .row.gift .u { color: var(--amber); }
-.feed .row.gift .x { color: var(--amber); }
+.feed .row.gift .u, .feed .row.gift .x { color: var(--amber); }
 .feed-hint { font-size: 11px; color: var(--dim-2); font-weight: 400; }
 
 /* 图表 */
 .chart { width: 100%; display: block; overflow: visible; }
-.chart .axis { stroke: var(--line-soft); stroke-width: 1; }
-.chart .grid-line { stroke: var(--line-soft); stroke-width: 1; stroke-dasharray: 3 4; opacity: .7; }
+.chart .axis, .chart .grid-line { stroke: var(--line-soft); stroke-width: 1; }
+.chart .grid-line { stroke-dasharray: 3 4; opacity: .7; }
 .chart text { fill: var(--dim-2); font-size: 10px; }
 .chart .line { fill: none; stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
 .chart .area { opacity: .13; }
@@ -203,7 +207,6 @@ input, select { font: inherit; }
   margin-top: 12px; font-size: 12px; color: var(--ink-2);
 }
 .budget-edit label { color: var(--dim); }
-.budget-edit .muted { color: var(--dim-2); font-size: 11px; }
 .muted { color: var(--dim-2); font-size: 11px; }
 
 .tabs { display: flex; gap: 6px; flex-wrap: wrap; }
@@ -225,11 +228,7 @@ input, select { font: inherit; }
   width: 340px; background: var(--panel); border: 1px solid var(--line);
   border-radius: 16px; padding: 28px 26px; box-shadow: var(--shadow);
 }
-.login .logo {
-  width: 40px; height: 40px; border-radius: 11px;
-  background: linear-gradient(135deg, var(--blue), #7a5cff);
-  display: grid; place-items: center; font-weight: 800; color: #fff; margin-bottom: 14px;
-}
+.login .logo { width: 40px; height: 40px; border-radius: 11px; margin-bottom: 14px; }
 .login h2 { font-size: 18px; margin-bottom: 4px; }
 .login .hint { font-size: 12px; color: var(--dim); margin-bottom: 18px; }
 .login label { display: block; font-size: 12px; color: var(--dim); margin: 12px 0 5px; }
@@ -298,7 +297,6 @@ input, select { font: inherit; }
   .tab { flex: 0 0 auto; white-space: nowrap; }
 
   .card { padding: 11px 12px; }
-  .card > h3 { font-size: 12px; }
   .card > h3 { flex-wrap: wrap; }
   .card > h3 .sub { font-size: 10px; }  /* 副标题保留（"近 3 分钟"这类是判读依据） */
   .banner { font-size: 12px; line-height: 1.6; }

@@ -36,7 +36,6 @@
 from __future__ import annotations
 
 import argparse
-import json
 import os
 import sys
 import time
@@ -50,6 +49,8 @@ from feishu_sink import (  # noqa: E402
     FeishuConfigError,
     FeishuSinkConfig,
     TenantTokenProvider,
+    _api_response,
+    _auth_headers,
     build_row,
     build_record_payload,
     load_feishu_config,
@@ -78,18 +79,7 @@ def _http(method: str, url: str, headers: Dict[str, str],
 
     resp = requests.request(method, url, headers=headers, json=payload,
                             timeout=timeout)
-    try:
-        body = resp.json()
-    except Exception:  # noqa: BLE001 - 网关 5xx 可能返回 HTML
-        body = {}
-    if not isinstance(body, dict):
-        body = {}
-    return int(resp.status_code), body
-
-
-def _auth_headers(token: str) -> Dict[str, str]:
-    return {"Authorization": f"Bearer {token}",
-            "Content-Type": "application/json; charset=utf-8"}
+    return _api_response(resp)  # 网关 5xx 可能返回 HTML
 
 
 def _api_transport(url: str, headers: Dict[str, str],
@@ -202,11 +192,7 @@ def step1_config(cfg: FeishuSinkConfig, targets, multi: bool) -> bool:
 def step2_token(cfg: FeishuSinkConfig
                 ) -> Tuple[bool, Optional[TenantTokenProvider], Optional[str]]:
     print("\n[2] 凭证与权限（换取 tenant_access_token）")
-    provider = TenantTokenProvider(
-        app_id=cfg.app_id, app_secret=cfg.app_secret,
-        transport=_api_transport, api_base=cfg.api_base, timeout=cfg.timeout_seconds,
-        refresh_margin_seconds=cfg.token_refresh_margin_seconds,
-    )
+    provider = TenantTokenProvider.from_config(cfg, _api_transport)
     try:
         token = provider.get()
     except FeishuApiError as e:
@@ -224,14 +210,18 @@ def step2_token(cfg: FeishuSinkConfig
     return True, provider, token
 
 
-def step3_fields(cfg: FeishuSinkConfig, token: str, targets) -> bool:
-    print("\n[3] 数据表字段核对（表 ID、应用是否已加入、列名与列类型）")
-    expected = _expected_fields()
-    all_ok = True
+def _table_urls(cfg, targets, suffix):
+    base = f"{cfg.api_base.rstrip('/')}/open-apis/bitable/v1/apps/{cfg.app_token}/tables"
     for tag, label, tid in targets:
         print(f"    --- {label} → {tid} ---")
-        url = (f"{cfg.api_base.rstrip('/')}/open-apis/bitable/v1/apps/"
-               f"{cfg.app_token}/tables/{tid}/fields?page_size=100")
+        yield f"{base}/{tid}/{suffix}"
+
+
+def step3_fields(cfg: FeishuSinkConfig, token: str, targets) -> bool:
+    print("\n[3] 数据表字段核对（表 ID、应用是否已加入、列名与列类型）")
+    expected = {key: _expected_type_code(value) for key, value in _expected_fields().items()}
+    all_ok = True
+    for url in _table_urls(cfg, targets, "fields?page_size=100"):
         try:
             status, body = _http("GET", url, _auth_headers(token), None,
                                  cfg.timeout_seconds)
@@ -255,25 +245,19 @@ def step3_fields(cfg: FeishuSinkConfig, token: str, targets) -> bool:
         if missing:
             print(f"{_BAD} 缺 {len(missing)} 列：{'、'.join(missing)}")
             print("      照下面这份列清单在表里补列（列名必须逐字符一致）：")
-            for k, v in expected.items():
+            for k, want in expected.items():
                 mark = "缺" if k in missing else "有"
-                print(f"        [{mark}] {k:<26s} 应为 {_TYPE_NAMES[_expected_type_code(v)]}")
+                print(f"        [{mark}] {k:<26s} 应为 {_TYPE_NAMES[want]}")
             all_ok = False
         else:
             print(f"{_OK} {len(expected)} 列全部存在")
 
-        type_bad = []
-        for k, v in expected.items():
-            if k not in actual:
-                continue
-            want = _expected_type_code(v)
-            got = actual[k]
-            if got != want:
-                type_bad.append((k, _TYPE_NAMES.get(got, f"type={got}"),
-                                 _TYPE_NAMES[want]))
+        type_bad = [k for k, want in expected.items() if k in actual and actual[k] != want]
         if type_bad:
             print(f"{_WARN} {len(type_bad)} 列类型不一致（飞书可能报 1254015）：")
-            for k, got, want in type_bad[:10]:
+            for k in type_bad[:10]:
+                got = _TYPE_NAMES.get(actual[k], f"type={actual[k]}")
+                want = _TYPE_NAMES[expected[k]]
                 print(f"        {k:<26s} 线上是「{got}」，应为「{want}」")
         elif not missing:
             print(f"{_OK} 列类型与落盘值一致")
@@ -291,10 +275,7 @@ def step4_write(cfg: FeishuSinkConfig, provider: TenantTokenProvider, targets) -
     row["ts"] = int(time.time())          # 带真实时间，便于在表里找到
     row["date"] = time.strftime("%Y-%m-%d")
     all_ok = True
-    for tag, label, tid in targets:
-        print(f"    --- {label} → {tid} ---")
-        base = (f"{cfg.api_base.rstrip('/')}/open-apis/bitable/v1/apps/"
-                f"{cfg.app_token}/tables/{tid}/records")
+    for base in _table_urls(cfg, targets, "records"):
         try:
             token = provider.get()
         except Exception as e:  # noqa: BLE001

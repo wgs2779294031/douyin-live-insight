@@ -11,14 +11,16 @@ from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 import copy
 import hashlib
 import json
-import math
 import os
 from pathlib import Path
 import re
 import time
 
 from scripts import audio_segments as audio
+from scripts.audio_segments import DAY_FOLDER as _DAY, SEGMENT_FILE as _SEGMENT
+from scripts.audio_storage import STATUS_COUNTS
 from scripts import transcript_results as results
+from scripts.record_io import checksum_matches, finite, has_schema, sealed as _sealed
 
 SCAN_INTERVAL = 10.0
 SCAN_ITEMS = 16
@@ -34,8 +36,7 @@ RETRY_DELAYS = (30.0, 120.0, 300.0)
 ATTEMPT_LIMIT = 3
 BUSY_INTERVAL = 2.0
 _DEFERRED = object()
-_SEGMENT = re.compile(r"seg_([0-9]{4,})\.flv\Z")
-_DAY = re.compile(r"audio_(.+)_([0-9]{4}-[0-9]{2}-[0-9]{2})\Z")
+_RETRY_FIELDS = {"pending": "attempts", "retryable": "attempts", "projection_pending": "projection_attempts"}
 _SAFE = set("complete projection_pending result_missing attempt_pending attempt_failed attempt_missing "
     "attempt_invalid attempt_lineage_mismatch result_generation_missing predecessors_invalid source_missing "
     "source_changed source_unconfirmed invalid_closure invalid_segment invalid_segment_name linked_path "
@@ -56,12 +57,7 @@ def _reason(value, fallback="evidence_blocked"):
 
 
 def _finite(value, maximum=10 ** 15):
-    return type(value) in (int, float) and math.isfinite(value) and 0 <= value <= maximum
-
-
-def _sealed(value):
-    raw = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8")
-    return dict(value, checksum=hashlib.sha256(raw).hexdigest())
+    return finite(value) and 0 <= value <= maximum
 
 
 def _stat(path, *, links=False):
@@ -120,27 +116,21 @@ class _DayCursor:
                 continue
             self.replaying = False
             self.position += 1
-            if self.phase == 0 and name.startswith("seg_") and name.endswith(".json"):
-                self.yielded = True
-                return name[:-5] + ".flv"
-            if self.phase == 1 and name.startswith("seg_") and name.endswith(".flv"):
-                if not (self.folder / ".segments" / (name[:-4] + ".json")).exists():
-                    self.yielded = True
-                    return name
-            if (self.phase == 2 and name.startswith("seg_") and name.endswith(".json")
-                    and not name.endswith(".attempt.json")):
-                candidate = name[:-5] + ".flv"
-                if not (self.folder / ".segments" / name).exists() and not (self.folder / candidate).exists():
-                    self.yielded = True
-                    return candidate
-            if self.phase == 2 and name.startswith("seg_") and name.endswith(".attempt.json"):
-                stem = name[:-13]
-                candidate = stem + ".flv"
-                if (not (self.folder / ".results" / (stem + ".json")).exists()
-                        and not (self.folder / ".segments" / (stem + ".json")).exists()
-                        and not (self.folder / candidate).exists()):
-                    self.yielded = True
-                    return candidate
+            suffix = ".flv" if self.phase == 1 else ".json"
+            if not name.startswith("seg_") or not name.endswith(suffix):
+                continue
+            stem = name.removesuffix(suffix)
+            if self.phase == 2 and stem.endswith(".attempt"):
+                stem = stem.removesuffix(".attempt")
+                if (roots[2] / (stem + ".json")).exists():
+                    continue
+            if self.phase and (roots[0] / (stem + ".json")).exists():
+                continue
+            candidate = stem + ".flv"
+            if self.phase == 2 and (self.folder / candidate).exists():
+                continue
+            self.yielded = True
+            return candidate
         if self.phase >= len(roots):
             raise StopIteration
         return None
@@ -197,9 +187,14 @@ class SweepEngine:
         raw = json.dumps(self.dependency_token(), sort_keys=True, default=str, separators=(",", ":")).encode()
         return hashlib.sha256(raw).hexdigest()
 
-    def _empty_model(self):
-        return {"attempts": 0, "lifetime": 0, "wait_seconds": 0, "next_at": 0,
+    def _empty_model(self, lifetime=0):
+        return {"attempts": 0, "lifetime": lifetime, "wait_seconds": 0, "next_at": 0,
                 "last_error": "", "signature": self._signature()}
+
+    @staticmethod
+    def _empty_record(source_token, lifetime=0):
+        return {"attempts": 0, "projection_attempts": 0, "lifetime": lifetime,
+                "wait_seconds": 0, "next_at": 0, "last_error": "", "source_token": source_token}
 
     def _load_state(self):
         try:
@@ -211,8 +206,7 @@ class SweepEngine:
             self._storage_bad = True
             return
         try:
-            payload = {key: item for key, item in value.items() if key != "checksum"}
-            if (_sealed(payload) != value or type(value.get("schema")) is not int or value["schema"] not in (1, 2) or value.get("kind") != "asr_retry"
+            if (not checksum_matches(value) or not has_schema(value, "asr_retry", versions=(1, 2))
                     or value.get("scope") != self.scope or not _finite(value.get("saved_at"))
                     or not isinstance(value.get("entries"), dict) or len(value["entries"]) > self.retry_limit):
                 raise ValueError
@@ -226,14 +220,16 @@ class SweepEngine:
             if not isinstance(cleanup, dict) or len(cleanup) > self.retry_limit:
                 raise ValueError
             for key, entry in cleanup.items():
-                self._validate_cleanup(entry)
-                if key != self._cleanup_key(entry):
+                if key != self._validate_cleanup(entry):
                     raise ValueError
-            self._entries, self._model = value["entries"], model
-            self._cleanup_entries = cleanup
             completed = value.get("last_completed_at")
             if completed is not None and not _finite(completed):
                 raise ValueError
+            # Older workers could persist an unaccepted reservation when a peer
+            # settled. Only discard the exact empty shape, after validation.
+            self._entries = {key: entry for key, entry in value["entries"].items()
+                             if entry != self._empty_record(str(entry["source_token"]))}
+            self._model, self._cleanup_entries = model, cleanup
             self._last_completed = completed
             saved = value["saved_at"]
             self._due = {key: self.now() + self._remaining(entry, saved) for key, entry in self._entries.items()}
@@ -243,18 +239,19 @@ class SweepEngine:
         except (ValueError, KeyError, TypeError):
             self._storage_bad = True
 
+    def _valid_budget(self, entry, reasons):
+        return (isinstance(entry, dict) and type(entry.get("attempts")) is int
+                and 0 <= entry["attempts"] <= self.attempt_limit
+                and type(entry.get("lifetime")) is int and 0 <= entry["lifetime"] <= 2 ** 53 - 1
+                and _finite(entry.get("wait_seconds"), max(self.delays)) and _finite(entry.get("next_at"))
+                and entry.get("last_error", "") in reasons | {""})
+
     def _validate_entry(self, entry, *, model=False):
-        if (type(entry.get("attempts")) is not int or not 0 <= entry["attempts"] <= self.attempt_limit
-                or type(entry.get("lifetime")) is not int or not 0 <= entry["lifetime"] <= 2 ** 53 - 1
-                or not _finite(entry.get("wait_seconds"), max(self.delays)) or not _finite(entry.get("next_at"))
-                or entry.get("last_error", "") not in _SAFE | {""}):
+        token = "signature" if model else "source_token"
+        if not self._valid_budget(entry, _SAFE) or not re.fullmatch(r"[0-9a-f]{64}", str(entry.get(token, ""))):
             raise ValueError
-        if model:
-            if not re.fullmatch(r"[0-9a-f]{64}", str(entry.get("signature", ""))):
-                raise ValueError
-        elif (type(entry.get("projection_attempts")) is not int
-              or not 0 <= entry["projection_attempts"] <= self.attempt_limit
-              or not re.fullmatch(r"[0-9a-f]{64}", str(entry.get("source_token", "")))):
+        if not model and (type(entry.get("projection_attempts")) is not int
+                          or not 0 <= entry["projection_attempts"] <= self.attempt_limit):
             raise ValueError
 
     def _remaining(self, entry, saved):
@@ -275,12 +272,9 @@ class SweepEngine:
     def _validate_cleanup(self, entry):
         if (not isinstance(entry, dict) or set(entry) != {"source_id", "generation", "result_sha256",
                 "attempts", "lifetime", "wait_seconds", "next_at", "last_error"}
-                or self._cleanup_key(entry) is None
-                or type(entry.get("attempts")) is not int or not 0 <= entry["attempts"] <= self.attempt_limit
-                or type(entry.get("lifetime")) is not int or not 0 <= entry["lifetime"] <= 2 ** 53 - 1
-                or not _finite(entry.get("wait_seconds"), max(self.delays)) or not _finite(entry.get("next_at"))
-                or entry.get("last_error") not in _CLEANUP_REASONS | {""}):
+                or (key := self._cleanup_key(entry)) is None or not self._valid_budget(entry, _CLEANUP_REASONS)):
             raise ValueError("cleanup state unavailable")
+        return key
 
     def _save_state(self):
         if self._storage_bad:
@@ -349,13 +343,34 @@ class SweepEngine:
             self._limited = True
         self._cache[key] = {"folder": folder, "name": name, "category": category, "reason": reason,
                             "token": token, "source_token": source_token, "checked": self.now(), "epoch": self._epoch,
-                            "status": dict(status) if status is not None else {"name": name, "result_committed": False,
-                                "current_result": False, "projection_ready": False, "cleanup_eligible": False,
-                                "reusable": False, "audio_cleaned": False, "history_usable": False,
-                                "cleanup_state": "unconfirmed", "cleanup_reason": "", "reason": reason,
-                                "source_id": None, "generation": None, "result_sha256": None}}
+                            "status": dict(status) if status is not None else results.empty_status(name, reason)}
         self._cache.move_to_end(key)
         return self._cache[key]
+
+    def _classify(self, folder, name, status):
+        """Return the work to admit and the matching reason, with duration only for audio work."""
+        reason = _reason(status.get("reason"))
+        if status["current_result"]:
+            if status.get("audio_cleaned") is True:
+                if status.get("history_usable") is True:
+                    return "complete", "complete", None
+                if (not status["projection_ready"] and status.get("cleanup_state") in {"pending", "deleted"}
+                        and not status.get("cleanup_reason")):
+                    return "projection_pending", "projection_pending", None
+            if status["reusable"]:
+                return ("complete" if status["projection_ready"] else "projection_pending"), reason, None
+        if reason not in {"result_missing", "attempt_pending", "attempt_failed"}:
+            return "blocked", reason, None
+        try:
+            closed = audio.verify_closed(self.data, folder, name)
+            intent = results._attempt(self.data, folder, name)
+            if closed["size"] < 4096:
+                return "blocked", "too_small", None
+            seconds = closed["end_ts"] - closed["start_ts"]
+            duration = round(seconds, 2) if _finite(seconds, 86400) and seconds > 0 else None
+            return ("retryable" if intent is not None else "pending"), reason, duration
+        except (OSError, ValueError) as error:
+            return "blocked", _reason(getattr(error, "reason", None), "source_unconfirmed"), None
 
     def _probe(self, folder, name, *, fresh=False):
         key = folder.name + "/" + name
@@ -366,49 +381,30 @@ class SweepEngine:
         if not fresh and old and old["token"] == token and self.now() - old["checked"] < self.verify_interval:
             old["epoch"] = self._epoch
             return key, old
-        duration = None
-        category, reason, status = "blocked", "evidence_blocked", None
-        if not _SEGMENT.fullmatch(name) or name != "seg_%04d.flv" % int(_SEGMENT.fullmatch(name)[1]):
-            reason = "invalid_segment_name"
-        else:
-            previous = self._current, self._state, self._error
-            self._stage(folder, name, "checking")
+        match = _SEGMENT.fullmatch(name)
+        if not match or name != "seg_%04d.flv" % int(match[1]):
+            entry = self._remember(key, folder, name, "blocked", "invalid_segment_name", token, source_token)
+            entry["duration"] = None
+            return key, entry
+        previous = self._current, self._state, self._error
+        self._stage(folder, name, "checking")
+        try:
             try:
-                try:
-                    results._projection_owned(self.data, folder)
-                except (OSError, ValueError) as error:
-                    reason = _reason(getattr(error, "reason", "evidence_blocked"))
-                    return key, self._remember(key, folder, name, category, reason, token, source_token)
-                status = results.validate_success(self.data, folder, name)
-                reason = _reason(status.get("reason"))
-                if (status["current_result"] and status.get("audio_cleaned") is True
-                        and status.get("history_usable") is True):
-                    category, reason = "complete", "complete"
-                elif (status["current_result"] and status.get("audio_cleaned") is True
-                        and not status["projection_ready"]
-                        and status.get("cleanup_state") in {"pending", "deleted"}
-                        and not status.get("cleanup_reason")):
-                    category, reason = "projection_pending", "projection_pending"
-                elif status["current_result"] and status["reusable"]:
-                    category = "complete" if status["projection_ready"] else "projection_pending"
-                elif reason in {"result_missing", "attempt_pending", "attempt_failed"}:
-                    try:
-                        closed = audio.verify_closed(self.data, folder, name)
-                        intent = results._attempt(self.data, folder, name)
-                        if closed["size"] < 4096:
-                            reason = "too_small"
-                        else:
-                            category = "retryable" if intent is not None else "pending"
-                            seconds = closed["end_ts"] - closed["start_ts"]
-                            if _finite(seconds, 86400) and seconds > 0:
-                                duration = round(seconds, 2)
-                    except (OSError, ValueError) as error:
-                        reason = _reason(getattr(error, "reason", "source_unconfirmed"), "source_unconfirmed")
-            finally:
-                self._current, self._state, self._error = previous
-                self._last_progress = self.wall()
+                results._projection_owned(self.data, folder)
+            except (OSError, ValueError) as error:
+                reason = _reason(getattr(error, "reason", None))
+                return key, self._remember(key, folder, name, "blocked", reason, token, source_token)
+            status = results.validate_success(self.data, folder, name)
+            category, reason, duration = self._classify(folder, name, status)
+        finally:
+            self._current, self._state, self._error = previous
+            self._last_progress = self.wall()
         entry = self._remember(key, folder, name, category, reason, token, source_token, status)
         entry["duration"] = duration
+        # A failed read-back can change the intent token without changing the source.
+        if (category in {"pending", "retryable"} and old and "prepare_until" in old
+                and old["source_token"] == source_token and old["prepare_until"] > entry["checked"]):
+            entry["prepare_until"] = old["prepare_until"]
         if category == "complete" and key in self._entries:
             self._entries.pop(key)
             self._due.pop(key, None)
@@ -510,38 +506,37 @@ class SweepEngine:
         status = dict(entry["status"], asr_category=entry["category"], asr_reason=entry["reason"])
         key = self._cleanup_key(status)
         record = self._cleanup_entries.get(key)
-        if self.cleanup_enabled and self._needs_cleanup(entry) and key is None:
-            status["cleanup_schedule_reason"] = "cleanup_binding_conflict"
-        elif (self.cleanup_enabled and self._needs_cleanup(entry) and record is None
-                and len(self._cleanup_entries) >= self.retry_limit):
-            status["cleanup_schedule_reason"] = "cleanup_capacity"
+        if self.cleanup_enabled and self._needs_cleanup(entry):
+            if key is None:
+                status["cleanup_schedule_reason"] = "cleanup_binding_conflict"
+            elif record is None and len(self._cleanup_entries) >= self.retry_limit:
+                status["cleanup_schedule_reason"] = "cleanup_capacity"
         self.storage.observe(entry["folder"], entry["name"], status,
             cleanup_attempts=record["attempts"] if record else 0,
             cleanup_exhausted=bool(record and record["attempts"] >= self.attempt_limit))
 
+    def _backoff(self, record, reason, field="attempts"):
+        delay = self.delays[min(max(record[field] - 1, 0), len(self.delays) - 1)]
+        record.update(last_error=reason, wait_seconds=delay, next_at=self.wall() + delay)
+        return self.now() + delay
+
     def _schedule(self, key, record, error, *, projection=False):
         field = "projection_attempts" if projection else "attempts"
-        record["last_error"] = _reason(error, "projection_failed" if projection else "asr_failed")
-        delay = self.delays[min(max(record[field] - 1, 0), len(self.delays) - 1)]
-        record.update(wait_seconds=delay, next_at=self.wall() + delay)
-        self._due[key] = self.now() + delay
+        reason = _reason(error, "projection_failed" if projection else "asr_failed")
+        self._due[key] = self._backoff(record, reason, field)
         self._save_state()
 
     def _record(self, key, source_token):
+        """Check capacity before writing an intent, without displacing an existing budget."""
         record = self._entries.get(key)
         if record is None or record["source_token"] != source_token:
             if record is None and len(self._entries) >= self.retry_limit:
                 raise ValueError("retry capacity")
-            record = {"attempts": 0, "projection_attempts": 0, "lifetime": (record or {}).get("lifetime", 0),
-                      "wait_seconds": 0, "next_at": 0, "last_error": "", "source_token": source_token}
-            self._entries[key] = record
-            self._due.pop(key, None)
+            record = self._empty_record(source_token, (record or {}).get("lifetime", 0))
         return record
 
     def _save_model_wait(self):
-        delay = self.delays[min(self._model["attempts"] - 1, len(self.delays) - 1)]
-        self._model.update(last_error="model_unavailable", wait_seconds=delay, next_at=self.wall() + delay)
-        self._model_due = self.now() + delay
+        self._model_due = self._backoff(self._model, "model_unavailable")
         self._save_state()
 
     @staticmethod
@@ -559,29 +554,31 @@ class SweepEngine:
                      or status.get("audio_cleaned") is True and status.get("history_usable") is True
                      and status.get("cleanup_state") == "pending" and not status.get("cleanup_reason")))
 
-    def _cleanup_ready(self, entry):
-        if not self.cleanup_enabled:
-            return False
+    def _cleanup_plan(self, entry):
+        """Use only this probe's binding. The writer repeats the decision after a fresh probe."""
         key = self._cleanup_key(entry["status"])
         if key is None:
-            return False
+            return None
         record = self._cleanup_entries.get(key)
         if self._confirmed_deleted(entry):
-            return record is not None
-        return (self._needs_cleanup(entry) and (record is None or record["attempts"] < self.attempt_limit
-                and self.now() >= self._cleanup_due.get(key, 0)))
+            return (key, record, True) if record is not None else None
+        if self.cleanup_enabled and self._needs_cleanup(entry):
+            if record is None or record["attempts"] < self.attempt_limit and self.now() >= self._cleanup_due.get(key, 0):
+                return key, record, False
+        return None
+
+    def _cleanup_ready(self, entry):
+        return self.cleanup_enabled and self._cleanup_plan(entry) is not None
 
     def _save_cleanup_wait(self, key, record, reason):
-        delay = self.delays[min(record["attempts"] - 1, len(self.delays) - 1)]
-        record.update(last_error=reason, wait_seconds=delay, next_at=self.wall() + delay)
-        self._cleanup_due[key] = self.now() + delay
+        self._cleanup_due[key] = self._backoff(record, reason)
         self._save_state()
 
     def _record_cleanup_outcome(self, folder, name, outcome):
         if self.storage is not None:
             self.storage.record_cleanup(folder, name, outcome)
 
-    def _restore_cleanup_reservation(self, key, previous, deadline):
+    def _restore_cleanup_reservation(self, key, previous=None, deadline=0.0):
         if previous is None:
             self._cleanup_entries.pop(key, None)
             self._cleanup_due.pop(key, None)
@@ -595,17 +592,12 @@ class SweepEngine:
         if not self.cleanup_enabled or self._storage_bad or self._stop():
             return entry
         folder, name = entry["folder"], entry["name"]
-        key = self._cleanup_key(entry["status"])
-        if key is None:
+        plan = self._cleanup_plan(entry)
+        if plan is None:
             return entry
-        record = self._cleanup_entries.get(key)
-        if self._confirmed_deleted(entry):
-            if record is not None:
-                self._cleanup_entries.pop(key)
-                self._cleanup_due.pop(key, None)
-                self._save_state()
-            return entry
-        if not self._cleanup_ready(entry):
+        key, record, deleted = plan
+        if deleted:
+            self._restore_cleanup_reservation(key)
             return entry
         if record is None and len(self._cleanup_entries) >= self.retry_limit:
             self._record_cleanup_outcome(folder, name, {"state": "kept", "reason": "cleanup_capacity",
@@ -632,12 +624,12 @@ class SweepEngine:
             raw = audio_cleanup.cleanup_segment(self.data, folder, name)
         except Exception as error:
             raw = {"state": "pending", "reason": getattr(error, "reason", "cleanup_unconfirmed")}
-        state = raw.get("state") if isinstance(raw, dict) else None
-        reason = raw.get("reason") if isinstance(raw, dict) else None
+        if not isinstance(raw, dict):
+            raw = {}
+        state, reason = raw.get("state"), raw.get("reason")
         outcome = {"state": state if isinstance(state, str) and state in {"deleted", "pending", "kept", "busy"} else "pending",
                    "reason": reason if isinstance(reason, str) and reason in _CLEANUP_REASONS else "cleanup_unconfirmed",
-                   "deleted": isinstance(raw, dict) and raw.get("deleted") is True,
-                   "deleted_now": isinstance(raw, dict) and raw.get("deleted_now") is True}
+                   "deleted": raw.get("deleted") is True, "deleted_now": raw.get("deleted_now") is True}
         if outcome["state"] == "busy":
             # The primitive's busy result guarantees zero accepted operation.
             self._restore_cleanup_reservation(key, previous, deadline)
@@ -645,9 +637,7 @@ class SweepEngine:
         else:
             _, entry = self._probe(folder, name, fresh=True)
             if outcome["state"] == "deleted" and self._confirmed_deleted(entry):
-                self._cleanup_entries.pop(key, None)
-                self._cleanup_due.pop(key, None)
-                self._save_state()
+                self._restore_cleanup_reservation(key)
             else:
                 if outcome["state"] == "deleted":
                     outcome.update(state="pending", reason="cleanup_commit_unconfirmed")
@@ -676,6 +666,18 @@ class SweepEngine:
                 else ("dependency_error", "retry_state_unavailable") if self._storage_bad
                 else ("idle", ""))
 
+    def _retry_block(self, key, entry):
+        record = self._entries.get(key)
+        if record and record["source_token"] == entry["source_token"]:
+            field = _RETRY_FIELDS.get(entry["category"], "attempts")
+            if record[field] >= self.attempt_limit:
+                return "retry_exhausted"
+            if self.now() < self._due.get(key, 0):
+                return record.get("last_error", "")  # Optional in older retry records.
+        if "prepare_until" in entry and self.now() < entry["prepare_until"]:
+            return "attempt_failed"
+        return None
+
     def _admit(self, entry, *, backlog):
         """Only the scheduling thread allocates generations and retry budgets."""
         folder, name = entry["folder"], entry["name"]
@@ -683,24 +685,21 @@ class SweepEngine:
             return
         key, entry = self._probe(folder, name, fresh=True)
         kind = entry["category"]
-        if kind not in {"pending", "retryable", "projection_pending"}:
+        if kind not in _RETRY_FIELDS:
             self._cleanup_locked(entry)
             return
-        previous = self._entries.get(key)
-        matching = previous is not None and previous["source_token"] == entry["source_token"]
-        record = previous if matching else {"attempts": 0, "projection_attempts": 0}
-        projection = kind == "projection_pending"
-        field = "projection_attempts" if projection else "attempts"
-        if record[field] >= self.attempt_limit or matching and self.now() < self._due.get(key, 0):
-            self._state, self._error = "backoff", "retry_exhausted" if record[field] >= self.attempt_limit else record["last_error"]
+        blocked = self._retry_block(key, entry)
+        if blocked is not None:
+            self._state, self._error = "backoff", blocked
             return
+        projection = kind == "projection_pending"
+        field = _RETRY_FIELDS[kind]
         if not projection and not self._model_ready:
             signature = self._signature()
             if signature != self._model["signature"]:
-                lifetime = self._model["lifetime"]
                 remaining = min(max(self._model_due - self.now(), BUSY_INTERVAL), max(self.delays))
-                self._model = self._empty_model()
-                self._model.update(signature=signature, lifetime=lifetime, wait_seconds=remaining,
+                self._model = self._empty_model(self._model["lifetime"])
+                self._model.update(signature=signature, wait_seconds=remaining,
                                    next_at=self.wall() + remaining, last_error="model_unavailable")
                 self._model_due = self.now() + remaining
                 self._save_state()
@@ -725,9 +724,7 @@ class SweepEngine:
                 self._save_model_wait()
                 self._state, self._error = "dependency_error", "model_unavailable"
                 return
-            lifetime = self._model["lifetime"]
-            self._model = self._empty_model()
-            self._model["lifetime"] = lifetime
+            self._model = self._empty_model(self._model["lifetime"])
             self._model_due = 0.0
             # Confirm success settlement before permitting a source
             # attempt; clean restarts do not consume the failure limit.
@@ -745,12 +742,23 @@ class SweepEngine:
         self._stage(folder, name, "projection" if projection else "recognizing", record[field] + 1)
         if self._stop():
             return
+        if not projection:
+            try:
+                prepared = results.prepare_segment(self.data, folder, name)
+            except (OSError, ValueError) as error:
+                # No inference was admitted. Keep the wait in the bounded probe
+                # cache so an unwritable intent cannot consume a retry slot.
+                entry["prepare_until"] = self.now() + self.delays[0]
+                self._work_error(error, fallback="attempt_failed")
+                return
+        if self._entries.get(key) is not record:
+            self._entries[key] = record
+            self._due.pop(key, None)
         if projection:
             record[field] += 1
             self._save_state()
             self._settle(key, entry, record, None)
             return
-        prepared = results.prepare_segment(self.data, folder, name)
         if prepared["state"] != "prepared":
             self._settle(key, entry, record, prepared)
             return
@@ -792,14 +800,14 @@ class SweepEngine:
         elif latest["category"] == "complete":
             self._state, self._error = "idle", ""
         else:
-            self._state, self._error = "backoff", record["last_error"]
+            self._state, self._error = "backoff", record.get("last_error", "")
 
-    def _work_error(self, error):
+    def _work_error(self, error, *, fallback="retry_capacity"):
         self._current = None
         if self._scope_bad:
             self._state, self._error = "identity_unknown", "admission_unavailable"
         else:
-            self._error = "retry_state_unavailable" if self._storage_bad else _reason(getattr(error, "reason", "retry_capacity"))
+            self._error = "retry_state_unavailable" if self._storage_bad else _reason(getattr(error, "reason", fallback))
             self._state = "dependency_error" if self._storage_bad else "backoff"
 
     def _submit(self, pool, path):
@@ -968,20 +976,15 @@ class SweepEngine:
                     self._cleanup_unit(entry)
                     self._observe_candidate(self._cache.get(key, entry))
                     break
-                if entry["category"] in {"pending", "retryable", "projection_pending"}:
-                    field = "projection_attempts" if entry["category"] == "projection_pending" else "attempts"
-                    record = self._entries.get(key)
-                    due = (not record or record["source_token"] != entry["source_token"]
-                           or record[field] < self.attempt_limit and self.now() >= self._due.get(key, 0))
-                    if due:
-                        batch[key] = entry
-                        if len(batch) >= window or field == "projection_attempts":
-                            break
-                        # A slow verified read must not use up the next
-                        # slot's discovery time. The item cap still applies.
-                        if len(batch) < slots:
-                            deadline = self.now() + self.scan_seconds
-                        continue
+                if entry["category"] in _RETRY_FIELDS and self._retry_block(key, entry) is None:
+                    batch[key] = entry
+                    if len(batch) >= window or entry["category"] == "projection_pending":
+                        break
+                    # A slow verified read must not use up the next
+                    # slot's discovery time. The item cap still applies.
+                    if len(batch) < slots:
+                        deadline = self.now() + self.scan_seconds
+                    continue
                 self._observe_candidate(entry)
             if batch:
                 self._batch(batch.values())
@@ -1015,9 +1018,7 @@ class SweepEngine:
             entry.update(attempts=0, projection_attempts=0, wait_seconds=0, next_at=0)
         for entry in self._cleanup_entries.values():
             entry.update(attempts=0, wait_seconds=0, next_at=0, last_error="")
-        lifetime = self._model["lifetime"]
-        self._model = self._empty_model()
-        self._model["lifetime"] = lifetime
+        self._model = self._empty_model(self._model["lifetime"])
         self._due, self._model_due, self._busy_until, self._next_scan = {}, 0.0, 0.0, 0.0
         self._cleanup_due = {}
         self._cache.clear()
@@ -1049,22 +1050,25 @@ class SweepEngine:
                 "speed_x": round(rate, 2) if rate else None, "pending_seconds": duration, "eta_seconds": eta}
 
     def snapshot(self):
-        counts = {name: 0 for name in ("pending", "projection_pending", "retryable", "blocked", "complete")}
+        counts = dict.fromkeys(STATUS_COUNTS, 0)
+        next_due = None
         for entry in self._cache.values():
             counts[entry["category"]] += 1
-        deadlines = []
+            deadline = entry.get("prepare_until")
+            if deadline is not None and deadline > self.now() and (next_due is None or deadline < next_due):
+                next_due = deadline
         exhausted = False
         for key, deadline in self._due.items():
             entry = self._entries.get(key)
             category = self._cache.get(key, {}).get("category")
-            field = "projection_attempts" if category == "projection_pending" else "attempts"
+            field = _RETRY_FIELDS.get(category, "attempts")
             if entry and entry[field] >= self.attempt_limit:
                 exhausted = True
-            elif deadline > self.now():
-                deadlines.append(deadline)
+            elif deadline > self.now() and (next_due is None or deadline < next_due):
+                next_due = deadline
         if self._model_due > self.now() and self._model["attempts"] < self.attempt_limit:
-            deadlines.append(self._model_due)
-        next_at = self.wall() + min(deadlines) - self.now() if deadlines else None
+            next_due = self._model_due if next_due is None else min(next_due, self._model_due)
+        next_at = self.wall() + next_due - self.now() if next_due is not None else None
         summary = {"state": self._state, "counts": counts,
                 "scan": {"partial": self._partial or self._limited, "limited": self._limited,
                          "checked": self._checked, "last_complete_at": self._last_complete,
@@ -1087,9 +1091,8 @@ class SweepEngine:
         if self._root is not None:
             self._root.close()
             self._root = None
-        while self._days:
-            self._days.popleft().close()
-        while self._waiting:
-            self._waiting.popleft().close()
+        for cursors in (self._days, self._waiting):
+            while cursors:
+                cursors.popleft().close()
         # Statistics cannot prevent owned enumeration handles from closing.
         self._finish_storage_scan(complete=False)

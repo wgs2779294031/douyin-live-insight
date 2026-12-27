@@ -19,15 +19,24 @@ start 幂等（已在跑就返回 already_running，不报错）—— 前端连
 """
 from __future__ import annotations
 
-import ctypes
 import json
-import math
+from collections import Counter
+from contextlib import suppress
 import os
 import subprocess
 import sys
 import threading
 import time
 from pathlib import Path
+
+if __package__:
+    from .process_info import pid_alive, process_create_time
+    from .record_io import observed_by as _valid_progress_time
+    from .watch_records import recent_rows
+else:
+    from process_info import pid_alive, process_create_time
+    from record_io import observed_by as _valid_progress_time
+    from watch_records import recent_rows
 
 ROOT = Path(__file__).resolve().parent.parent
 DATA = ROOT / "data"
@@ -113,46 +122,6 @@ def _flags() -> int:
     return getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
-def pid_alive(pid: int) -> bool:
-    """⚠️ 不能用 os.kill(pid, 0)：Windows 上 os.kill 对 0 号信号会直接杀进程。"""
-    if pid <= 0:
-        return False
-    k32 = ctypes.windll.kernel32
-    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-    h = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
-    if not h:
-        return False
-    try:
-        code = ctypes.c_ulong()
-        if not k32.GetExitCodeProcess(h, ctypes.byref(code)):
-            return False
-        return code.value == 259      # STILL_ACTIVE
-    finally:
-        k32.CloseHandle(h)
-
-
-def process_create_time(pid: int) -> float | None:
-    """取进程创建时间（unix 秒）；拿不到返回 None。"""
-    if pid <= 0:
-        return None
-    k32 = ctypes.windll.kernel32
-    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-    h = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
-    if not h:
-        return None
-    try:
-        created, exited, kernel, user = (ctypes.c_ulonglong(0) for _ in range(4))
-        if not k32.GetProcessTimes(h, ctypes.byref(created), ctypes.byref(exited),
-                                   ctypes.byref(kernel), ctypes.byref(user)):
-            return None
-        # FILETIME：自 1601-01-01 起的 100ns 计数
-        return created.value / 1e7 - 11644473600.0
-    except Exception:
-        return None
-    finally:
-        k32.CloseHandle(h)
-
-
 def pid_owns_pidfile(pid: int, pf: Path, skew: float = 5.0,
                      max_gap: float = 300.0, *, strict: bool = False) -> bool:
     """判断「pid 活着」是不是**当初写这个 pidfile 的那个进程**。
@@ -200,10 +169,8 @@ def read_pid(kind: str, tag: str) -> int:
 
 
 def _clear_pidfile(kind: str, tag: str) -> None:
-    try:
+    with suppress(OSError):
         pidfile(kind, tag).unlink(missing_ok=True)
-    except OSError:
-        pass
 
 
 def _file_age(path: Path):
@@ -270,10 +237,6 @@ def _watch_session_start(tag: str, session_id: str, stamp: float,
     if earliest is not None and (boundary or stamp - earliest > RECORD_START_GRACE_SEC):
         return earliest
     return None
-
-
-def _valid_progress_time(value, stamp):
-    return type(value) in (int, float) and math.isfinite(value) and 0 < value <= stamp
 
 
 def _record_audio_progress(tag, instance, watch, stamp):
@@ -441,18 +404,15 @@ def recording_health(entry: dict, now: float | None = None,
                      instance: dict | None = None) -> dict:
     """只在可信且新鲜的在播状态下要求录音；配额暂停是正常状态。"""
     stamp = time.time() if now is None else now
-    result = {"state": "disabled", "age_sec": None}
     if not entry.get("enabled", True) or not entry.get("record"):
-        return result
+        return {"state": "disabled", "age_sec": None}
     tag = entry["tag"]
     instance = instance_status("record", tag) if instance is None else instance
     # 仅录音路没有独立 watch 可替它蹲守，配置要求 recorder 自身常驻。
     if not entry.get("watch") and not instance["running"]:
         return {"state": "stopped", "age_sec": None}
     watch = _last_watch_state(tag)
-    if not watch:
-        return {"state": "unknown", "age_sec": None}
-    if watch.get("error") or str(watch.get("api_msg") or "").lower() == "blocked":
+    if not watch or watch.get("error") or str(watch.get("api_msg") or "").lower() == "blocked":
         return {"state": "unknown", "age_sec": None}
     try:
         if stamp - float(watch.get("ts") or 0) > WATCH_STALE_SEC:
@@ -488,30 +448,22 @@ def recording_health(entry: dict, now: float | None = None,
         since = (_watch_session_start(tag, sid, stamp, str(watch.get("web_rid") or ""))
                  if sid and watch.get("web_rid") else None)
     progress = _record_audio_progress(tag, instance, watch, stamp)
-    if progress is not None:
-        latest = progress["last_audio"]
-        if latest is not None and since is not None and latest < since:
-            latest = None
-        if latest is not None:
-            age = stamp - latest
-            return {"state": "stalled" if age > RECORD_STALE_SEC else "ok",
-                    "age_sec": int(max(0, age)),
-                    "reason": "invalid_audio" if progress["invalid_audio"] else "audio_progress"}
-    if since is None:
+    latest = progress["last_audio"] if progress is not None else None
+    if latest is not None and since is not None and latest < since:
+        latest = None
+    if latest is None and since is None:
         return {"state": "unknown", "age_sec": None}
-    latest = None
-    fragments = ([] if progress and progress.get("scope_mismatch")
-                 else _recent_recording_fragments(tag, stamp, since))
     invalid_fragment = bool(progress and progress["invalid_audio"])
-    for modified, path in fragments:
-        # For a new worker without audio, allow only already-written same-session
-        # audio as a restart bridge. Current network/file growth is not a receipt.
-        if progress is not None and modified > progress["created"]:
-            continue
-        if _flv_has_recent_aac(path):
-            latest = modified
-            break
-        invalid_fragment = True
+    if latest is None and not (progress and progress.get("scope_mismatch")):
+        for modified, path in _recent_recording_fragments(tag, stamp, since):
+            # For a new worker without audio, allow only already-written same-session
+            # audio as a restart bridge. Current network/file growth is not a receipt.
+            if progress is not None and modified > progress["created"]:
+                continue
+            if _flv_has_recent_aac(path):
+                latest = modified
+                break
+            invalid_fragment = True
     if latest is not None:
         age = max(0, stamp - latest)
         return {"state": "stalled" if age > RECORD_STALE_SEC else "ok",
@@ -579,20 +531,8 @@ def _last_watch_state(tag: str):
     """读最后一条完整探测记录（None = 读不到）。"""
     p = DATA / ("watch_%s.jsonl" % tag)
     try:
-        size = p.stat().st_size
-        with open(p, "rb") as f:
-            f.seek(max(0, size - 2000))
-            lines = [l for l in f.read().decode("utf-8", "replace").splitlines() if l.strip()]
-        if not lines:
-            return None
-        for line in reversed(lines):
-            try:
-                row = json.loads(line)
-                if isinstance(row, dict):
-                    return row
-            except ValueError:
-                continue
-    except (OSError, ValueError):
+        return next(recent_rows(p, 2000, objects_only=True, strip=False), None)
+    except ValueError:
         return None
 
 
@@ -608,18 +548,19 @@ def status_all(roster: dict) -> dict:
 
 def _health_of(items: list) -> dict:
     enabled = [x for x in items if x["enabled"]]
-    bad = [x for x in enabled if x["state"] in ("stalled", "stopped", "silent")]
+    counts = Counter(x["state"] for x in enabled if isinstance(x["state"], str))
     return {
         "total": len(items),
         "enabled": len(enabled),
-        "ok": len([x for x in enabled if x["state"] in ("ok", "unknown")]),
-        "stalled": len([x for x in enabled if x["state"] == "stalled"]),
-        "stopped": len([x for x in enabled if x["state"] == "stopped"]),
-        "silent": len([x for x in enabled if x["state"] == "silent"]),
+        "ok": counts["ok"] + counts["unknown"],
+        "stalled": counts["stalled"],
+        "stopped": counts["stopped"],
+        "silent": counts["silent"],
         "problems": [{"tag": x["tag"], "state": x["state"],
                       "watch_age_sec": x["watch_age_sec"],
                       "record_state": x.get("record_state"),
-                      "record_age_sec": x.get("record_age_sec")} for x in bad],
+                      "record_age_sec": x.get("record_age_sec")}
+                     for x in enabled if x["state"] in ("stalled", "stopped", "silent")],
     }
 
 
@@ -753,30 +694,19 @@ def stop(kind: str, tag: str) -> dict:
         if not still:
             _clear_pidfile(kind, tag)     # taskkill 不会让进程走 finally
             if kind == "watch":
-                try:
+                with suppress(OSError):
                     pf.with_suffix(".protocol.json").unlink(missing_ok=True)
-                except OSError:
-                    pass
         return {"ok": not still, "state": "stopped" if not still else "still_running",
                 "pid": pid}
 
 
 def start_anchor(entry: dict, kinds=("watch", "record")) -> dict:
-    out = {}
-    for k in kinds:
-        if k == "watch" and not entry.get("watch"):
-            continue
-        if k == "record" and not entry.get("record"):
-            continue
-        out[k] = start(k, entry)
-    return out
+    return {kind: start(kind, entry) for kind in kinds
+            if kind not in ("watch", "record") or entry.get(kind)}
 
 
 def stop_anchor(tag: str, entry: dict, kinds=("watch", "record")) -> dict:
-    out = {}
-    for k in kinds:
-        out[k] = stop(k, tag)
-    return out
+    return {kind: stop(kind, tag) for kind in kinds}
 
 
 def restart_anchor(tag: str, entry: dict, kinds=("watch", "record")) -> dict:

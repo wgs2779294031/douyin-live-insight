@@ -6,25 +6,25 @@ an explicit new force request is accepted. Locks cover only local state I/O.
 from __future__ import annotations
 
 from contextlib import contextmanager
+from copy import deepcopy as _clone
 from datetime import date as Date
-import copy
 import ctypes
 import hashlib
 import json
-import math
 import os
 from pathlib import Path
 import re
 import secrets
 import subprocess
 import sys
-import tempfile
 import time
 import unicodedata
 import uuid
 
-from file_lock import file_lock
+from file_lock import atomic_bytes, file_lock
 from llm_client import application_control, canonical_llm_source
+from scripts.process_info import windows_identity
+from scripts.record_io import finite, identity_valid
 
 SCHEMA = 1
 LAUNCH_ENV = "DOUYIN_BACKFILL_LAUNCH_TOKEN"
@@ -55,33 +55,7 @@ def process_identity(pid):
     if type(pid) is not int or pid <= 0:
         return {"state": "dead", "pid": pid, "created": None}
     if os.name == "nt":
-        try:
-            from ctypes import wintypes
-            api = ctypes.WinDLL("kernel32", use_last_error=True)
-            api.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-            api.OpenProcess.restype = wintypes.HANDLE
-            api.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
-            api.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(ctypes.c_ulonglong)] * 4
-            api.CloseHandle.argtypes = [wintypes.HANDLE]
-            handle = api.OpenProcess(0x1000, False, pid)
-            if not handle:
-                state = "dead" if ctypes.get_last_error() in (87, 1168) else "unknown"
-                return {"state": state, "pid": pid, "created": None}
-            try:
-                exit_code = wintypes.DWORD()
-                stamps = [ctypes.c_ulonglong() for _ in range(4)]
-                if not api.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
-                    raise OSError
-                if exit_code.value != 259:
-                    return {"state": "dead", "pid": pid, "created": None}
-                if not api.GetProcessTimes(handle, *(ctypes.byref(value) for value in stamps)):
-                    raise OSError
-                return {"state": "alive", "pid": pid,
-                        "created": stamps[0].value / 1e7 - 11644473600.0}
-            finally:
-                api.CloseHandle(handle)
-        except Exception:
-            return {"state": "unknown", "pid": pid, "created": None}
+        return windows_identity(pid)
     try:
         text = Path(f"/proc/{pid}/stat").read_text(encoding="ascii").rsplit(")", 1)[1].split()
         if text[0] == "Z":
@@ -139,15 +113,8 @@ def _same_identity(left, right):
             and left["created"] == right["created"])
 
 
-def _clone(value):
-    return copy.deepcopy(value)
-
-
 def _valid_identity(value):
-    return (value is None or isinstance(value, dict) and value.get("state") == "alive"
-            and type(value.get("pid")) is int and value["pid"] > 0
-            and type(value.get("created")) in (int, float) and math.isfinite(value["created"])
-            and value["created"] > 0)
+    return value is None or identity_valid(value)
 
 
 def _valid_epoch(value):
@@ -183,8 +150,7 @@ class TaskStore:
         try:
             value = self._identity_reader(pid)
             if (isinstance(value, dict) and value.get("state") in ("alive", "dead", "unknown")
-                    and (value.get("state") != "alive" or type(value.get("created")) in (int, float)
-                         and math.isfinite(value["created"]))):
+                    and (value["state"] != "alive" or finite(value.get("created")))):
                 return dict(value, pid=pid)
         except Exception:
             pass
@@ -220,32 +186,14 @@ class TaskStore:
             return {"state": "dead", "pid": process.pid, "created": None}
         handle = getattr(process, "_handle", None)
         if os.name == "nt" and handle is not None:
-            try:
-                from ctypes import wintypes
-                api = ctypes.WinDLL("kernel32", use_last_error=True)
-                api.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
-                api.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(ctypes.c_ulonglong)] * 4
-                code = wintypes.DWORD()
-                stamps = [ctypes.c_ulonglong() for _ in range(4)]
-                original = wintypes.HANDLE(int(handle))  # Borrowed; Popen retains ownership.
-                if not api.GetExitCodeProcess(original, ctypes.byref(code)):
-                    raise OSError
-                if code.value != 259:
-                    return {"state": "dead", "pid": process.pid, "created": None}
-                if not api.GetProcessTimes(original, *(ctypes.byref(value) for value in stamps)):
-                    raise OSError
-                return {"state": "alive", "pid": process.pid,
-                        "created": stamps[0].value / 1e7 - 11644473600.0}
-            except Exception:
-                return {"state": "unknown", "pid": process.pid, "created": None}
+            return windows_identity(process.pid, handle)
         return self._identity(process.pid)
 
     def _resource(self, tag, date):
-        if (not isinstance(tag, str) or not 1 <= len(tag.strip()) <= 100
-                or re.search(r'[\x00-\x1f<>:"/\\|?*]', tag.strip())
-                or tag.strip() in (".", "..") or tag.strip().endswith((".", " "))):
+        tag = tag.strip() if isinstance(tag, str) else ""
+        if not 1 <= len(tag) <= 100 or tag.endswith(".") or re.search(r'[\x00-\x1f<>:"/\\|?*]', tag):
             raise TaskError("invalid_tag", "主播标识无效。")
-        tag = unicodedata.normalize("NFC", tag.strip())
+        tag = unicodedata.normalize("NFC", tag)
         if tag.split(".")[0].upper() in {"CON", "PRN", "AUX", "NUL", *[f"COM{i}" for i in range(1, 10)], *[f"LPT{i}" for i in range(1, 10)]}:
             raise TaskError("invalid_tag", "主播标识无效。")
         try:
@@ -287,12 +235,12 @@ class TaskStore:
                 raise ValueError
             ids = set()
             for run in value["runs"]:
-                task_id = run.get("task_id") if isinstance(run, dict) else None
-                lease = run.get("lease", {}) if isinstance(run, dict) else {}
-                if (not isinstance(task_id, str) or not _TASK.fullmatch(task_id)
-                        or self._path(task_id) != path or task_id in ids
+                if not isinstance(run, dict):
+                    raise ValueError
+                task_id, lease = run.get("task_id"), run.get("lease")
+                if (self._path(task_id) != path or task_id in ids
                         or run.get("status") not in ACTIVE | TERMINAL
-                        or not isinstance(run.get("lease"), dict)
+                        or not isinstance(lease, dict)
                         or not isinstance(run.get("counts"), dict)
                         or any(not isinstance(key, str) or type(item) is not int or item < 0
                                for key, item in run["counts"].items())
@@ -303,7 +251,7 @@ class TaskStore:
                         or not _valid_identity(run.get("owner"))
                         or any(type(lease.get(flag)) is not bool for flag in ("ack", "revoked", "released"))
                         or not isinstance(lease.get("token"), str) or not 32 <= len(lease["token"]) <= 128
-                        or type(lease.get("deadline")) not in (int, float) or not math.isfinite(lease["deadline"])
+                        or not finite(lease.get("deadline"))
                         or any(not _valid_identity(lease.get(key)) for key in ("launcher", "candidate", "expected"))
                         or not isinstance(run.get("tag"), str)
                         or self._resource(run["tag"], run.get("data_date"))[2] != path.stem
@@ -320,7 +268,6 @@ class TaskStore:
             raise TaskError() from None
 
     def _write(self, path, value):
-        temporary = None
         try:
             self.directory.mkdir(parents=True, exist_ok=True)
             if self.directory.resolve() != self.directory or path.is_symlink():
@@ -328,13 +275,7 @@ class TaskStore:
             content = json.dumps(value, ensure_ascii=False, sort_keys=True, allow_nan=False).encode("utf-8")
             if len(content) > 8 * 1024 * 1024:
                 raise ValueError
-            fd, temporary = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=self.directory)
-            with os.fdopen(fd, "wb") as handle:
-                handle.write(content)
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.replace(temporary, path)
-            temporary = None
+            atomic_bytes(path, content, directory=self.directory)
             if path.read_bytes() != content:
                 raise OSError
             if os.name != "nt":
@@ -345,19 +286,13 @@ class TaskStore:
                     os.close(directory_fd)
         except Exception:
             raise StateWriteError() from None
-        finally:
-            if temporary is not None:
-                try:
-                    os.unlink(temporary)
-                except OSError:
-                    pass
 
     @contextmanager
     def _locked(self, path):
         try:
             self.directory.mkdir(parents=True, exist_ok=True)
             with file_lock(path):
-                yield
+                yield self._read(path)
         except TaskError:
             raise
         except Exception:
@@ -387,11 +322,9 @@ class TaskStore:
         if not isinstance(owner, dict) or type(owner.get("pid")) is not int:
             return "unknown"
         actual = self._identity(owner["pid"])
-        if actual["state"] == "dead":
-            return "dead"
         if actual["state"] == "alive" and not _same_identity(actual, owner):
             return "dead"  # This PID belongs to a different process.
-        return "alive" if _same_identity(actual, owner) else "unknown"
+        return actual["state"]
 
     def _reconcile(self, manifest):
         changed = False
@@ -500,8 +433,7 @@ class TaskStore:
             raise TaskError("invalid_request_id", "请提供有效的唯一提交标识。")
         path = self.directory / (digest + ".json")
         identity = self._self()
-        with self._locked(path):
-            manifest = self._read(path)
+        with self._locked(path) as manifest:
             if manifest is None:
                 legacy = self._legacy(tag, date)
                 if legacy and (not force or legacy["owner_active"] is None):
@@ -513,12 +445,12 @@ class TaskStore:
             self._reconcile(manifest)
             mapped = manifest["requests"].get(request_id)
             if mapped:
-                run = next(row for row in manifest["runs"] if row["task_id"] == mapped)
-                self._write(path, manifest)
-                return self._response(run, tag=tag), None
-            occupied = next((row for row in reversed(manifest["runs"])
-                             if row["status"] in ACTIVE or self._owner_state(row) != "dead"), None)
-            run = occupied or (manifest["runs"][-1] if manifest["runs"] and not force else None)
+                run = self._find_run(manifest, mapped)
+            else:
+                runs = manifest["runs"]
+                run = next((row for row in reversed(runs)
+                            if row["status"] in ACTIVE or self._owner_state(row) != "dead"),
+                           runs[-1] if runs and not force else None)
             if run is not None:
                 manifest["requests"][request_id] = run["task_id"]
                 self._write(path, manifest)
@@ -549,6 +481,20 @@ class TaskStore:
             request_id = uuid.uuid4().hex  # A new explicit CLI invocation is a new intent.
         return self._reserve(tag, date, force, parameters, request_id, True)
 
+    @staticmethod
+    def _find_run(manifest, task_id):
+        if manifest is not None:
+            for row in manifest["runs"]:
+                if row["task_id"] == task_id:
+                    return row
+        raise TaskNotFound()
+
+    @staticmethod
+    def _not_requested(tag, date):
+        return {"task_id": None, "tag": tag, "data_date": date, "state": "not_requested",
+                "status": "not_requested", "counts": {}, "input": None, "output": None,
+                "can_redo": False, "owner_active": False}
+
     def status(self, task_id=None, tag=None, date=None, request_id=None):
         selected_tag = None
         if tag is not None or date is not None:
@@ -562,26 +508,19 @@ class TaskStore:
             raise TaskError("invalid_resource", "请提供主播与日期或任务标识。")
         if request_id is not None and (not isinstance(request_id, str) or not _REQUEST.fullmatch(request_id)):
             raise TaskError("invalid_request_id", "提交标识无效。")
-        with self._locked(path):
-            manifest = self._read(path)
+        with self._locked(path) as manifest:
             if manifest is None:
                 if task_id:
                     raise TaskNotFound()
-                return self._legacy(selected_tag, date) or {"task_id": None, "tag": selected_tag,
-                    "data_date": date, "state": "not_requested", "status": "not_requested",
-                    "counts": {}, "input": None, "output": None, "can_redo": False, "owner_active": False}
+                return self._legacy(selected_tag, date) or self._not_requested(selected_tag, date)
             if self._reconcile(manifest):
                 self._write(path, manifest)
-            wanted = task_id or manifest["requests"].get(request_id) if request_id else task_id
+            wanted = task_id or manifest["requests"].get(request_id)
             if wanted:
-                run = next((row for row in manifest["runs"] if row["task_id"] == wanted), None)
-                if run is None:
-                    raise TaskNotFound()
+                run = self._find_run(manifest, wanted)
             elif request_id:
-                return {"task_id": None, "tag": selected_tag or manifest["runs"][-1]["tag"],
-                        "data_date": manifest["resource"]["data_date"], "state": "not_requested",
-                        "status": "not_requested", "counts": {}, "input": None, "output": None,
-                        "can_redo": False, "owner_active": False}
+                return self._not_requested(selected_tag or manifest["runs"][-1]["tag"],
+                                           manifest["resource"]["data_date"])
             elif manifest["runs"]:
                 run = manifest["runs"][-1]
             else:
@@ -590,13 +529,8 @@ class TaskStore:
 
     def _update(self, task_id, change):
         path = self._path(task_id)
-        with self._locked(path):
-            manifest = self._read(path)
-            if manifest is None:
-                raise TaskNotFound()
-            run = next((row for row in manifest["runs"] if row["task_id"] == task_id), None)
-            if run is None:
-                raise TaskNotFound()
+        with self._locked(path) as manifest:
+            run = self._find_run(manifest, task_id)
             change(run)
             self._write(path, manifest)
             return _clone(run)
@@ -656,31 +590,27 @@ class TaskStore:
                     process = subprocess.Popen(command, env=env, cwd=str(Path(__file__).resolve().parent.parent),
                         stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
                         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-            launch_identity = self._spawn_identity(process)
-            if launch_identity["state"] != "alive":
+            child = self._spawn_identity(process)
+            if child["state"] != "alive":
                 raise TaskError("task_blocked", "执行进程身份不可确认。")
             until = time.monotonic() + 10
+            def acknowledge(run):
+                nonlocal acked
+                lease = run["lease"]
+                if (lease.get("token") != token or lease.get("revoked")
+                        or run["status"] != "starting" or self._now() > lease["deadline"]):
+                    raise TaskError("task_blocked", "启动交接已失效。")
+                candidate = lease.get("candidate")
+                acked = self._candidate_belongs(candidate, child)
+                lease["spawn_process"] = child
+                if acked:
+                    lease.update(expected=candidate, ack=True)
+                    run["owner"] = candidate
+
             while time.monotonic() < until:
-                child = launch_identity
-                acked = [False]
-                def acknowledge(run):
-                    lease = run["lease"]
-                    if (lease.get("token") != token or lease.get("revoked")
-                            or run["status"] != "starting" or self._now() > lease["deadline"]):
-                        raise TaskError("task_blocked", "启动交接已失效。")
-                    if child["state"] == "dead":
-                        raise TaskError("task_blocked", "执行进程已退出。")
-                    if child["state"] == "alive":
-                        candidate = lease.get("candidate")
-                        belongs = self._candidate_belongs(candidate, child)
-                        lease["spawn_process"] = child
-                        if belongs:
-                            lease["expected"] = candidate
-                            lease["ack"] = True
-                            run["owner"] = candidate
-                            acked[0] = True
+                acked = False
                 run = self._update(task_id, acknowledge)
-                if acked[0]:
+                if acked:
                     return self._response(run, created=True, started=True, tag=tag)
                 time.sleep(.02)
             run = self._abort_start(task_id, token, "startup_ack_timeout")
@@ -744,13 +674,8 @@ class TaskRun:
             return False
         try:
             path = self.store._path(self.task_id)
-            with self.store._locked(path):
-                manifest = self.store._read(path)
-                if manifest is None:
-                    raise TaskNotFound()
-                run = next((row for row in manifest["runs"] if row["task_id"] == self.task_id), None)
-                if run is None:
-                    raise TaskNotFound()
+            with self.store._locked(path) as manifest:
+                run = self.store._find_run(manifest, self.task_id)
                 reason = self._permission(run)
                 if reason:
                     self.stop_reason = reason
@@ -787,12 +712,9 @@ class TaskRun:
             if not isinstance(counts, dict) or any(type(value) is not int or value < 0 for value in counts.values()):
                 raise TaskError("invalid_progress", "任务计数无效。")
             run["counts"].update(counts)
-        if input_snapshot is not None:
-            run["input"] = _clone(input_snapshot)
-        if output_ref is not None:
-            run["output"] = _clone(output_ref)
-        if processed is not None:
-            run["processed"] = _clone(processed)
+        for key, value in (("input", input_snapshot), ("output", output_ref), ("processed", processed)):
+            if value is not None:
+                run[key] = _clone(value)
         for name in ("current_window_ts", "processed_ts_end"):
             if name in values:
                 run[name] = _clone(values[name])
@@ -802,17 +724,7 @@ class TaskRun:
             run["dispatch_settled"] = dispatch_settled
 
     def progress(self, **values):
-        try:
-            def progress(run):
-                self._owned(run)
-                if run.get("finished_at") is not None or run["lease"].get("released"):
-                    raise TaskError("task_finished", "任务已经结束，不能改写历史进度。")
-                self._fields(run, **values)
-            self._record = self.store._update(self.task_id, progress)
-            return self.record
-        except TaskError as error:
-            self.stop_reason = self.stop_reason or error.code
-            raise
+        return self._save_progress(values)
 
     def finish(self, state=None, reason="", **values):
         aliases = {"done": "succeeded", "success": "succeeded", "paused": "blocked"}
@@ -821,19 +733,27 @@ class TaskRun:
             raise TaskError("invalid_state", "任务终态无效。")
         if reason and not re.fullmatch(r"[a-z_]{1,64}", reason):
             raise TaskError("invalid_reason", "任务结束原因无效。")
-        try:
-            def finish(run):
-                self._owned(run)  # Finishing does not require current model permission.
-                if run.get("finished_at") is not None:
-                    return
-                self._fields(run, **values)
+        return self._save_progress(values, state, reason)
+
+    def _save_progress(self, values, state=None, reason=""):
+        def save(run):
+            self._owned(run)  # Finishing does not require current model permission.
+            finished = run.get("finished_at") is not None
+            if state is None and (finished or run["lease"].get("released")):
+                raise TaskError("task_finished", "任务已经结束，不能改写历史进度。")
+            if finished:
+                return
+            self._fields(run, **values)
+            if state is not None:
                 chosen = "unknown" if self.stop_reason == "task_state_unavailable" else state
                 run.update(status=chosen, reason=reason or self.stop_reason or "completed",
                            finished_at=self.store._now())
                 if chosen != "unknown" and run.get("dispatch_settled"):
                     run["lease"]["released"] = True
-            self._record = self.store._update(self.task_id, finish)
-            return self.store._public(self._record)
+
+        try:
+            self._record = self.store._update(self.task_id, save)
+            return self.record if state is None else self.store._public(self._record)
         except TaskError as error:
             self.stop_reason = self.stop_reason or error.code
             raise

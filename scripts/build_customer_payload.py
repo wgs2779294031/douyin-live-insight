@@ -82,10 +82,8 @@ def read_json(path):
     directory(path.parent)
     require(no_link(path).st_size <= 8 * BLOCK, 'manifest_too_large')
     def unique(pairs):
-        value = {}
-        for key, item in pairs:
-            require(key not in value, 'duplicate_json_key')
-            value[key] = item
+        value = dict(pairs)
+        require(len(value) == len(pairs), 'duplicate_json_key')
         return value
     return json.loads(path.read_bytes(), object_pairs_hook=unique,
         parse_constant=lambda _v: (_ for _ in ()).throw(ValueError('invalid_json_number')))
@@ -105,8 +103,9 @@ def inventory(value):
     dirs = value.get('directories', [])
     require(isinstance(dirs, list) and len(dirs) <= 10000, 'invalid_directories')
     normalized = [str(relative(name)) for name in dirs]
-    require(len(normalized) == len({name.casefold() for name in normalized}), 'directory_alias')
-    require(not {name.casefold() for name in normalized} & folded, 'file_directory_alias')
+    directory_names = {name.casefold() for name in normalized}
+    require(len(normalized) == len(directory_names), 'directory_alias')
+    require(directory_names.isdisjoint(folded), 'file_directory_alias')
     return files, set(normalized)
 
 
@@ -116,12 +115,9 @@ def verify_tree(root, files, dirs, ignore=()):
     for path in root.rglob('*'):
         name = path.relative_to(root).as_posix()
         relative(name)
-        if path.is_dir():
-            no_link(path, True)
-            observed_dirs.add(name)
-        else:
-            no_link(path)
-            observed_files.add(name)
+        is_dir = path.is_dir()
+        no_link(path, is_dir)
+        (observed_dirs if is_dir else observed_files).add(name)
     require(observed_files == set(files) | set(ignore) and observed_dirs == dirs, 'unlisted_prepared_path')
     return root
 
@@ -173,17 +169,17 @@ def build(args):
             make_dir(parent_name)
         target = output.joinpath(*relative(target_name).parts)
         require(target_name.casefold() not in copied, 'duplicate_payload_target')
-        before = no_link(source)
+        before = signature(no_link(source))
         h, count = hashlib.sha256(), 0
         with source.open('rb') as incoming, target.open('xb') as outgoing:
-            require(signature(os.fstat(incoming.fileno())) == signature(before), 'input_changed')
+            require(signature(os.fstat(incoming.fileno())) == before, 'input_changed')
             while chunk := incoming.read(BLOCK):
                 count += len(chunk)
                 require(count <= row['bytes'], 'input_size_changed')
                 h.update(chunk)
                 outgoing.write(chunk)
-            require(signature(os.fstat(incoming.fileno())) == signature(before), 'input_changed')
-        require(signature(no_link(source)) == signature(before) and count == row['bytes'] and h.hexdigest() == row['sha256'],
+            require(signature(os.fstat(incoming.fileno())) == before, 'input_changed')
+        require(signature(no_link(source)) == before and count == row['bytes'] and h.hexdigest() == row['sha256'],
                 'input_integrity_mismatch')
         copied[target_name.casefold()] = {'path': target_name, 'bytes': count, 'sha256': h.hexdigest()}
 
@@ -196,10 +192,11 @@ def build(args):
         if name not in excludes:
             copy(python_root, name, 'runtime/python/' + name, row)
 
+    destinations = {'node': 'runtime/node', 'ffmpeg': 'runtime/ffmpeg',
+                    'model': 'assets/models/faster-whisper-small', 'notices': 'notices'}
+
     def asset_target(name):
         parts = relative(name).parts
-        destinations = {'node': 'runtime/node', 'ffmpeg': 'runtime/ffmpeg',
-                        'model': 'assets/models/faster-whisper-small', 'notices': 'notices'}
         if name == 'origin.json':
             return 'notices/assets-origin.json'
         require(parts[0] in destinations, 'unexpected_asset_component')
@@ -230,8 +227,8 @@ def build(args):
         write_json(layout['context_file'], context)
         for path in (layout['config'], layout['roster'], layout['context_file']):
             raw = path.read_bytes()
-            copied[path.relative_to(output).as_posix().casefold()] = {'path': path.relative_to(output).as_posix(),
-                'bytes': len(raw), 'sha256': hashlib.sha256(raw).hexdigest()}
+            name = path.relative_to(output).as_posix()
+            copied[name.casefold()] = {'path': name, 'bytes': len(raw), 'sha256': hashlib.sha256(raw).hexdigest()}
     result = {'schema': 1, 'kind': 'customer_payload_sample', 'ready_to_export': False,
               'program_lock_sha256': hashlib.sha256(Path(args.program_lock).read_bytes()).hexdigest(),
               'python_manifest_sha256': hashlib.sha256(Path(args.python_manifest).read_bytes()).hexdigest(),

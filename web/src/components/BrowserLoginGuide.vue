@@ -1,6 +1,6 @@
 <script setup>
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
-import { api } from '../store'
+import { api, useInterval } from '../store'
 
 const snapshot = ref(null)
 const fresh = ref(false)
@@ -14,7 +14,6 @@ const clock = ref(Date.now() / 1000)
 const receivedAt = ref(null)
 let sequence = 0
 let disposed = false
-let timer = null
 
 const browserLabels = {
   not_prepared: '尚未准备', starting: '正在启动', ready: '自有浏览器已准备',
@@ -55,27 +54,19 @@ const stateReadTime = computed(() => receivedAt.value
   ? new Date(receivedAt.value * 1000).toLocaleString('zh-CN', { hour12: false }) : '尚无成功读取记录')
 const targetMatches = computed(() => !!selected.value && targetsKnown.value
   && snapshot.value?.channel.target === selected.value && targets.value.includes(selected.value))
-const evidenceCurrent = computed(() => {
-  const channel = snapshot.value?.channel
-  return statusCurrent.value && channel && targetMatches.value && snapshot.value.browser.state === 'ready'
-    && channel.source === 'owned_browser_profile_api' && channel.checkedAt
-    && channel.checkedAt <= clock.value + 5 && clock.value - channel.checkedAt <= 60
-})
+const confirmedStates = ['channel_live', 'channel_offline']
 const channelState = computed(() => {
   if (!statusCurrent.value || !snapshot.value) return 'unknown'
-  const state = snapshot.value.channel.state
-  if (['channel_live', 'channel_offline'].includes(state)) {
-    if (!targetMatches.value) return 'not_checked'
-    const channel = snapshot.value.channel
-    if (snapshot.value.browser.state !== 'ready' || channel.source !== 'owned_browser_profile_api'
-      || !channel.checkedAt || channel.checkedAt > clock.value + 5) return 'unknown'
-    return evidenceCurrent.value ? state : 'expired'
-  }
-  if (snapshot.value.channel.target && !targetMatches.value) return 'not_checked'
-  return state
+  const { state, target, checkedAt, source } = snapshot.value.channel
+  const confirmed = confirmedStates.includes(state)
+  if ((confirmed || target) && !targetMatches.value) return 'not_checked'
+  if (!confirmed) return state
+  if (snapshot.value.browser.state !== 'ready' || source !== 'owned_browser_profile_api'
+    || !checkedAt || checkedAt > clock.value + 5) return 'unknown'
+  return clock.value - checkedAt <= 60 ? state : 'expired'
 })
 const channelText = computed(() => channelLabels[channelState.value])
-const channelReady = computed(() => evidenceCurrent.value && ['channel_live', 'channel_offline'].includes(channelState.value))
+const channelReady = computed(() => confirmedStates.includes(channelState.value))
 const checkedTime = computed(() => {
   const checked = snapshot.value?.channel.checkedAt
   return fresh.value && targetMatches.value && checked ? new Date(checked * 1000).toLocaleString('zh-CN', { hour12: false }) : '尚无当前目标的检查证据'
@@ -83,64 +74,49 @@ const checkedTime = computed(() => {
 const actionDisabled = computed(() => !!busyAction.value || reading.value || snapshot.value?.busy
   || snapshot.value?.browser.state === 'stopping')
 
-async function refresh() {
-  if (reading.value || busyAction.value) return
-  const current = ++sequence
-  fresh.value = false
-  targetsKnown.value = false
-  reading.value = true
-  hint.value = ''
-  try {
-    const [status, roster] = await Promise.allSettled([api.browserLoginStatus(), api.anchors()])
-    if (disposed || current !== sequence) return
-    if (roster.status === 'fulfilled' && Array.isArray(roster.value?.anchors)) {
-      targets.value = [...new Set(roster.value.anchors.map((row) => row?.tag)
-        .filter((tag) => typeof tag === 'string' && tag.length > 0 && tag.length <= 40))]
-      targetsKnown.value = true
-      if (selected.value && !targets.value.includes(selected.value)) selected.value = ''
-    } else {
-      targets.value = []
-      targetsKnown.value = false
-      selected.value = ''
-    }
-    if (status.status !== 'fulfilled') throw new Error('status unavailable')
-    snapshot.value = normalize(status.value)
-    receivedAt.value = Date.now() / 1000
-    clock.value = receivedAt.value
-    fresh.value = true
-    if (!targetsKnown.value) hint.value = '主播列表尚未确认，请重新读取状态；仍可明确准备或打开登录页。'
-  } catch (_) {
-    if (!disposed && current === sequence) {
-      snapshot.value = null
-      hint.value = '浏览器状态读取失败，当前状态待确认。请重新读取；不会自动打开页面或检查平台。'
-    }
-  } finally {
-    if (!disposed && current === sequence) reading.value = false
-  }
+function setTargets(roster) {
+  targetsKnown.value = roster.status === 'fulfilled' && Array.isArray(roster.value?.anchors)
+  targets.value = targetsKnown.value ? [...new Set(roster.value.anchors.map((row) => row?.tag)
+    .filter((tag) => typeof tag === 'string' && tag.length > 0 && tag.length <= 40))] : []
+  if (!targets.value.includes(selected.value)) selected.value = ''
 }
 
+const refresh = () => act('')
 async function act(action) {
-  if (actionDisabled.value || (action === 'check' && !selected.value)) return
+  if (action ? actionDisabled.value || (action === 'check' && !selected.value) : reading.value || busyAction.value) return
   const current = ++sequence
   const target = selected.value
   fresh.value = false
   busyAction.value = action
+  if (!action) { targetsKnown.value = false; reading.value = true }
   hint.value = ''
   try {
-    const response = await api.browserLoginAction(action, target)
-    if (disposed || current !== sequence || (action === 'check' && selected.value !== target)) return
+    let response
+    if (action) {
+      response = await api.browserLoginAction(action, target)
+      if (disposed || current !== sequence || (action === 'check' && selected.value !== target)) return
+    } else {
+      const [status, roster] = await Promise.allSettled([api.browserLoginStatus(), api.anchors()])
+      if (disposed || current !== sequence) return
+      setTargets(roster)
+      if (status.status !== 'fulfilled') throw new Error('status unavailable')
+      response = status.value
+    }
     snapshot.value = normalize(response)
     receivedAt.value = Date.now() / 1000
     clock.value = receivedAt.value
     fresh.value = true
-    if (response.ok !== true) hint.value = '本次操作未确认完成，请核对当前状态后再明确操作；不会自动重试。'
+    if (!action && !targetsKnown.value) hint.value = '主播列表尚未确认，请重新读取状态；仍可明确准备或打开登录页。'
+    if (action && response.ok !== true) hint.value = '本次操作未确认完成，请核对当前状态后再明确操作；不会自动重试。'
   } catch (_) {
     if (!disposed && current === sequence) {
       snapshot.value = null
-      hint.value = '操作结果待确认。请重新读取状态后再决定下一步；不会自动重试或继续检查。'
+      hint.value = action ? '操作结果待确认。请重新读取状态后再决定下一步；不会自动重试或继续检查。'
+        : '浏览器状态读取失败，当前状态待确认。请重新读取；不会自动打开页面或检查平台。'
     }
   } finally {
-    if (!disposed) busyAction.value = ''
+    if (!disposed && action) busyAction.value = ''
+    if (!disposed && !action && current === sequence) reading.value = false
   }
 }
 
@@ -150,11 +126,9 @@ watch(selected, () => {
   reading.value = false
   hint.value = '已切换检查目标，请明确点击“检查所选主播通道”。'
 })
-onMounted(() => {
-  refresh() // Safe state and roster reads only. Never opens a page or checks a platform.
-  timer = setInterval(() => { clock.value = Date.now() / 1000 }, 1000)
-})
-onUnmounted(() => { disposed = true; ++sequence; clearInterval(timer) })
+onMounted(refresh) // Safe state and roster reads only. Never opens a page or checks a platform.
+onUnmounted(() => { disposed = true; ++sequence })
+useInterval(() => { clock.value = Date.now() / 1000 }, 1000)
 </script>
 
 <template>

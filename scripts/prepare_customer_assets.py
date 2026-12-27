@@ -203,17 +203,16 @@ def prepare(lock_path, cache_dir, output):
     else:
         raise PreparationError('output_already_exists')
     manifest = {}
-    directories = {'node', 'ffmpeg', 'model', 'notices'}
+    roots = ('node', 'ffmpeg', 'model', 'notices')
+    directories = set(roots)
 
     def make_directory(name):
         current = output
         no_link(current, directory=True)
         for component in relative(name).parts:
             current = current / component
-            try:
+            with contextlib.suppress(FileExistsError):
                 current.mkdir()
-            except FileExistsError:
-                pass
             no_link(current, directory=True)
             directories.add(current.relative_to(output).as_posix())
         return current
@@ -261,8 +260,9 @@ def prepare(lock_path, cache_dir, output):
                 raw_name = entry.filename[:-1] if entry.is_dir() else entry.filename
                 parts = relative(raw_name).parts
                 require(parts[0] == spec['zip_prefix'], 'unexpected_zip_prefix')
-                require(raw_name.casefold() not in member_names, 'duplicate_archive_member')
-                member_names.add(raw_name.casefold())
+                member = raw_name.casefold()
+                require(member not in member_names, 'duplicate_archive_member')
+                member_names.add(member)
                 mode = entry.external_attr >> 16
                 require(stat.S_IFMT(mode) in (0, stat.S_IFREG, stat.S_IFDIR) and
                         not (entry.flag_bits & 1), 'special_or_encrypted_archive_member')
@@ -281,9 +281,9 @@ def prepare(lock_path, cache_dir, output):
                     tail = tail[1:]
                 name = '/'.join((kind, *tail))
                 folded = name.casefold()
-                for parent in PurePosixPath(name).parents:
-                    require(parent.as_posix().casefold() not in file_targets, 'file_directory_conflict')
-                    directory_targets.add(parent.as_posix().casefold())
+                for parent in PurePosixPath(folded).parents:
+                    require(parent.as_posix() not in file_targets, 'file_directory_conflict')
+                    directory_targets.add(parent.as_posix())
                 if entry.is_dir():
                     require(folded not in file_targets, 'file_directory_conflict')
                     directory_targets.add(folded)
@@ -303,7 +303,7 @@ def prepare(lock_path, cache_dir, output):
         # No output is created until all required cache entries verify.
         inputs = {key: CachedInput(cache, item, stack) for key, item in lock['inputs'].items()}
         output.mkdir()
-        for name in ('node', 'ffmpeg', 'model', 'notices'):
+        for name in roots:
             (output / name).mkdir()
         for kind in ('node', 'ffmpeg'):
             unpack(kind, inputs[lock[kind]['input']])

@@ -21,6 +21,7 @@ TODO(联调):
 from __future__ import annotations
 
 import logging
+from contextlib import suppress
 import queue
 import re
 import threading
@@ -34,7 +35,7 @@ import websocket
 import parser as douyin_parser
 import sign as douyin_sign
 from config import Config
-from sources.base import normalize_record
+from sources.base import normalize_record, write_record
 from storage import JsonlStorage
 
 logger = logging.getLogger(__name__)
@@ -363,14 +364,8 @@ class DanmuClient:
             record = normalize_record(
                 "douyin", record,
                 room_id=self._room_id or self.cfg.web_rid)
-            self.storage.write(record)
-            # 规则层旁路：落盘后推入队列供 analyzer 独立线程消费
-            if self.record_queue is not None:
-                try:
-                    self.record_queue.put_nowait(record)
-                except queue.Full:
-                    # 弹幕高峰丢旧保新，绝不阻塞采集
-                    pass
+            # 弹幕高峰丢弃满队列的投递，绝不阻塞采集
+            write_record(self.storage, self.record_queue, record)
             self.msg_count += 1
             if self.msg_count % 100 == 0:
                 logger.info("已接收并落盘消息 %s 条", self.msg_count)
@@ -380,10 +375,8 @@ class DanmuClient:
             logger.info("WebSocket 认证成功，开始接收 web_rid=%s 的消息", self.cfg.web_rid)
             # 监控层：首条消息时间（room/info 拿不到 start_time 时的开播近似）
             if self.monitor is not None:
-                try:
+                with suppress(Exception):
                     self.monitor.patch_room_meta(first_msg_ts=int(time.time()))
-                except Exception:
-                    pass
 
     # ================================================================ 连接与重连
     def run(self) -> None:
@@ -396,9 +389,12 @@ class DanmuClient:
 
             try:
                 room_id, ttwid = self._resolve_room()
+                if self._closed.is_set():
+                    break
                 self._room_id = room_id
                 wss_url = self._build_wss_url(room_id)
-                self._serve(wss_url, ttwid)
+                if not self._closed.is_set():
+                    self._serve(wss_url, ttwid)
             except Exception as e:
                 logger.error("连接/保活异常: %s", e)
 
@@ -421,6 +417,10 @@ class DanmuClient:
 
         connection = self._live_connection
         def on_open(ws: websocket.WebSocketApp) -> None:
+            # 握手期间 close() 可能还没拿到已连接的套接字。
+            if self._closed.is_set():
+                ws.close()
+                return
             self._live_signal("set_live_connected", True, connection)
             logger.info("WebSocket 已建立，启动心跳线程")
             self._start_thread(lambda: self._heartbeat_loop(connection), "ws-heartbeat")
@@ -454,7 +454,8 @@ class DanmuClient:
         )
         # ping 由我们自己按抖音 PushFrame 协议发，这里关掉 websocket-client 的协议层 ping
         try:
-            self._ws.run_forever(ping_interval=0)
+            if not self._closed.is_set():
+                self._ws.run_forever(ping_interval=0)
         finally:
             self._live_signal("set_live_connected", False, connection)
             self._stop_heartbeat.set()
@@ -463,11 +464,9 @@ class DanmuClient:
     def close(self) -> None:
         """优雅退出：停止重连循环 → 关闭长连 → 关闭落盘文件。"""
         logger.info("正在停止采集客户端...")
-        self._live_signal("set_live_connected", False, self._live_connection)
         self._closed.set()
         self._stop_heartbeat.set()
+        self._live_signal("set_live_connected", False, self._live_connection)
         if self._ws is not None:
-            try:
+            with suppress(Exception):
                 self._ws.close()
-            except Exception:
-                pass

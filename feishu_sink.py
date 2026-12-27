@@ -86,6 +86,8 @@ _ERR_TOO_MANY_REQUEST = 1254290
 _ERR_TIMEOUT = 1255040
 # 令牌失效相关 → 作废缓存令牌后重试可解
 _ERR_TOKEN_INVALID = (99991663, 99991661, 99991664)
+_JSON_CONTENT_TYPE = "application/json; charset=utf-8"
+_APP_FIELDS = ("app_id", "app_secret", "app_token")
 
 
 class FeishuConfigError(RuntimeError):
@@ -120,11 +122,9 @@ def table_lock(app_token: str, table_id: str) -> threading.Lock:
     """取（并复用）某个数据表的进程级写锁。"""
     key = f"{app_token}/{table_id}"
     with _TABLE_LOCKS_GUARD:
-        lock = _TABLE_LOCKS.get(key)
-        if lock is None:
-            lock = threading.Lock()
-            _TABLE_LOCKS[key] = lock
-        return lock
+        if key not in _TABLE_LOCKS:
+            _TABLE_LOCKS[key] = threading.Lock()
+        return _TABLE_LOCKS[key]
 
 
 # ================================================================ 配置
@@ -201,8 +201,7 @@ class FeishuSinkConfig:
                 "（多维表格 → 自动化 → 接收到 webhook 时 → 复制地址）"
             )
         if backend == "app":
-            missing = [k for k in ("app_id", "app_secret", "app_token")
-                       if not str(getattr(self, k)).strip()]
+            missing = [k for k in _APP_FIELDS if not str(getattr(self, k)).strip()]
             if missing:
                 raise FeishuConfigError(
                     f"feishu.backend=app 缺少必填项：{missing}。"
@@ -219,12 +218,9 @@ class FeishuSinkConfig:
                 raise FeishuConfigError("feishu.api_base 必须是 http(s) 地址")
         if self.timeout_seconds <= 0:
             raise FeishuConfigError("feishu.timeout_seconds 必须为正数")
-        if self.max_retries < 0:
-            raise FeishuConfigError("feishu.max_retries 不能为负")
-        if self.min_interval_seconds < 0:
-            raise FeishuConfigError("feishu.min_interval_seconds 不能为负")
-        if self.token_refresh_margin_seconds < 0:
-            raise FeishuConfigError("feishu.token_refresh_margin_seconds 不能为负")
+        for key in ("max_retries", "min_interval_seconds", "token_refresh_margin_seconds"):
+            if getattr(self, key) < 0:
+                raise FeishuConfigError(f"feishu.{key} 不能为负")
 
 
 def load_feishu_config(path: str = DEFAULT_CONFIG_PATH) -> FeishuSinkConfig:
@@ -249,24 +245,17 @@ def load_feishu_config(path: str = DEFAULT_CONFIG_PATH) -> FeishuSinkConfig:
         except (OSError, ValueError) as e:
             logger.warning("读取 feishu 配置失败，用默认值: %s", e)
 
-    for env_name, field_name in (("FEISHU_APP_ID", "app_id"),
-                                 ("FEISHU_APP_SECRET", "app_secret"),
-                                 ("FEISHU_APP_TOKEN", "app_token")):
-        env_val = os.environ.get(env_name)
+    for field_name in _APP_FIELDS:
+        env_val = os.environ.get("FEISHU_" + field_name.upper())
         if env_val:
             raw[field_name] = env_val
 
     # table_id_map 必须是 str→str；脏数据只告警不炸（多写键不报错是本节的风格）
-    if "table_id_map" in raw:
-        mapping = raw["table_id_map"]
-        if mapping is None:
-            raw.pop("table_id_map")
-        elif isinstance(mapping, dict):
-            raw["table_id_map"] = {str(k).strip(): str(v).strip()
-                                   for k, v in mapping.items()}
-        else:
-            logger.warning("feishu.table_id_map 不是对象，已忽略")
-            raw.pop("table_id_map")
+    mapping = raw.pop("table_id_map", None)
+    if isinstance(mapping, dict):
+        raw["table_id_map"] = {str(k).strip(): str(v).strip() for k, v in mapping.items()}
+    elif mapping is not None:
+        logger.warning("feishu.table_id_map 不是对象，已忽略")
 
     known = {k: v for k, v in raw.items() if k in FeishuSinkConfig.__dataclass_fields__}
     return FeishuSinkConfig(**known)
@@ -284,7 +273,8 @@ def load_feishu_config(path: str = DEFAULT_CONFIG_PATH) -> FeishuSinkConfig:
 #    active_top_cap + active_users_capped，由调用方自行判断是否被截断。
 # 3) cold_* 系列来自 cold_window（默认 60 秒滚动窗），与第 1 条的累计
 #    区间**不是同一个窗口** —— 故单独输出 cold_window_sec。
-_CUM_KEYS = ("danmaku", "enter", "like", "gift", "total_records")
+_EVENT_KEYS = ("danmaku", "enter", "like", "gift")
+_CUM_KEYS = (*_EVENT_KEYS, "total_records")
 
 
 def build_row(
@@ -322,41 +312,28 @@ def build_row(
     active_top = snapshot.get("active_top") or []
 
     ts = int(snapshot.get("ts") or 0)
-    latest_cold_ts = max(
-        (int(e.get("ts", 0)) for e in cold_events if isinstance(e, dict)), default=0
-    )
-    new_cold_events = sum(
-        1
-        for e in cold_events
-        if isinstance(e, dict) and int(e.get("ts", 0)) > int(prev_cold_watermark)
-    )
+    cold_times = [int(e.get("ts", 0)) for e in cold_events if isinstance(e, dict)]
+    latest_cold_ts = max(cold_times, default=0)
+    new_cold_events = sum(t > int(prev_cold_watermark) for t in cold_times)
 
     # —— 累计计数 + 相对上一行的增量。累计值会被规则层「时间戳跳跃」清零，
     #    故不能无条件相减：变小即视为重置，此时当前值本身就是本段增量。
-    cum: Dict[str, int] = {
-        "danmaku": int(dist.get("danmaku") or 0),
-        "enter": int(dist.get("enter") or 0),
-        "like": int(dist.get("like") or 0),
-        "gift": int(dist.get("gift") or 0),
-        "total_records": int(snapshot.get("total_records") or 0),
-    }
+    cum = {key: int(dist.get(key) or 0) for key in _EVENT_KEYS}
+    cum["total_records"] = int(snapshot.get("total_records") or 0)
     prev = prev_cum or {}
     deltas: Dict[str, int] = {}
     cum_reset = 0
-    for k in _CUM_KEYS:
-        p = prev.get(k)
-        if p is None:
-            deltas[k] = 0
-        elif cum[k] < p:
+    for key, current in cum.items():
+        baseline = prev.get(key)
+        if baseline is not None and current < baseline:
             cum_reset = 1
-            deltas[k] = cum[k]
-        else:
-            deltas[k] = cum[k] - p
+            baseline = 0
+        deltas[f"{key}_delta"] = 0 if baseline is None else current - baseline
 
     n_active = len(active_top)
     cap = int(active_top_cap or 0)
 
-    row: Dict[str, Any] = {
+    return {
         # —— 身份与时间
         "ts": ts,
         "date": time.strftime("%Y-%m-%d", time.localtime(ts)) if ts else "",
@@ -370,17 +347,9 @@ def build_row(
         # 1 = 累计计数被规则层重置过，本行 _delta 从 0 重新起算
         "cum_reset": cum_reset,
         # —— 四类事件：累计值
-        "danmaku_cum": cum["danmaku"],
-        "enter_cum": cum["enter"],
-        "like_cum": cum["like"],
-        "gift_cum": cum["gift"],
-        "total_records_cum": cum["total_records"],
+        **{f"{key}_cum": current for key, current in cum.items()},
         # —— 四类事件：相对上一行的增量 ★「这段时间窗发生了什么」看这一组
-        "danmaku_delta": deltas["danmaku"],
-        "enter_delta": deltas["enter"],
-        "like_delta": deltas["like"],
-        "gift_delta": deltas["gift"],
-        "total_records_delta": deltas["total_records"],
+        **deltas,
         # —— 冷场（注意：滚动窗 = cold_window_sec，不是上面的累计区间）
         "is_cold": 1 if cold.get("is_cold") else 0,
         "cold_window_sec": int(cold.get("window_seconds") or 0),
@@ -404,18 +373,19 @@ def build_row(
             if isinstance(w, dict)
         ),
     }
-    return row
 
 
 # ================================================================ 发送
+def _post(url, headers, payload, timeout):
+    import requests  # 延迟导入：dry_run 后端无网络依赖
+    return requests.post(url, headers=headers, json=payload, timeout=timeout)
+
+
 def _default_transport(
     url: str, headers: Dict[str, str], payload: Dict[str, Any], timeout: float
 ) -> int:
     """默认 HTTP 传输：返回状态码。测试可注入替身，避免任何真实网络调用。"""
-    import requests  # 延迟导入：dry_run 后端无网络依赖
-
-    resp = requests.post(url, headers=headers, json=payload, timeout=timeout)
-    return int(resp.status_code)
+    return int(_post(url, headers, payload, timeout).status_code)
 
 
 def _default_api_transport(
@@ -429,16 +399,20 @@ def _default_api_transport(
 
     响应体不是 JSON（如网关 5xx 返回 HTML）时返回空 dict，由调用方按状态码判断。
     """
-    import requests  # 延迟导入：dry_run 后端无网络依赖
+    # 同样延迟导入，dry_run 后端无网络依赖。
+    return _api_response(_post(url, headers, payload, timeout))
 
-    resp = requests.post(url, headers=headers, json=payload, timeout=timeout)
+
+def _api_response(resp):
     try:
         body = resp.json()
     except Exception:  # noqa: BLE001 - 非 JSON 响应，交给调用方按状态码处理
         body = {}
-    if not isinstance(body, dict):
-        body = {}
-    return int(resp.status_code), body
+    return int(resp.status_code), body if isinstance(body, dict) else {}
+
+
+def _auth_headers(token: str) -> Dict[str, str]:
+    return {"Authorization": f"Bearer {token}", "Content-Type": _JSON_CONTENT_TYPE}
 
 
 # ================================================================ app 后端原语
@@ -474,6 +448,12 @@ class TenantTokenProvider:
         # 统计：取了几次 token（用于排查「是不是每行都在换 token」）
         self.fetch_count = 0
 
+    @classmethod
+    def from_config(cls, cfg, transport):
+        return cls(app_id=cfg.app_id, app_secret=cfg.app_secret, transport=transport,
+                   api_base=cfg.api_base, timeout=cfg.timeout_seconds,
+                   refresh_margin_seconds=cfg.token_refresh_margin_seconds)
+
     def get(self) -> str:
         with self._lock:
             if self._token and time.time() < self._expire_at - self.refresh_margin:
@@ -488,7 +468,7 @@ class TenantTokenProvider:
 
     def _fetch_locked(self) -> str:
         url = f"{self.api_base}{_TOKEN_PATH}"
-        headers = {"Content-Type": "application/json; charset=utf-8"}
+        headers = {"Content-Type": _JSON_CONTENT_TYPE}
         payload = {"app_id": self.app_id, "app_secret": self.app_secret}
         status, body = self._transport(url, headers, payload, self.timeout)
         code = body.get("code")
@@ -559,14 +539,11 @@ def row_to_fields(row: Dict[str, Any]) -> Dict[str, Any]:
         if value is None:
             continue
         if isinstance(value, (list, tuple)):
-            fields[key] = " | ".join(str(v) for v in value)
-        elif isinstance(value, bool):
-            # bool 是 int 的子类，必须放在 int 判断之前（保持 true/false）
-            fields[key] = value
-        elif isinstance(value, (int, float, str)):
-            fields[key] = value
-        else:
-            fields[key] = str(value)
+            value = " | ".join(map(str, value))
+        # bool 是 int 的子类，与数值一起原样透传（保持 true/false）
+        elif not isinstance(value, (bool, int, float, str)):
+            value = str(value)
+        fields[key] = value
     return fields
 
 
@@ -628,14 +605,7 @@ class FeishuSink:
         self._tokens: Optional[TenantTokenProvider] = None
         if str(self.cfg.backend).strip() == "app":
             self.table_id = resolve_table_id(self.cfg, self.room_tag)
-            self._tokens = TenantTokenProvider(
-                app_id=self.cfg.app_id,
-                app_secret=self.cfg.app_secret,
-                transport=self._api_transport,
-                api_base=self.cfg.api_base,
-                timeout=self.cfg.timeout_seconds,
-                refresh_margin_seconds=self.cfg.token_refresh_margin_seconds,
-            )
+            self._tokens = TenantTokenProvider.from_config(self.cfg, self._api_transport)
         # 统计（收盘时可读）
         self.sent = 0
         self.failed = 0
@@ -659,8 +629,7 @@ class FeishuSink:
             prev_ts=self._prev_ts,
             active_top_cap=self.active_top_cap,
         )
-        if row["latest_cold_ts"] > self._cold_watermark:
-            self._cold_watermark = row["latest_cold_ts"]
+        self._cold_watermark = max(self._cold_watermark, row["latest_cold_ts"])
         self._prev_cum = {k: row[f"{k}_cum"] for k in _CUM_KEYS}
         self._prev_ts = row["ts"]
         return row
@@ -684,20 +653,16 @@ class FeishuSink:
                 except Exception as e:
                     # retryable=False 表示「重试也没用」（如当月配额用尽、凭证错），
                     # 不必白等 max_retries 轮退避
-                    if attempt < self.cfg.max_retries and getattr(e, "retryable", True):
-                        delay = self.cfg.retry_backoff_seconds * (attempt + 1)
-                        logger.warning(
-                            "飞书发送失败（第 %d/%d 次），%.1fs 后重试: %s",
-                            attempt + 1, self.cfg.max_retries + 1, delay, e,
-                        )
-                        time.sleep(delay)
-                    else:
+                    retryable = getattr(e, "retryable", True)
+                    if not retryable or attempt >= self.cfg.max_retries:
                         self.failed += 1
-                        if getattr(e, "retryable", True):
-                            logger.error("飞书发送最终失败，已丢弃该行: %s", e)
-                        else:
-                            logger.error("飞书发送失败且不可重试，已丢弃该行: %s", e)
-                        break
+                        logger.error("飞书发送最终失败，已丢弃该行: %s" if retryable
+                                     else "飞书发送失败且不可重试，已丢弃该行: %s", e)
+                        return False
+                    delay = self.cfg.retry_backoff_seconds * (attempt + 1)
+                    logger.warning("飞书发送失败（第 %d/%d 次），%.1fs 后重试: %s",
+                                   attempt + 1, self.cfg.max_retries + 1, delay, e)
+                    time.sleep(delay)
             return False
 
     def _wait_for_slot(self) -> None:
@@ -721,7 +686,7 @@ class FeishuSink:
             self._write_dry_run(row)
             return
         if backend == "webhook":
-            headers = {"Content-Type": "application/json; charset=utf-8"}
+            headers = {"Content-Type": _JSON_CONTENT_TYPE}
             token = str(self.cfg.bearer_token).strip()
             if token:
                 headers["Authorization"] = f"Bearer {token}"
@@ -755,12 +720,8 @@ class FeishuSink:
         with table_lock(self.cfg.app_token, self.table_id):
             for token_attempt in range(2):   # 最多因令牌失效重取一次
                 token = self._tokens.get()
-                headers = {
-                    "Authorization": f"Bearer {token}",
-                    "Content-Type": "application/json; charset=utf-8",
-                }
                 status, body = self._api_transport(
-                    url, headers, payload, self.cfg.timeout_seconds
+                    url, _auth_headers(token), payload, self.cfg.timeout_seconds
                 )
                 code = body.get("code")
                 if status == 200 and code == 0:
@@ -772,21 +733,17 @@ class FeishuSink:
                     continue
                 # 配额用尽：重试无意义 → 标记不可重试
                 if code == _ERR_QUOTA_EXHAUSTED or status == 429:
-                    raise FeishuApiError(
+                    message = (
                         f"飞书当月 API 调用量已用尽（HTTP {status} code={code} msg={msg!r}）。"
                         f"基础免费版上限约 10,000 次/月，需等次月 1 号刷新或升级版本。"
-                        f"★ 落盘会持续失败，建议先调大 feishu.min_interval_seconds 或关闭该层",
-                        code=code if isinstance(code, int) else None,
-                        http_status=status,
-                        retryable=False,
+                        f"★ 落盘会持续失败，建议先调大 feishu.min_interval_seconds 或关闭该层"
                     )
-                raise FeishuApiError(
-                    f"新增记录失败：HTTP {status} code={code} msg={msg!r}",
-                    code=code if isinstance(code, int) else None,
-                    http_status=status,
-                    retryable=(code in (_ERR_WRITE_CONFLICT, _ERR_TOO_MANY_REQUEST,
-                                         _ERR_TIMEOUT) or status >= 500),
-                )
+                    retryable = False
+                else:
+                    message = f"新增记录失败：HTTP {status} code={code} msg={msg!r}"
+                    retryable = code in (_ERR_WRITE_CONFLICT, _ERR_TOO_MANY_REQUEST, _ERR_TIMEOUT) or status >= 500
+                raise FeishuApiError(message, code=code if isinstance(code, int) else None,
+                                     http_status=status, retryable=retryable)
         raise FeishuApiError("新增记录失败：令牌连续失效", retryable=False)
 
     def _write_dry_run(self, row: Dict[str, Any]) -> None:
@@ -849,9 +806,7 @@ def run_feishu_worker(
         "飞书落盘线程已启动 backend=%s room_id=%s 最小发送间隔=%ss",
         cfg.backend, room_id or "-", cfg.min_interval_seconds,
     )
-    while True:
-        if stop_event is not None and stop_event.is_set():
-            break
+    while stop_event is None or not stop_event.is_set():
         try:
             item = q.get(timeout=1.0)
         except queue.Empty:

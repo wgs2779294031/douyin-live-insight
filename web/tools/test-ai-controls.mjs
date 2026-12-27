@@ -61,6 +61,7 @@ const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://127.0.0.1')
   requests.push({ method: req.method, path: url.pathname })
   try {
+    if (req.method === 'GET' && url.pathname === '/api/access') return reply(res, 200, { mode: 'account' })
     if (url.pathname === '/api/me') return reply(res, 200, { user: 'synthetic-ui', role: 'admin' })
     if (url.pathname === '/api/sse') {
       res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store' })
@@ -218,7 +219,13 @@ try {
   assert.equal(await page.$eval('[data-testid=test-provider]', (el) => el.disabled), true)
   controlPresent = true
   control.allowed = false; control.reason = 'control_unavailable'; control.epoch++
-  await page.click('[data-testid=refresh-ai-control]'); await waitText('[data-testid=ai-control-state]', '许可状态待确认')
+  // The preceding missing-control response has the same label. Wait for this read to settle.
+  const unavailableRead = page.waitForResponse((response) => response.url() === origin + '/api/llm'
+    && response.request().method() === 'GET')
+  await page.click('[data-testid=refresh-ai-control]')
+  await unavailableRead
+  await page.waitForFunction(() => document.querySelector('[data-testid=refresh-ai-control]')?.disabled === false)
+  await waitText('[data-testid=ai-control-state]', '许可状态待确认')
   assert.equal(await page.$eval('[data-testid=test-provider]', (el) => el.disabled), true)
   assert.equal(await page.$eval('[data-testid=save-provider]', (el) => el.disabled), false)
   assert.equal(await page.$eval('[data-testid=delete-provider-key]', (el) => el.disabled), false)

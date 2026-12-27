@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import ctypes
 from ctypes import wintypes
-import math
 import os
 from pathlib import Path
 import socket
@@ -16,19 +15,13 @@ if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 
 from backfill_tasks import process_identity, process_parent_pid
+from scripts.record_io import identity_valid
 from windows_job import spawn_in_job
 
 
 def same_identity(left, right):
-    return (isinstance(left, dict) and isinstance(right, dict)
-            and left.get("state") == right.get("state") == "alive"
-            and type(left.get("pid")) is int and left["pid"] > 0
-            and type(right.get("pid")) is int
-            and left["pid"] == right.get("pid")
-            and type(left.get("created")) in (int, float)
-            and math.isfinite(left["created"]) and left["created"] > 0
-            and type(right.get("created")) in (int, float)
-            and left["created"] == right["created"])
+    return (identity_valid(left) and identity_valid(right)
+            and left["pid"] == right["pid"] and left["created"] == right["created"])
 
 
 class OwnedProcess:
@@ -88,14 +81,13 @@ class OwnedProcess:
         if self.closed or self._uncertain or not isinstance(receipt, dict):
             return None
         pid, created = receipt.get("pid"), receipt.get("created")
-        if (type(pid) is not int or pid <= 0 or type(created) not in (int, float)
-                or not math.isfinite(created) or created <= 0):
+        claimed = {"state": "alive", "pid": pid, "created": created}
+        if not identity_valid(claimed):
             return None
         root = process_identity(self.proc.pid)
         if self.proc.poll() is not None or not same_identity(self.identity, root):
             return None
         actual = process_identity(pid)
-        claimed = {"state": "alive", "pid": pid, "created": created}
         if not same_identity(claimed, actual):
             return None
         if pid != self.proc.pid and (created < self.identity["created"]

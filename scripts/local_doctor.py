@@ -395,12 +395,7 @@ def doctor_imports(target, *, importer=importlib.import_module):
                 finally:
                     # A library may retain the original TextIOWrapper instead
                     # of consulting sys.stdout. Drain it before restoring fds.
-                    drained = _flush_streams(original)
-                    try:
-                        discard.flush()
-                    except (OSError, ValueError):
-                        drained = False
-                    if not drained:
+                    if not _flush_streams((*original, discard)):
                         raise OSError("stdio_flush_unconfirmed")
     except (OSError, ValueError):
         complete = False

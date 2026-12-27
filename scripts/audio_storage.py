@@ -1,4 +1,4 @@
-"""Worker-only bounded scan counters and disk sampling; snapshots do no I/O."""
+"""Bounded ASR status fields. Only the worker scans or samples disk space."""
 from __future__ import annotations
 
 import copy
@@ -11,14 +11,15 @@ import stat
 import time
 
 from scripts import audio_segments as audio
+from scripts.audio_segments import DAY_FOLDER as _DAY, SEGMENT_FILE as _SEGMENT
 
 LOW_SPACE_BYTES = 1024 ** 3
 DISK_INTERVAL = 30.0
 MAX_BYTES = 2 ** 53 - 1
 MAX_COUNT = 10 ** 9
-COUNTS = ("audio_bytes", "audio_files", "transcription_pending", "cleanup_pending", "cleanup_failed", "cleanup_blocked")
-_DAY = re.compile(r"audio_(.+)_([0-9]{4}-[0-9]{2}-[0-9]{2})\Z")
-_SEGMENT = re.compile(r"seg_([0-9]{4,})\.flv\Z")
+STORAGE_COUNTS = ("audio_files", "transcription_pending", "cleanup_pending", "cleanup_failed", "cleanup_blocked")
+COUNTS = ("audio_bytes", *STORAGE_COUNTS)
+STATUS_COUNTS = ("pending", "projection_pending", "retryable", "blocked", "complete")
 _REASONS = set("busy audio_deleted cleanup_accept_unconfirmed cleanup_binding_conflict cleanup_cancel_unconfirmed "
     "cleanup_commit_unconfirmed cleanup_delete_failed cleanup_delete_unconfirmed cleanup_handle_unconfirmed "
     "cleanup_platform_unsupported cleanup_record_invalid cleanup_unconfirmed cleanup_retry_exhausted "
@@ -30,6 +31,28 @@ _REASONS = set("busy audio_deleted cleanup_accept_unconfirmed cleanup_binding_co
 
 def _integer(value, maximum):
     return type(value) is int and 0 <= value <= maximum
+
+
+def unsigned(value, maximum=MAX_BYTES):
+    return value if _integer(value, maximum) else None
+
+
+def disk_sizes(free, total):
+    if _integer(free, MAX_BYTES) and _integer(total, MAX_BYTES) and total and free <= total:
+        return free, total
+    return None, None
+
+
+def segment_label(value, *, truncate=False):
+    """Local status truncates long segment labels. The read-only bridge omits them."""
+    tag, day, name = value.get("tag"), value.get("date"), value.get("segment")
+    if not isinstance(tag, str) or len(tag) > 40 or any(c in '/\\:*?"<>|' or ord(c) < 32 for c in tag):
+        tag = ""
+    if not isinstance(day, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day):
+        day = ""
+    if not isinstance(name, str) or not re.fullmatch(r"seg_[0-9]{4,}(?:\.flv)?", name) or (len(name) > 64 and not truncate):
+        name = ""
+    return {"tag": tag, "date": day, "segment": name[:64]}
 
 
 def _stamp(value):
@@ -173,9 +196,8 @@ class StorageSummary:
             if not self._scope_current():
                 raise ValueError("scope changed")
             usage = self.disk_usage(self.data)
-            free, total = usage.free, usage.total
-            if (not _integer(free, MAX_BYTES) or not _integer(total, MAX_BYTES)
-                    or total == 0 or free > total or not self._scope_current()):
+            free, total = disk_sizes(usage.free, usage.total)
+            if free is None or not self._scope_current():
                 raise ValueError("invalid usage")
             self._disk = {"free_bytes": free, "total_bytes": total, "low_space": free < LOW_SPACE_BYTES,
                           "threshold_bytes": LOW_SPACE_BYTES, "sampled_at": _stamp(self.wall()), "error": ""}

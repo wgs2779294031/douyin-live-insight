@@ -2,13 +2,11 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import ExitStack
 import hashlib
 import json
 import os
 from pathlib import Path
 import shutil
-import sys
 import uuid
 
 try:
@@ -20,24 +18,8 @@ except ImportError:
 def copy_verified(source, target, row):
     with bundle.guard_path(Path(source).parent), bundle.guard_path(Path(target).parent):
         before = bundle.no_link(source)
-        digest, count = hashlib.sha256(), 0
-        with Path(source).open('rb') as incoming, Path(target).open('xb') as outgoing:
-            bundle.require(bundle.signature(os.fstat(incoming.fileno())) == bundle.signature(before), 'bundle_input_changed')
-            while chunk := incoming.read(bundle.BLOCK):
-                count += len(chunk)
-                bundle.require(count <= row['bytes'], 'bundle_input_changed')
-                outgoing.write(chunk)
-                digest.update(chunk)
-            bundle.require(bundle.signature(os.fstat(incoming.fileno())) == bundle.signature(before), 'bundle_input_changed')
-            outgoing.flush()
-            os.fsync(outgoing.fileno())
-        bundle.require(bundle.signature(bundle.no_link(source)) == bundle.signature(before)
-            and count == row['bytes'] and digest.hexdigest() == row['sha256'], 'bundle_integrity_mismatch')
+        bundle.stream_file(source, before, row, open_output=lambda: Path(target).open('xb'), sync=True)
         bundle.check_file(target, row, deep=True)
-
-
-def _mkdir(root, names):
-    bundle.make_directories(root, names)
 
 
 def _intent_write(path, value):
@@ -71,7 +53,7 @@ def _native_path_preflight(target, cache, checked, browser):
     paths = [target, cache, cache/'cache-owner.json', cache/'bundle.manifest.json']
     paths.extend(target/name for name in fixed)
     paths.extend(cache/name for name,row in checked['files'].items() if row['component'] == 'manager')
-    paths.extend(cache/name for name in checked['directories'] if name == 'manager' or name.startswith('manager/'))
+    paths.extend(cache/name for name in bundle.manager_directories(checked['directories']))
     if browser is not None:
         paths.append(browser)
     bundle.require(all(len(str(path).encode('utf-16-le'))//2 < 240 for path in paths), 'install_native_path_too_long')
@@ -92,7 +74,7 @@ def _seed(stage, target, descriptor, owner):
     for key in ('webhook_url','bearer_token','app_id','app_secret','alert_chat_id','app_token','table_id'):
         config['feishu'][key] = ''
     config['anchor'].update(enabled=False, profile_dir=str(target/'state/anchor_profiles'))
-    _mkdir(stage, {'state','state/cache','state/data','state/data/.local_app','state/anchor_profiles','.gate'})
+    bundle.make_directories(stage, {'state','state/cache','state/data','state/data/.local_app','state/anchor_profiles','.gate'})
     bundle.write_new(stage/'state/config.json', bundle.encode(config))
     bundle.write_new(stage/'state/anchors.json', bundle.encode({'version':1,'updated_at':'','anchors':[]}))
     bundle.write_new(stage/'state/data/.local_app/context.json', bundle.encode(_context(layout)))
@@ -181,35 +163,24 @@ def install(bundle_dir, target, manifest_sha256, *, port=8765, cdp_port=29222, b
                         'manager_manifest_sha256':checked['sha256']}
                     product_dirs = {name.removeprefix('payload/') for name in dirs if name.startswith('payload/')}
                     product_dirs.update(name for name in dirs if name == 'entry' or name.startswith('entry/'))
-                    manager_dirs = {name for name in dirs if name == 'manager' or name.startswith('manager/')}
-                    _mkdir(stage, product_dirs)
-                    _mkdir(cache, manager_dirs)
+                    bundle.make_directories(stage, product_dirs)
+                    bundle.make_directories(cache, bundle.manager_directories(dirs))
                     for name, row in sorted(files.items()):
-                        if row['component'] == 'manager':
-                            destination = cache/name
-                        elif row['component'] == 'product':
-                            destination = stage/name.removeprefix('payload/')
-                        elif row['component'] in {'entry','guide'}:
-                            destination = stage/name
-                        else:
+                        if row['component'] not in {'manager', 'product', 'entry', 'guide'}:
                             continue
                         if name == 'payload/installation.json':
                             # Verify the source before selecting customer-owned settings.
-                            descriptor_raw = bundle.read_bytes(source/name, 65536)
-                            bundle.require(len(descriptor_raw) == row['bytes'] and
-                                hashlib.sha256(descriptor_raw).hexdigest() == row['sha256'], 'bundle_integrity_mismatch')
-                            descriptor_template = bundle.parse(descriptor_raw)
+                            descriptor = bundle.verified_json(bundle.read_bytes(source/name, 65536), row)
                             continue
+                        destination = cache/name if row['component'] == 'manager' else stage/name.removeprefix('payload/')
                         copy_verified(source/name, destination, row)
-                    descriptor = descriptor_template
                     descriptor['ports'] = {'board':port,'cdp':cdp_port}
                     descriptor['browser'] = {'kind':'system-edge'} if browser is None else {'kind':'explicit','path':str(bundle.absolute(browser))}
                     bundle.descriptor_layout(target, descriptor, owner)
                     bundle.write_new(stage/'installation.json', bundle.encode(descriptor))
                     bundle.write_new(stage/'installed.manifest.json', checked['raw'])
                     bundle.write_new(cache/'bundle.manifest.json', checked['raw'])
-                    bundle.write_new(cache/'cache-owner.json', bundle.encode({'schema':1,'kind':'customer_manager_cache_owner',
-                        'install_id':install_id,'target':str(target),'target_identity':identity,'bundle_manifest_sha256':checked['sha256']}))
+                    bundle.write_new(cache/'cache-owner.json', bundle.encode(bundle.cache_owner(owner)))
                     _seed(stage, target, descriptor, owner)
                     intent['phase'] = 'ready'
                     _intent_write(intent_path, intent)

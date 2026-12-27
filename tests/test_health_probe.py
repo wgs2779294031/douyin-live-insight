@@ -4,17 +4,167 @@
 健康探针的价值全在「判得准」：把没播误判成停写会天天半夜报警，把停了漏判
 就白做。所以这里只钉死 probe()。
 """
+import io
 import pathlib
 import sys
 import json
 import os
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "scripts"))
 
 import health_probe as hp  # noqa: E402
+
+
+class _GrowingWatchLog(io.BytesIO):
+    """Append one completed row after the reader has chosen its starting offset."""
+    def __init__(self, initial, appended):
+        super().__init__(initial)
+        self.appended = appended
+
+    def read(self, size=-1):
+        offset = self.tell()
+        self.seek(0, os.SEEK_END)
+        self.write(self.appended)
+        self.appended = b""
+        self.seek(offset)
+        return super().read(size)
+
+
+@pytest.mark.parametrize("reader", ["probe", "recorder", "manager", "review"])
+def test_watch_tail_includes_append_after_seek(tmp_path, monkeypatch, reader):
+    import anchor_manager
+    import board_review
+    import stream_recorder
+
+    for module in (hp, anchor_manager, stream_recorder):
+        monkeypatch.setattr(module, "DATA", tmp_path)
+    # Fill even the review reader's 256 KiB window. The old readers also stat the file.
+    initial = b'{"ts":99,"is_live":true,"web_rid":"123"}\n' * 7000
+    path = tmp_path / "watch_A.jsonl"
+    path.write_bytes(initial)
+    last = {"ts": 100, "is_live": False, "web_rid": "456"}
+    stream = _GrowingWatchLog(initial, json.dumps(last).encode() + b"\n")
+    with patch("builtins.open", return_value=stream):
+        if reader == "probe":
+            # Absent stats must not trigger a restart after the offline row arrives.
+            result = hp.probe_silent(_roster("A"), now=100)
+        elif reader == "recorder":
+            result = stream_recorder.read_watch_state("A")
+        elif reader == "manager":
+            result = anchor_manager._last_watch_state("A")
+        else:
+            result = board_review._watch_web_rid(tmp_path, "A")
+    assert result == {"probe": [], "recorder": last, "manager": last, "review": "456"}[reader]
+
+
+def test_bad_watch_time_is_a_gap(tmp_path, monkeypatch):
+    monkeypatch.setattr(hp, "DATA", tmp_path)
+    path = tmp_path / "watch_A.jsonl"
+    path.write_text('{"ts":98}\n' + json.dumps({"ts": 10**400}) + "\n", encoding="utf-8")
+    report = hp._watch_report("A", 100)
+    assert (report["probe"], report["rounds"], report["ts"]) == ("unreadable", 0, None)
+
+
+def test_bad_watch_time_does_not_confirm_a_live_room():
+    from assist_board_server import TagState
+
+    state = TagState("A")
+    state.watch_last = {"ts": 10**400, "is_live": True, "web_rid": "1"}
+    assert state._probe_state(100) == "error"
+    assert not state.live_status(100)[0]
+
+
+def test_bad_business_time_does_not_mask_a_valid_row(tmp_path):
+    from scripts.monitoring_alerts import latest_business_timestamp
+    import time
+
+    now = 1_700_000_000
+    date = time.strftime("%Y-%m-%d", time.localtime(now))
+    rows = ({"ts": ts, "type": "danmaku"} for ts in (now - 1, now + 1, 10**400))
+    path = tmp_path / f"danmu_douyin_A_{date}.jsonl"
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    assert latest_business_timestamp(tmp_path, "A", now) == now - 1
+
+
+def test_bad_progress_time_is_not_recording_evidence(tmp_path, monkeypatch):
+    monkeypatch.setattr(hp.mgr, "DATA", tmp_path)
+    monkeypatch.setattr(hp.mgr, "process_create_time", lambda pid: 80)
+    path = tmp_path / "stream_A.progress.json"
+    receipt = dict(schema=1, pid=42, process_created_at=80, updated_at=90,
+                   valid_audio_packets=5, last_valid_audio_at=-(10**400))
+    path.write_text(json.dumps(receipt), encoding="utf-8")
+    assert hp.mgr._record_audio_progress("A", {"pid": 42}, {}, 100) is None
+
+
+def test_bad_creation_time_never_stops_recorder(tmp_path, monkeypatch):
+    import stream_recorder
+
+    monkeypatch.setattr(stream_recorder, "DATA", tmp_path)
+    path = tmp_path / "stream_A.stop.json"
+    request = dict(schema=1, action="stop", pid=os.getpid(), process_created_at=10**400)
+    path.write_text(json.dumps(request), encoding="utf-8")
+    assert stream_recorder.stop_requested("A", 80) is False
+
+
+def test_bad_worker_time_rejects_receipt_before_process_lookup(tmp_path, monkeypatch):
+    import board_llm
+    import llm_client
+
+    monkeypatch.setattr(llm_client, "runtime_gate", lambda *a, **kw: {})
+    monkeypatch.setattr(board_llm, "application_control", lambda *a, **kw: dict(allowed=False, reason="test"))
+    lookup = Mock(return_value=80)
+    path = tmp_path / "llm_worker_A.json"
+    receipt = dict(pid=42, room_tag="A", process_created_at=80, observed_at=10**400)
+    path.write_text(json.dumps(receipt), encoding="utf-8")
+    state = board_llm.automatic_status(tmp_path, None, "A", identity_reader=lookup)["worker_state"]
+    assert state["reason"] == "unverified_worker" and not state["worker_alive"]
+    lookup.assert_not_called()
+
+
+def test_strict_backfill_isolates_bad_time_but_preserves_legacy_reader(tmp_path):
+    from portrait_backfill import _read_records, _snapshot_input
+
+    valid, damaged = {"ts": 80}, {"ts": 10**400}
+    path = tmp_path / "danmu_douyin_A_2024-02-29.jsonl"
+    path.write_text(json.dumps(damaged) + "\n" + json.dumps(valid), encoding="utf-8")
+    assert _read_records(path) == [valid, damaged]
+    rows, info = _snapshot_input(tmp_path, "A", "2024-02-29")
+    assert rows == [valid] and info["invalid_records"] == 1
+
+
+def test_committed_watch_readers_keep_their_eof_policies():
+    from scripts import monitoring_alerts
+
+    path = Mock()
+    path.open.side_effect = lambda mode: _GrowingWatchLog(b'{"n":1}\n', b'{"n":2}\n')
+    assert list(hp._tail_records(path, 1024)) == [{"n": 1}]
+    assert list(monitoring_alerts._tail_records(path)) == [{"n": 2}, {"n": 1}]
+    full = b"\n" * monitoring_alerts.TAIL_BYTES + b'{"n":1}\n'
+    path.open.side_effect = lambda mode: _GrowingWatchLog(full, b'{"n":2}\n')
+    assert list(monitoring_alerts._tail_records(path)) == [{"n": 1}]
+
+
+def test_probe_and_live_watcher_keep_distinct_evidence_rules(tmp_path):
+    from scripts import monitoring_alerts
+
+    path = tmp_path / "watch.jsonl"
+    path.write_bytes(b'{"n":1}\n\n{"n":2,"n":3}\n[]\n\xff\n{"n":4}\n{"n":5}')
+    assert list(hp._tail_records(path, 1024)) == [{"n": 4}, None, None, {"n": 3}, {"n": 1}]
+    assert list(monitoring_alerts._tail_records(path)) == [{"n": 4}, {"n": 1}]
+    assert list(hp._tail_records(path, len(b'4}\n{"n":5}'))) == []
+
+
+def test_history_gap_differs_from_absent_watch_log():
+    from scripts import monitoring_alerts
+
+    path = Mock()
+    for error, expected in ((FileNotFoundError, []), (PermissionError, [None])):
+        path.open.side_effect = error
+        assert list(hp._tail_records(path, 1024)) == expected
+        assert list(monitoring_alerts._tail_records(path)) == []
 
 
 def _roster(*tags, watch=True, enabled=True):

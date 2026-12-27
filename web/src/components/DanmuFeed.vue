@@ -1,5 +1,6 @@
 <script setup>
 import { ref, computed, watch, nextTick } from 'vue'
+import { fmtTime } from '../utils'
 
 /**
  * 弹幕流：**最新在最上面**，鼠标悬停时锁住当前视觉位置（不被新帧顶走），
@@ -33,27 +34,15 @@ function isInteractive(d) {
   return t === 'danmaku' || t === 'gift'
 }
 
-const kept = computed(() => {
-  const arr = (mode.value === 'all' && props.allItems) ? props.allItems : (props.items || [])
-  return mode.value === 'all' ? arr : arr.filter(isInteractive)
-})
-
-const interactiveCount = computed(
-  () => (props.items || []).filter(isInteractive).length)
-
+const interactive = computed(() => (props.items || []).filter(isInteractive))
 const rows = computed(() => {
-  const arr = kept.value.slice(-props.limit)
-  return arr.reverse()
+  const arr = mode.value === 'all' ? (props.allItems || props.items || []) : interactive.value
+  return arr.slice(-props.limit).reverse()
 })
 
 function setMode(m) {
   mode.value = m
   if (el.value) el.value.scrollTop = 0
-}
-
-function fmtTime(ts) {
-  if (!ts) return '--:--:--'
-  return new Date(ts * 1000).toTimeString().slice(0, 8)
 }
 
 // flush:'pre' —— 在 DOM 更新前记下滚动状态，更新后按差值修正
@@ -78,9 +67,6 @@ watch(
   { flush: 'pre', deep: false }
 )
 
-function onEnter() {
-  paused.value = true
-}
 function onLeave() {
   paused.value = false
   if (el.value) el.value.scrollTop = 0
@@ -94,7 +80,7 @@ function onLeave() {
         type="button"
         :class="{ on: mode === 'interactive' }"
         @click="setMode('interactive')"
-      >只看互动 <span class="n">{{ interactiveCount }}</span></button>
+      >只看互动 <span class="n">{{ interactive.length }}</span></button>
       <button
         type="button"
         :class="{ on: mode === 'all' }"
@@ -105,7 +91,7 @@ function onLeave() {
       ref="el"
       class="feed"
       :style="{ '--feed-h': height + 'px' }"
-      @mouseenter="onEnter"
+      @mouseenter="paused = true"
       @mouseleave="onLeave"
     >
       <div v-if="!rows.length" class="empty">暂无弹幕</div>
@@ -115,7 +101,7 @@ function onLeave() {
         class="row"
         :class="{ gift: d.gift, quiet: d.type && d.type !== 'danmaku' && d.type !== 'gift' }"
       >
-        <span class="t">{{ fmtTime(d.ts) }}</span>
+        <span class="t">{{ fmtTime(d.ts, '--:--:--') }}</span>
         <span class="u">{{ d.uname || '匿名' }}</span>
         <span class="x">{{ d.text }}</span>
       </div>

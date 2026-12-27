@@ -9,11 +9,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import json
-import math
 from pathlib import Path
 import time
 
 from config import sanitize_label
+from scripts.record_io import finite as _number, observed_by
+from scripts.watch_records import committed_rows
 
 STARTUP_GRACE_SECONDS = 300.0
 UNKNOWN_SECONDS = 600.0
@@ -27,13 +28,8 @@ BUSINESS_TYPES = {
 }
 
 
-def _number(value):
-    return type(value) in (int, float) and math.isfinite(value)
-
-
 def fresh_timestamp(value, now, max_age=EVIDENCE_MAX_AGE_SECONDS):
-    return (_number(value) and _number(now) and 0 < value <= now
-            and now - value <= max_age)
+    return _number(now) and observed_by(value, now) and now - value <= max_age
 
 
 def safe_tag(tag):
@@ -43,12 +39,22 @@ def safe_tag(tag):
 
 
 def _unique_object(pairs):
-    result = {}
-    for key, value in pairs:
-        if key in result:
-            raise ValueError("duplicate_json_key")
-        result[key] = value
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate_json_key")
     return result
+
+
+def _roster_rows(roster_path):
+    limit = 1024 * 1024
+    with Path(roster_path).open("rb") as handle:
+        raw = handle.read(limit + 1)
+    if len(raw) > limit:
+        raise ValueError
+    doc = json.loads(raw, object_pairs_hook=_unique_object)
+    if not isinstance(doc, dict) or not isinstance(doc.get("anchors"), list):
+        raise ValueError
+    return doc["anchors"]
 
 
 def target_watch_enabled(roster_path, tag, expected_sec_uid=None):
@@ -60,15 +66,8 @@ def target_watch_enabled(roster_path, tag, expected_sec_uid=None):
     if not safe_tag(tag):
         return None
     try:
-        with Path(roster_path).open("rb") as handle:
-            raw = handle.read(1024 * 1024 + 1)
-        if len(raw) > 1024 * 1024:
-            return None
-        doc = json.loads(raw, object_pairs_hook=_unique_object)
-        rows = doc.get("anchors") if isinstance(doc, dict) else None
-        if not isinstance(rows, list):
-            return None
-        matches = [row for row in rows if isinstance(row, dict) and row.get("tag") == tag]
+        matches = [row for row in _roster_rows(roster_path)
+                   if isinstance(row, dict) and row.get("tag") == tag]
         if not matches:
             return False
         if len(matches) != 1:
@@ -89,22 +88,7 @@ def target_watch_enabled(roster_path, tag, expected_sec_uid=None):
 
 
 def _tail_records(path):
-    try:
-        with path.open("rb") as handle:
-            size = handle.seek(0, 2)
-            offset = max(0, size - TAIL_BYTES)
-            handle.seek(offset)
-            data = handle.read(TAIL_BYTES)
-    except OSError:
-        return
-    # Ignore both a cut first record and an unfinished last record.
-    for line in reversed(data.split(b"\n")[1 if offset else 0:-1]):
-        try:
-            row = json.loads(line, object_pairs_hook=_unique_object)
-        except (ValueError, UnicodeError):
-            continue
-        if isinstance(row, dict):
-            yield row
+    yield from committed_rows(path, TAIL_BYTES, object_pairs_hook=_unique_object)
 
 
 def latest_business_timestamp(data_dir, tag, now, *, file_tag=None):
@@ -150,13 +134,7 @@ def business_filename_unique(roster_path, tag, file_tag=None):
     if not safe_tag(file_tag):
         return False
     try:
-        with Path(roster_path).open("rb") as handle:
-            raw = handle.read(1024 * 1024 + 1)
-        doc = json.loads(raw, object_pairs_hook=_unique_object)
-        rows = doc.get("anchors") if isinstance(doc, dict) else None
-        if len(raw) > 1024 * 1024 or not isinstance(rows, list):
-            return False
-        for row in rows:
+        for row in _roster_rows(roster_path):
             other = row.get("tag") if isinstance(row, dict) else None
             if not isinstance(other, str):
                 return False
@@ -263,9 +241,8 @@ class MonitoringAlertState:
         if now < self._retry[action]["next_at"]:
             return None
         self._token += 1
-        event = NotificationEvent(action, self._token, probe if confirmed else "unknown")
-        self._pending = event
-        return event
+        self._pending = NotificationEvent(action, self._token, probe if confirmed else "unknown")
+        return self._pending
 
     def acknowledge(self, event, delivered, now):
         if event != self._pending:

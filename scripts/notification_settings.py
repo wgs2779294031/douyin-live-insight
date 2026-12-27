@@ -10,11 +10,10 @@ import json
 import os
 from pathlib import Path
 import re
-import tempfile
 import threading
 from urllib.parse import urlsplit
 
-from file_lock import file_lock
+from file_lock import atomic_text, file_lock
 
 MAX_CONFIG_BYTES = 2 * 1024 * 1024
 MAX_SECRET_LENGTH = 4096
@@ -127,17 +126,18 @@ def _atomic_write(path, value):
     path = Path(path)
     if path.is_symlink() or not path.parent.is_dir():
         raise OSError("unsafe_configuration_path")
-    fd, temporary = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=path.parent)
+    with atomic_text(path, newline="\n") as handle:
+        json.dump(value, handle, ensure_ascii=False, allow_nan=False, indent=2)
+        handle.write("\n")
+
+
+def _save_locked(config_path, config, saved):
+    config.setdefault("notifications", {})["feishu"] = saved
     try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
-            json.dump(value, handle, ensure_ascii=False, allow_nan=False, indent=2)
-            handle.write("\n")
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temporary, path)
-    finally:
-        if os.path.exists(temporary):
-            os.unlink(temporary)
+        _atomic_write(config_path, config)
+    except (OSError, ValueError, TypeError):
+        raise NotificationError("storage_failed") from None
+    return public_settings(config)
 
 
 def save_settings(config_path, body):
@@ -152,14 +152,12 @@ def save_settings(config_path, body):
         value = _text(body.get(name, ""), code)
         if value and body.get(clear):
             raise NotificationError("invalid_request")
-        replacements[name] = "" if body.get(clear) else value
+        if value or body.get(clear):
+            replacements[name] = value
     with file_lock(config_path):
         config = read_config(config_path)
         current = effective_config(config)
-        saved = {key: current[key] for key in ("webhook_url", "signing_secret")}
-        for name, clear in (("webhook_url", "clear_webhook"), ("signing_secret", "clear_signing_secret")):
-            if replacements[name] or body.get(clear):
-                saved[name] = replacements[name]
+        saved = {key: replacements.get(key, current[key]) for key in ("webhook_url", "signing_secret")}
         saved.update(enabled=body["enabled"], transport=body["transport"])
         if saved["webhook_url"]:
             saved["webhook_url"] = validate_webhook(saved["webhook_url"])
@@ -168,26 +166,15 @@ def save_settings(config_path, body):
                 raise NotificationError("not_configured")
             if saved["transport"] == "legacy_app" and not current["legacy_app_available"]:
                 raise NotificationError("legacy_app_unavailable")
-        config = copy.deepcopy(config)
-        config.setdefault("notifications", {})["feishu"] = saved
-        try:
-            _atomic_write(config_path, config)
-        except (OSError, ValueError, TypeError):
-            raise NotificationError("storage_failed") from None
-        return public_settings(config)
+        return _save_locked(config_path, copy.deepcopy(config), saved)
 
 
 def clear_settings(config_path):
     with file_lock(config_path):
         config = read_config(config_path)
         effective_config(config)  # Refuse malformed saved structures instead of overwriting them.
-        config.setdefault("notifications", {})["feishu"] = {
-            "enabled": False, "transport": "webhook", "webhook_url": "", "signing_secret": ""}
-        try:
-            _atomic_write(config_path, config)
-        except (OSError, ValueError, TypeError):
-            raise NotificationError("storage_failed") from None
-        return public_settings(config)
+        return _save_locked(config_path, config, {
+            "enabled": False, "transport": "webhook", "webhook_url": "", "signing_secret": ""})
 
 
 def result(code, *, settings=None):
@@ -219,10 +206,10 @@ class NotificationSettingsAPI:
             if action == "save":
                 settings = save_settings(self.config_path, body)
                 return 200, result("settings_saved", settings=settings)
-            if action == "clear" and set(body) == {"action"}:
-                return 200, result("settings_cleared", settings=clear_settings(self.config_path))
-            if action != "test" or set(body) != {"action"}:
+            if action not in ("clear", "test") or set(body) != {"action"}:
                 raise NotificationError("invalid_request")
+            if action == "clear":
+                return 200, result("settings_cleared", settings=clear_settings(self.config_path))
             if not self.test_lock.acquire(blocking=False):
                 return 200, result("test_busy")
             try:

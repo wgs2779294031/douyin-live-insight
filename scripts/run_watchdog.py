@@ -28,13 +28,13 @@ watch_anchor_live.py 本身已能长驻，但它崩了/机器重启后没人拉�
 from __future__ import annotations
 
 import argparse
+from contextlib import suppress
 import json
 import os
 import shutil
 import signal
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 import urllib.request
@@ -47,7 +47,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 from scripts.local_installation import bootstrap_entry, installed_layout
 bootstrap_entry()
-from file_lock import FileLock  # noqa: E402
+from file_lock import FileLock, atomic_json  # noqa: E402
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import notify  # noqa: E402  告警推送（缺凭据/失败时静默）
@@ -96,17 +96,13 @@ _CHROME_CANDIDATES = _BROWSER_CANDIDATES["chrome"]
 def log(msg: str) -> None:
     """打控制台 + 追加 data/watchdog_<tag>.log（2026-10-07 起看门狗隐藏运行，
     控制台没人看，文件日志是排查主渠道；写失败不影响主流程）。"""
-    try:
+    with suppress(Exception):
         # pythonw（零窗口形态）下 sys.stdout 为 None，print 会抛——文件日志才是主渠道
         print("[看门狗 %s] %s" % (time.strftime("%H:%M:%S"), msg), flush=True)
-    except Exception:
-        pass
     if _LOG_PATH is not None:
-        try:
+        with suppress(Exception):
             with open(_LOG_PATH, "a", encoding="utf-8") as f:
                 f.write(time.strftime("[%Y-%m-%d %H:%M:%S] ") + msg + "\n")
-        except Exception:
-            pass
 
 
 def browser_name(env: Optional[Dict[str, str]] = None) -> str:
@@ -143,18 +139,14 @@ def resolve_chrome(env: Optional[Dict[str, str]] = None) -> Optional[str]:
     explicit = env.get("WATCH_CHROME") or ""
     if explicit:
         return explicit if Path(explicit).exists() else None
-    cand: List[str] = [shutil.which("google-chrome") or "", shutil.which("chromium") or "", shutil.which("chrome") or ""]
-    if browser_name(env) == "edge":
-        cand += _BROWSER_CANDIDATES["edge"]
-    else:
-        cand += _BROWSER_CANDIDATES["chrome"]
+    cand = [shutil.which(name) for name in ("google-chrome", "chromium", "chrome")]
+    browser = browser_name(env)
+    cand.extend(_BROWSER_CANDIDATES[browser])
+    if browser == "chrome":
         local = env.get("LOCALAPPDATA")
         if local:
             cand.append(str(Path(local) / "Google/Chrome/Application/chrome.exe"))
-    for c in cand:
-        if c and Path(c).exists():
-            return c
-    return None
+    return next((path for path in cand if path and Path(path).exists()), None)
 
 
 def resolve_profile(env: Optional[Dict[str, str]] = None) -> str:
@@ -229,15 +221,11 @@ def clear_session_files(profile: str) -> int:
         return 0
     n = 0
     for p in sd.iterdir():
-        if not p.is_file():
+        if not p.is_file() or not p.name.startswith(("Session_", "Tabs_")):
             continue
-        if not (p.name.startswith("Session_") or p.name.startswith("Tabs_")):
-            continue
-        try:
+        with suppress(Exception):
             p.unlink()
             n += 1
-        except Exception:
-            pass
     if n:
         log("已清空浏览器会话快照 %d 个（重启后不再恢复上一轮标签页）" % n)
     return n
@@ -313,12 +301,7 @@ def _profile_pids(profile: str, env: Optional[Dict[str, str]] = None) -> list:
       而且日志里看起来一切正常（只是反复「已启动浏览器」但端口不通）。
     """
     key = profile.replace("\\", "/").lower()
-    pids = []
-    for pid, cmd in _main_procs(_proc_name(env)):
-        if key not in cmd.replace("\\", "/").lower():
-            continue
-        pids.append(pid)
-    return pids
+    return [pid for pid, cmd in _main_procs(_proc_name(env)) if key in cmd.replace("\\", "/").lower()]
 
 
 _LAUNCH_LOCKS = threading.local()
@@ -379,34 +362,30 @@ def sweep_duplicate_tabs(min_gap: float = TAB_SWEEP_INTERVAL) -> int:
     只关**同一个 URL** 的重复项 —— 8 路同时开播时本来就该有 8 个不同的直播间 tab，
     那种不能动；而同一个直播间出现 2 个页面，一定是漏下来的孤儿。
     """
-    try:
+    with suppress(Exception):
         now = time.time()
         if _TAB_SWEEP_MARK.exists() and now - _TAB_SWEEP_MARK.stat().st_mtime < min_gap:
             return 0
         _TAB_SWEEP_MARK.parent.mkdir(parents=True, exist_ok=True)
         _TAB_SWEEP_MARK.write_text(str(int(now)), encoding="utf-8")
-    except Exception:
-        pass
 
     pages = _list_pages()
     if not pages:
         return 0
-    seen, killed = {}, 0
+    seen, killed = set(), 0
     for t in pages:
         url = t.get("url") or ""
         if not url or url.startswith("chrome://"):
             continue
         if url in seen:
-            try:
+            with suppress(Exception):
                 req = urllib.request.Request(
                     "http://127.0.0.1:%d/json/close/%s" % (DEBUG_PORT, t.get("id")),
                     method="PUT")
                 urllib.request.urlopen(req, timeout=3).read()
                 killed += 1
-            except Exception:
-                pass
         else:
-            seen[url] = t.get("id")
+            seen.add(url)
     if killed:
         log("标签页巡检：关掉 %d 个重复页（当前剩 %d 个）" % (killed, len(seen)))
     elif len(seen) > 12:
@@ -415,15 +394,19 @@ def sweep_duplicate_tabs(min_gap: float = TAB_SWEEP_INTERVAL) -> int:
     return killed
 
 
+def _wait_for_port(tries: int, gap: float = 1, *, immediate=False) -> bool:
+    for attempt in range(tries):
+        if attempt or not immediate:
+            time.sleep(gap)
+        if port_alive():
+            return True
+    return False
+
+
 def port_alive_with_grace(tries: int = PORT_PROBE_TRIES,
                           gap: float = PORT_PROBE_GAP) -> bool:
     """连续失败 `tries` 次才认定调试端口真的不通（约 10 秒宽限）。"""
-    for i in range(max(1, tries)):
-        if port_alive():
-            return True
-        if i < tries - 1:
-            time.sleep(gap)
-    return False
+    return _wait_for_port(max(1, tries), gap, immediate=True)
 
 
 def minimize_windows_of(pid: int) -> int:
@@ -478,10 +461,8 @@ def _recent_launch(sec: float = NEWBORN_GRACE) -> bool:
 
 
 def _stamp_launch() -> None:
-    try:
+    with suppress(OSError):
         CHROME_MARK.write_text(str(int(time.time())), encoding="utf-8")
-    except OSError:
-        pass
 
 
 _MISMATCH_WARN_TS = 0.0
@@ -539,10 +520,8 @@ def ensure_browser(env: Optional[Dict[str, str]] = None) -> bool:
             sweep_duplicate_tabs()
         except Exception as e:      # 巡检永远不能影响主流程
             log("标签页巡检异常（忽略）：%s" % e)
-        try:
+        with suppress(Exception):
             _warn_browser_mismatch(env)
-        except Exception:
-            pass
         return True
     chrome = resolve_chrome(env)
     if not chrome:
@@ -552,8 +531,7 @@ def ensure_browser(env: Optional[Dict[str, str]] = None) -> bool:
     profile = resolve_profile(env)
     Path(profile).mkdir(parents=True, exist_ok=True)
 
-    got = _acquire_launch_lock()
-    if not got:
+    if not _acquire_launch_lock():
         return port_alive()  # 未取得锁不得清理旧浏览器或另起一个。
     try:
         if port_alive():
@@ -562,10 +540,8 @@ def ensure_browser(env: Optional[Dict[str, str]] = None) -> bool:
             # 刚刚才起过浏览器：它可能还在初始化（登录态/首屏很慢）。这时把"还没
             # 就绪"当成"卡死"去杀，八路就会互相把对方刚拉起来的 Chrome 掐掉，
             # 于是屏幕上不断弹新的抖音窗口（2026-10-25 13:48 就是这么滚起来的）。
-            for _ in range(int(NEWBORN_GRACE)):
-                time.sleep(1)
-                if port_alive():
-                    return True
+            if _wait_for_port(int(NEWBORN_GRACE)):
+                return True
             log("浏览器起了 %.0fs 仍不通，按卡死处理" % NEWBORN_GRACE)
         stale = _profile_pids(profile, env)
         if stale:
@@ -628,24 +604,21 @@ def ensure_browser(env: Optional[Dict[str, str]] = None) -> bool:
         except Exception as e:
             log("浏览器启动失败：%s" % e)
             return False
-        for _ in range(15):            # 最多等 15s
-            time.sleep(1)
-            if port_alive():
-                # 端口就绪说明窗口已建好，收起来别打扰老大（只有拉新浏览器时才走这里）。
-                # ★ 人工过验证码时例外：WATCH_NO_MINIMIZE=1 保留窗口给老大操作，
-                #   否则他按提示去点浏览器，看到的只有任务栏一个最小化图标。
-                if (env or os.environ).get("WATCH_NO_MINIMIZE") == "1":
-                    log("窗口保持可见（WATCH_NO_MINIMIZE=1，等人工过验证码）")
-                    return True
-                n = minimize_windows_of(proc.pid)
-                if n:
-                    log("已最小化 %d 个浏览器窗口" % n)
-                return True
-        log("浏览器已启动但 %d 端口未就绪" % DEBUG_PORT)
-        return False
+        if not _wait_for_port(15):            # 最多等 15s
+            log("浏览器已启动但 %d 端口未就绪" % DEBUG_PORT)
+            return False
+        # 端口就绪说明窗口已建好，收起来别打扰老大（只有拉新浏览器时才走这里）。
+        # ★ 人工过验证码时例外：WATCH_NO_MINIMIZE=1 保留窗口给老大操作，
+        #   否则他按提示去点浏览器，看到的只有任务栏一个最小化图标。
+        if (env or os.environ).get("WATCH_NO_MINIMIZE") == "1":
+            log("窗口保持可见（WATCH_NO_MINIMIZE=1，等人工过验证码）")
+            return True
+        n = minimize_windows_of(proc.pid)
+        if n:
+            log("已最小化 %d 个浏览器窗口" % n)
+        return True
     finally:
-        if got:
-            _release_launch_lock()
+        _release_launch_lock()
 
 
 def build_watch_cmd(python_exe: str, args: argparse.Namespace) -> List[str]:
@@ -694,24 +667,21 @@ def _alert_browser_drop(env: Dict[str, str], tag: str = "") -> bool:
     count += 1
 
     last_alert = float(st.get("last_alert") or 0)
-    fired = False
-    if count >= BROWSER_ALERT_THRESHOLD and now - last_alert > BROWSER_ALERT_WINDOW:
+    fired = count >= BROWSER_ALERT_THRESHOLD and now - last_alert > BROWSER_ALERT_WINDOW
+    if fired:
         bname = "Edge" if browser_name(env) == "edge" else "Chrome"
         _notify(
             "[竞品监控][需人工查看] 浏览器 %d 分钟内掉线 %d 次，看门狗每次都自动重拉，"
             "但这个频率不正常（%s）。常见原因：内存吃紧被系统结束、标签页泄漏。"
             % (round(BROWSER_ALERT_WINDOW / 60), count, bname),
             key="browser-restart", cooldown=BROWSER_ALERT_WINDOW)
-        fired = True
         window_start, count, last_alert = now, 0, now
 
-    try:
+    with suppress(OSError):
         _BROWSER_ALERT_FILE.write_text(
             json.dumps({"window_start": window_start, "count": count,
                         "last_alert": last_alert, "ts": now, "tag": tag}),
             encoding="utf-8")
-    except OSError:
-        pass
     return fired
 
 
@@ -732,18 +702,15 @@ def _wait_with_port_check(proc: subprocess.Popen, env: Dict[str, str],
             while proc.poll() is None:
                 time.sleep(.25)
             return proc.returncode
-        try:
+        with suppress(subprocess.TimeoutExpired):
             return proc.wait(timeout=min(check_seconds, .5) if CUSTOMER else check_seconds)
-        except subprocess.TimeoutExpired:
-            pass
         if CUSTOMER:
             if time.monotonic() >= next_browser_check:
                 # The application restores its browser. The existing watch
                 # remains contained and its CDP boundary rejects unknown owners.
                 ensure_browser(env)
                 next_browser_check = time.monotonic() + check_seconds
-            continue
-        if not port_alive():
+        elif not port_alive():
             log("浏览器掉线（子进程运行中体检），尝试重新拉起")
             ensure_browser(env)
             # 不每路都发：八进程各报一条等于刷屏（见 _alert_browser_drop）
@@ -790,17 +757,7 @@ def write_stop_protocol(path: Path) -> None:
     created = process_create_time(pid)
     if created is None:
         raise RuntimeError("无法核实 watchdog 身份，拒绝发布停止协议")
-    fd, tmp = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=path.parent)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump({"protocol": "owned-watch-job-v1", "pid": pid,
-                       "created": created}, fh)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp, path)
-    finally:
-        if os.path.exists(tmp):
-            os.unlink(tmp)
+    atomic_json(path, {"protocol": "owned-watch-job-v1", "pid": pid, "created": created})
 
 
 def stop_watch_tree(proc: Optional[subprocess.Popen], timeout: float = 15.0) -> None:
@@ -893,22 +850,15 @@ def _run_owned_watchdog(args, data_dir: Path, pidfile: Path) -> int:
     # 排查靠 data/watchdog_<tag>.log；防双开由外层全生命周期 FileLock 负责）
     global _LOG_PATH
     _LOG_PATH = data_dir / ("watchdog_%s.log" % args.tag)
-    try:                                    # 日志超 5MB 轮转成 .old，防止无限膨胀
+    with suppress(Exception):               # 日志超 5MB 轮转成 .old，防止无限膨胀
         if _LOG_PATH.exists() and _LOG_PATH.stat().st_size > 5 * 1024 * 1024:
             _LOG_PATH.replace(_LOG_PATH.with_suffix(".log.old"))
-    except Exception:
-        pass
     pidfile.write_text(str(os.getpid()), encoding="utf-8")
     protocol_path = pidfile.with_suffix(".protocol.json")
 
-    def _terminate(signum, frame):
-        raise KeyboardInterrupt
-
-    signal.signal(signal.SIGINT, _terminate)
-    try:
-        signal.signal(signal.SIGTERM, _terminate)
-    except Exception:
-        pass
+    signal.signal(signal.SIGINT, signal.default_int_handler)
+    with suppress(Exception):
+        signal.signal(signal.SIGTERM, signal.default_int_handler)
 
     try:
         if os.name == "nt":
@@ -969,16 +919,12 @@ def _run_owned_watchdog(args, data_dir: Path, pidfile: Path) -> int:
             if proc is not None:
                 stop_watch_tree(proc)
         finally:
-            try:
+            with suppress(Exception):
                 pidfile.unlink(missing_ok=True)     # 防双开 pidfile：退出即清
-            except Exception:
-                pass
-            try:
+            with suppress(OSError, ValueError, AttributeError):
                 marker = json.loads(protocol_path.read_text(encoding="utf-8"))
                 if marker.get("pid") == os.getpid():
                     protocol_path.unlink()
-            except (OSError, ValueError, AttributeError):
-                pass
 
 
 def _customer_wait(seconds):

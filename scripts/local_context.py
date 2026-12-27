@@ -3,16 +3,28 @@ from __future__ import annotations
 
 import hashlib
 import json
-import math
 import os
 from pathlib import Path
 import re
-import tempfile
 import time
 
+if __package__:
+    from .record_io import finite, has_schema
+else:
+    from record_io import finite, has_schema
+
 _ROOT = Path(__file__).resolve().parents[1]
-_PATHS = {"root", "config", "data", "roster", "dist", "python", "profile"}
-_FIELDS = _PATHS | {"schema", "port", "cdp_port", "instance_id"}
+CONTEXT_PATHS = ("root", "data", "config", "roster", "dist", "python", "profile")
+CONTEXT_FIELDS = {*CONTEXT_PATHS, "schema", "port", "cdp_port", "instance_id"}
+
+
+def valid_instance(value):
+    return isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_-]{8,128}", value) is not None
+
+
+def valid_ports(context):
+    return (all(type(context[name]) is int and 1 <= context[name] <= 65535 for name in ("port", "cdp_port"))
+            and context["port"] != context["cdp_port"])
 
 
 def _read_json(path, limit):
@@ -35,21 +47,18 @@ def load_customer_context(path=None):
     if not source.is_absolute():
         raise ValueError("customer context path must be absolute")
     raw = _read_json(source, 65536)
-    if (not isinstance(raw, dict) or set(raw) != _FIELDS
-            or type(raw.get("schema")) is not int or raw["schema"] != 1):
+    if not has_schema(raw) or set(raw) != CONTEXT_FIELDS:
         raise ValueError("invalid customer context fields")
-    for name in _PATHS:
+    for name in CONTEXT_PATHS:
         value = raw[name]
         if not isinstance(value, str) or not value or not Path(value).is_absolute():
             raise ValueError("customer paths must be explicit and absolute")
         raw[name] = str(Path(value).resolve())
     if Path(raw["root"]) != _ROOT.resolve():
         raise ValueError("customer application root does not own this code")
-    if (not isinstance(raw["instance_id"], str)
-            or not re.fullmatch(r"[A-Za-z0-9_-]{8,128}", raw["instance_id"])):
+    if not valid_instance(raw["instance_id"]):
         raise ValueError("invalid customer instance identity")
-    if any(type(raw[name]) is not int or not 1 <= raw[name] <= 65535
-           for name in ("port", "cdp_port")) or raw["port"] == raw["cdp_port"]:
+    if not valid_ports(raw):
         raise ValueError("invalid customer ports")
     validate_installed_context(raw)
     return raw
@@ -83,6 +92,7 @@ def validate_role_tag(tag):
 def publish_role_ready(context, kind, tag):
     if not context:
         return None
+    from file_lock import atomic_text
     from scripts.backfill_tasks import process_identity
     identity = process_identity(os.getpid())
     nonce = os.environ.get("DY_CUSTOMER_ROLE_NONCE", "")
@@ -92,16 +102,8 @@ def publish_role_ready(context, kind, tag):
     path.parent.mkdir(parents=True, exist_ok=True)
     value = {"schema": 1, "instance_id": context["instance_id"], "role": kind + ":" + tag,
         "nonce": nonce, "pid": identity["pid"], "created": identity["created"], "updated_at": time.time()}
-    fd, temporary = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=path.parent)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(value, handle, ensure_ascii=False)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temporary, path)
-    finally:
-        if os.path.exists(temporary):
-            os.unlink(temporary)
+    with atomic_text(path) as handle:
+        json.dump(value, handle, ensure_ascii=False)
     return identity
 
 
@@ -116,12 +118,10 @@ def customer_stop_requested(context, identity=None, *, allow_parent=False, stric
             from scripts.backfill_tasks import process_identity
             identity = process_identity(os.getpid())
         value = _read_json(path, 4096)
-        valid = (identity.get("state") == "alive" and type(value.get("schema")) is int
-            and value["schema"] == 1 and value.get("action") == "stop"
+        valid = (identity.get("state") == "alive" and has_schema(value) and value.get("action") == "stop"
             and value.get("instance_id") == context["instance_id"]
             and type(value.get("pid")) is int and value["pid"] > 0
-            and type(value.get("created")) in (int, float)
-            and math.isfinite(value["created"]))
+            and finite(value.get("created")))
         if not valid:
             if strict and (not isinstance(value.get("instance_id"), str)
                            or value.get("instance_id") == context["instance_id"]):
@@ -172,10 +172,10 @@ def browser_owner_valid(context, identity_reader=None, listener_reader=None):
             from scripts.local_process import listener_pid
             listener_reader = listener_pid
         value = _read_json(Path(context["data"]) / ".local_app" / "browser-owner.json", 16384)
-        if (type(value.get("schema")) is not int or value["schema"] != 1
+        if (not has_schema(value)
                 or value.get("instance_id") != context["instance_id"]
                 or type(value.get("pid")) is not int or value["pid"] <= 0
-                or type(value.get("created")) not in (int, float) or not math.isfinite(value["created"])
+                or not finite(value.get("created"))
                 or type(value.get("port")) is not int or value["port"] != context["cdp_port"]
                 or not isinstance(value.get("profile"), str)
                 or not Path(value["profile"]).is_absolute()

@@ -16,6 +16,10 @@ if (!executablePath) throw new Error('请通过 BROWSER_EXE 指定已安装的 C
 const dist = new URL('../dist/', import.meta.url)
 let stream
 const server = http.createServer((req, res) => {
+  if (req.method === 'GET' && req.url === '/api/access') {
+    res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' })
+    return res.end('{"mode":"account"}')
+  }
   if (req.url === '/api/sse') {
     res.writeHead(200, { 'Content-Type': 'text/event-stream' })
     res.flushHeaders()

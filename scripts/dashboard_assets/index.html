@@ -199,6 +199,12 @@
   var POLL_MS = 3000;
   var maskOn = localStorage.getItem("dash_mask") === "1";
   var lastState = null;
+  var TYPE_LABEL = {danmaku:"弹幕", enter:"进场", like:"点赞", gift:"礼物"};
+  var sentiments = [
+    {key:"positive", cls:"pos", label:"积极", color:"#16a34a"},
+    {key:"neutral", cls:"neu", label:"中性", color:"#94a3b8"},
+    {key:"negative", cls:"neg", label:"消极", color:"#dc2626"}
+  ];
 
   function $(id){ return document.getElementById(id); }
   function esc(s){
@@ -230,12 +236,9 @@
     $("hd-platform").textContent = s.platform || "—";
     $("hd-room").textContent = maskOn ? "已隐藏" : (s.room_id || "—");
     // 任一数据文件 60 秒内有更新 => 采集中
-    var mtimes = [];
-    var dm = s.files.danmu || [];
-    for(var i=0;i<dm.length;i++){ if(dm[i] && dm[i].mtime) mtimes.push(dm[i].mtime); }
-    ["portrait","coldline","metrics"].forEach(function(k){
-      var f = s.files[k]; if(f && f.mtime) mtimes.push(f.mtime);
-    });
+    var files = s.files;
+    var mtimes = (files.danmu || []).concat(files.portrait, files.coldline, files.metrics)
+      .filter(function(f){ return f && f.mtime; }).map(function(f){ return f.mtime; });
     var latest = mtimes.length ? Math.max.apply(null, mtimes) : null;
     var live = latest != null && (s.now - latest) <= 60;
     $("hd-dot").className = "status-dot" + (live ? " live" : "");
@@ -247,11 +250,10 @@
     // v2.6.1 能力降级：capabilities[key]===false 的事件类型显示"该平台不支持"，
     // 不显示 0；{} / 键缺失（无法判定）时按原口径显示数字
     var caps = s.danmu.capabilities || {};
-    function capVal(key, n){ return caps[key] === false ? "该平台不支持" : (n || 0); }
     $("hd-danmu").textContent = s.danmu.total || 0;
-    $("hd-danmu-sub").textContent =
-      "弹幕 " + capVal("danmaku", c.danmaku) + "·进场 " + capVal("enter", c.enter) +
-      "·点赞 " + capVal("like", c.like) + "·礼物 " + capVal("gift", c.gift);
+    $("hd-danmu-sub").textContent = Object.keys(TYPE_LABEL).map(function(key){
+      return TYPE_LABEL[key] + " " + (caps[key] === false ? "该平台不支持" : (c[key] || 0));
+    }).join("·");
 
     var m = s.metrics || {};
     var recorded = m.usage && m.usage.totals || {};
@@ -302,16 +304,14 @@
     h += "</div>";
     // 情感比例条
     var se = p.sentiment || {};
-    var pos = +se.positive || 0, neu = +se.neutral || 0, neg = +se.negative || 0;
-    var sum = pos + neu + neg;
-    function w(v){ return sum ? (v / sum * 100) : 0; }
+    var values = sentiments.map(function(item){ return +se[item.key] || 0; });
+    var sum = values.reduce(function(a,b){ return a + b; });
     h += '<div class="p-row"><div class="p-label">情感分布</div><div class="sent-bar">' +
-      '<div class="sent-pos" style="width:'+w(pos)+'%"></div>' +
-      '<div class="sent-neu" style="width:'+w(neu)+'%"></div>' +
-      '<div class="sent-neg" style="width:'+w(neg)+'%"></div></div>' +
-      '<div class="sent-legend"><span><i style="background:#16a34a"></i>积极 '+pct(pos)+'</span>' +
-      '<span><i style="background:#94a3b8"></i>中性 '+pct(neu)+'</span>' +
-      '<span><i style="background:#dc2626"></i>消极 '+pct(neg)+'</span></div></div>';
+      sentiments.map(function(item,i){
+        return '<div class="sent-'+item.cls+'" style="width:'+(sum ? values[i]/sum*100 : 0)+'%"></div>';
+      }).join("") + '</div><div class="sent-legend">' + sentiments.map(function(item,i){
+        return '<span><i style="background:'+item.color+'"></i>'+item.label+' '+pct(values[i])+'</span>';
+      }).join("") + '</div></div>';
     // 主播建议
     h += '<div class="p-row"><div class="p-label">主播建议</div>';
     if(sugg.length){
@@ -371,24 +371,18 @@
       var y = padT + ch * (1 - Math.max(0, Math.min(1, v || 0)));
       return [x,y];
     }
-    function line(key, color){
-      ctx.strokeStyle = color; ctx.lineWidth = 2; ctx.beginPath();
-      series.forEach(function(it, i){
-        var se = it.sentiment || {};
-        var xy = pt(i, +se[key] || 0);
+    sentiments.forEach(function(item){
+      var points = series.map(function(it, i){ return pt(i, +(it.sentiment || {})[item.key] || 0); });
+      ctx.strokeStyle = item.color; ctx.lineWidth = 2; ctx.beginPath();
+      points.forEach(function(xy, i){
         if(i === 0) ctx.moveTo(xy[0],xy[1]); else ctx.lineTo(xy[0],xy[1]);
       });
       ctx.stroke();
-      ctx.fillStyle = color;
-      series.forEach(function(it, i){
-        var se = it.sentiment || {};
-        var xy = pt(i, +se[key] || 0);
+      ctx.fillStyle = item.color;
+      points.forEach(function(xy){
         ctx.beginPath(); ctx.arc(xy[0],xy[1],2.4,0,Math.PI*2); ctx.fill();
       });
-    }
-    line("positive","#16a34a");
-    line("neutral","#94a3b8");
-    line("negative","#dc2626");
+    });
     // 两端时间标
     ctx.fillStyle = "#9ca3af"; ctx.textAlign = "left"; ctx.textBaseline = "top";
     var t0 = series[0].portrait_ts || series[0].ts;
@@ -402,12 +396,10 @@
   function coldChips(r){
     var chips = "";
     if(r.anchor_name) chips += '<span class="chip anchor">人设：'+esc(mask(r.anchor_name))+'</span>';
-    if(typeof r.catchphrase_hit_count === "number" && r.catchphrase_hit_count > 0){
-      chips += '<span class="chip">口头禅命中 '+r.catchphrase_hit_count+'</span>';
-    }
-    if(typeof r.forbidden_filtered_count === "number" && r.forbidden_filtered_count > 0){
-      chips += '<span class="chip">禁区过滤 '+r.forbidden_filtered_count+'</span>';
-    }
+    [["catchphrase_hit_count","口头禅命中"],["forbidden_filtered_count","禁区过滤"]].forEach(function(field){
+      var n = r[field[0]];
+      if(typeof n === "number" && n > 0) chips += '<span class="chip">'+field[1]+' '+n+'</span>';
+    });
     return chips;
   }
   function renderColdline(s){
@@ -444,7 +436,6 @@
   }
 
   /* ---------------- 弹幕流 ---------------- */
-  var TYPE_LABEL = {gift:"礼物", like:"点赞", enter:"进场"};
   function renderDanmu(s){
     var box = $("danmu-list");
     var rows = (s.danmu.latest || []).slice(-30).reverse();

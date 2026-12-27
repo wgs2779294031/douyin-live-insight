@@ -9,8 +9,6 @@ import copy
 from datetime import date as _date, datetime, timedelta
 import hashlib
 import hmac
-import json
-import math
 import re
 
 try:
@@ -19,28 +17,19 @@ except ImportError:
     import material_common as common
 
 
-CHUNK_BYTES = 64 * 1024
+CHUNK_BYTES = common.CHUNK_BYTES
 MAX_DATA_BYTES = 1024 * 1024
 MAX_SCAN_LINES = 1000
 MAX_SCAN_FILES = 64
-MAX_LINE_BYTES = 128 * 1024
-MAX_MANIFEST_BYTES = 2 * 1024 * 1024
+MAX_LINE_BYTES = common.MAX_LINE_BYTES
+MAX_MANIFEST_BYTES = common.MAX_MANIFEST_BYTES
 MAX_CURSOR_BYTES = 2048
 STREAMS = ("watch", "room_meta", "stats", "danmu", "events", "speech")
-FRESHNESS = "snapshot_at_build_raw_not_rechecked"
+FRESHNESS = common.FRESHNESS
 _SHA = re.compile(r"[0-9a-f]{64}\Z")
 _TOKEN = re.compile(r"[A-Za-z0-9_-]{1,128}\Z")
 _IDENTITY = {"dev", "ino", "size", "mtime_ns", "nlink"}
-_SOURCE_KEYS = {"version", "generated_at", "verified_at", "data_refs", "time_basis",
-                "tag_is_speaker", "result_ref", "source_id", "generation",
-                "result_sha256", "json_pointer", "off", "audio_state", "cleanup_state", "original_line"}
 _GROUP_SOURCE_KEYS = {"version", "generated_at", "verified_at", "data_refs", "time_basis", "tag_is_speaker"}
-_COUNT_KEYS = {"canonical_records", "segment_associations", "current_success", "no_speech",
-               "audio_cleaned", "projection_pending", "incomplete", "failed", "legacy_unknown",
-               "bad_intent", "blocked", "shared_records", "raw_records", "redaction_replacements"}
-_SEGMENT_KEYS = {"segment", "result_ref", "closed_ref", "source_id", "generation", "result_sha256",
-                 "state", "reason", "outcome", "rows", "canonical_records", "current_result",
-                 "projection_ready", "history_usable", "audio_state", "cleanup_state", "source_present"}
 _CANONICAL_KEYS = {"stream", "platform", "tag", "ts", "time", "text", "dur", "seg", "off", "view", "redaction", "source"}
 _SHARED_KEYS = set(("stream platform tag ts type text room_id seg dur off state method sides products listed_rank_entries "
                     "online total_pv popularity is_hidden display_type display_long content toast prize_name box_name "
@@ -50,154 +39,64 @@ _SHARED_KEYS = set(("stream platform tag ts type text room_id seg dur off state 
                     "live_status room_status fans user_count title").split())
 
 
-def _source(value):
-    if not isinstance(value, dict):
-        _bad()
-    result = {key: copy.deepcopy(item) for key, item in value.items() if key in _SOURCE_KEYS}
-    for key, item in result.items():
-        if item is None:
-            continue
-        if key in {"result_ref"} and not _relative(item):
-            _bad()
-        if key == "data_refs" and (not isinstance(item, list) or any(not _relative(ref) for ref in item)):
-            _bad()
-        if key in {"source_id", "result_sha256"} and (not isinstance(item, str) or not _SHA.fullmatch(item)):
-            _bad()
-        if key == "generation" and (not isinstance(item, str) or not re.fullmatch(r"[0-9a-f]{32}", item)):
-            _bad()
-        if key == "json_pointer" and (not isinstance(item, str) or not re.fullmatch(r"/rows/(?:0|[1-9][0-9]{0,12})", item)):
-            _bad()
-        if key in {"generated_at", "verified_at", "off"} and (not _finite(item) or item < 0):
-            _bad()
-        if key == "version" and (not isinstance(item, str) or not _TOKEN.fullmatch(item)):
-            _bad()
-        if key == "tag_is_speaker" and item is not False:
-            _bad()
-        if key == "time_basis" and item not in ("writer_wall_clock_plus_offset", "view_dependent_unverified",
-                                                 "stored_record_timestamp_unverified"):
-            _bad()
-        if key == "audio_state" and item not in ("cleaned", "present", "missing_unconfirmed", "unconfirmed"):
-            _bad()
-        if key == "cleanup_state" and (not isinstance(item, str) or not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", item)):
-            _bad()
-        if key == "original_line":
-            _bad()  # Only unknown/null is supported; never infer raw line numbers.
+class MaterialQueryError(common.RecordError):
+    pass
+
+
+def _require(condition, reason="material_corrupt"):
+    if not condition:
+        raise MaterialQueryError(reason)
+
+
+def _checked_fields(value, validators, *, schema_order=False):
+    """Keep only known metadata. Missing and null fields remain distinct."""
+    _require(isinstance(value, dict))
+    result = {}
+    for key in (validators if schema_order else value):
+        if key in validators and key in value:
+            item = value[key]
+            _require(item is None or validators[key](item))
+            result[key] = copy.deepcopy(item)
     return result
 
 
 def _group_source(value):
-    return {key: item for key, item in _source(value).items() if key in _GROUP_SOURCE_KEYS}
+    return {key: item for key, item in _checked_fields(value, _SOURCE_FIELDS).items() if key in _GROUP_SOURCE_KEYS}
 
 
 def _completeness(value):
-    if not isinstance(value, dict):
-        _bad()
+    _require(isinstance(value, dict))
     result = {}
     if "counts" in value:
-        if not isinstance(value["counts"], dict):
-            _bad()
-        result["counts"] = {}
-        for key, item in value["counts"].items():
-            if key in _COUNT_KEYS:
-                if item is not None and not _integer(item):
-                    _bad()
-                result["counts"][key] = item
-    for key in ("state", "coverage", "raw_freshness", "segments", "inputs_nonatomic",
-                "capture_complete", "legacy_speech_unverified", *sorted(_COUNT_KEYS)):
-        if key not in value:
-            continue
-        item = value[key]
-        if key == "segments":
-            if not isinstance(item, list):
-                _bad()
-            safe = []
-            for segment in item:
-                if not isinstance(segment, dict):
-                    _bad()
-                record = {name: copy.deepcopy(field) for name, field in segment.items() if name in _SEGMENT_KEYS}
-                for name, field in record.items():
-                    if field is None:
-                        continue
-                    if name in {"result_ref", "closed_ref"}:
-                        if not _relative(field):
-                            _bad()
-                    elif name in {"rows", "canonical_records"}:
-                        if not _integer(field):
-                            _bad()
-                    elif name in {"current_result", "projection_ready", "history_usable", "source_present"}:
-                        if type(field) is not bool:
-                            _bad()
-                    elif not _text(field, 240):
-                        _bad()
-                safe.append(record)
-            result[key] = safe
-        elif key in _COUNT_KEYS:
-            if item is not None and not _integer(item):
-                _bad()
-            result[key] = item
-        elif key in {"inputs_nonatomic", "capture_complete", "legacy_speech_unverified"}:
-            if item is not None and type(item) is not bool:
-                _bad()
-            result[key] = item
-        elif not _text(item, 64):
-            _bad()
-        else:
-            result[key] = item
+        result["counts"] = _checked_fields(value["counts"], _COUNT_FIELDS)
+    for key in ("state", "coverage", "raw_freshness"):
+        if key in value:
+            _require(_text(value[key], 64))
+            result[key] = value[key]
+    if "segments" in value:
+        _require(isinstance(value["segments"], list))
+        result["segments"] = [_checked_fields(segment, _SEGMENT_FIELDS) for segment in value["segments"]]
+    result.update(_checked_fields(value, _FACT_FIELDS, schema_order=True))
     return result
 
 
 def _redaction(view, value):
-    if not isinstance(value, dict):
-        _bad()
-    expected = ({"policy": "none", "applied": False} if view == "canonical" else
-                {"policy": "legacy_url_email_phone", "actual_replacements": None, "original_row": None})
-    if any(value.get(key) != item or (isinstance(item, bool) and value.get(key) is not item)
-           for key, item in expected.items()):
-        _bad()
-    return expected
-
-
-class MaterialQueryError(ValueError):
-    def __init__(self, reason):
-        self.reason = reason
-        super().__init__(reason)
-
-
-def _bad(reason="material_corrupt"):
-    raise MaterialQueryError(reason)
-
-
-def _json_bytes(value):
-    return json.dumps(value, ensure_ascii=False, sort_keys=True,
-                      allow_nan=False, separators=(",", ":")).encode("utf-8")
-
-
-def _object(pairs):
-    value = {}
-    for key, item in pairs:
-        if key in value:
-            _bad()
-        value[key] = item
-    return value
+    _require(isinstance(value, dict))
+    expected = common.REDACTION[view]
+    for key, item in expected.items():
+        _require(value.get(key) is item if isinstance(item, bool) else value.get(key) == item)
+    return dict(expected)
 
 
 def _decode(raw):
     try:
-        return json.loads(raw.decode("utf-8"), object_pairs_hook=_object,
-                          parse_constant=lambda _value: _bad())
+        return common.decode(raw)
     except (ValueError, UnicodeError, RecursionError):
-        _bad()
+        raise MaterialQueryError("material_corrupt")
 
 
 def _integer(value, minimum=0, maximum=2**63 - 1):
     return type(value) is int and minimum <= value <= maximum
-
-
-def _finite(value):
-    try:
-        return type(value) in (int, float) and math.isfinite(value)
-    except OverflowError:
-        return False
 
 
 def _text(value, limit=128):
@@ -230,129 +129,143 @@ def _relative(value):
                     and part == part.rstrip(" .") for part in value.split("/")))
 
 
+def _matches(pattern):
+    regex = re.compile(pattern)
+    return lambda value: isinstance(value, str) and regex.fullmatch(value)
+
+
+def _boolean(value):
+    return type(value) is bool
+
+
+_is_digest = _matches(_SHA)
+_is_token = _matches(_TOKEN)
+
+
+def _nonnegative(value):
+    return common.finite(value) and value >= 0
+
+
+_COUNT_FIELDS = dict.fromkeys(sorted((*common.COUNTS, "raw_records", "redaction_replacements")), _integer)
+_FACT_FIELDS = dict.fromkeys(("inputs_nonatomic", "capture_complete", "legacy_speech_unverified"), _boolean) | _COUNT_FIELDS
+_SEGMENT_FIELDS = {
+    **dict.fromkeys(("segment", "source_id", "generation", "result_sha256", "state", "reason",
+                     "outcome", "audio_state", "cleanup_state"), lambda value: _text(value, 240)),
+    **dict.fromkeys(("current_result", "projection_ready", "history_usable", "source_present"), _boolean),
+    "result_ref": _relative, "closed_ref": _relative, "rows": _integer, "canonical_records": _integer,
+}
+_SOURCE_FIELDS = {
+    **dict.fromkeys(("generated_at", "verified_at", "off"), _nonnegative),
+    "result_ref": _relative, "data_refs": lambda refs: isinstance(refs, list) and all(map(_relative, refs)),
+    "version": _is_token, "source_id": _is_digest, "result_sha256": _is_digest,
+    "generation": _matches(r"[0-9a-f]{32}"), "json_pointer": _matches(r"/rows/(?:0|[1-9][0-9]{0,12})"),
+    "cleanup_state": _matches(r"[a-z][a-z0-9_]{0,63}"), "tag_is_speaker": lambda value: value is False,
+    "time_basis": lambda value: value == "view_dependent_unverified" or value in common.TIME_BASIS.values(),
+    "audio_state": lambda value: value in ("cleaned", "present", "missing_unconfirmed", "unconfirmed"),
+    "original_line": lambda value: False,  # Only unknown/null is supported; never infer raw line numbers.
+}
+
+
 def _filters(view, room, date, platform, stream=None, time_from=None, time_until=None):
-    if not isinstance(view, str) or view not in {"canonical", "shared"}:
-        _bad("invalid_filter")
-    if room is not None and not _text(room):
-        _bad("invalid_filter")
-    if date is not None and not _day(date):
-        _bad("invalid_filter")
-    if platform is not None and (not isinstance(platform, str) or platform not in {"douyin", "bilibili"}):
-        _bad("invalid_filter")
+    _require(isinstance(view, str) and view in common.VIEW_FORMATS, "invalid_filter")
+    _require(room is None or _text(room), "invalid_filter")
+    _require(date is None or _day(date), "invalid_filter")
+    _require(platform is None or isinstance(platform, str) and platform in {"douyin", "bilibili"}, "invalid_filter")
     if isinstance(stream, str):
         stream = [stream]
     if stream is not None:
-        if (not isinstance(stream, (list, tuple)) or not 1 <= len(stream) <= 6
-                or any(not isinstance(item, str) or item not in STREAMS for item in stream)):
-            _bad("invalid_filter")
+        _require(isinstance(stream, (list, tuple)) and 1 <= len(stream) <= 6
+                 and all(isinstance(item, str) and item in STREAMS for item in stream), "invalid_filter")
         stream = sorted(set(stream))
-    if any(value is not None and not _finite(value) for value in (time_from, time_until)):
-        _bad("invalid_filter")
-    if time_from is not None and time_until is not None and time_from >= time_until:
-        _bad("invalid_filter")
+    _require(all(t is None or common.finite(t) for t in (time_from, time_until)), "invalid_filter")
+    _require(time_from is None or time_until is None or time_from < time_until, "invalid_filter")
     return {"view": view, "room": room, "date": date, "platform": platform,
             "stream": stream, "time_from": time_from, "time_until": time_until}
 
 
 def _limit(value):
-    if not _integer(value, 1, 200):
-        _bad("invalid_limit")
+    _require(_integer(value, 1, 200), "invalid_limit")
     return value
 
 
 def _manifest(snapshot):
+    """Validate and return the original manifest for local storage callers."""
+    manifest, _, _ = _checked_views(snapshot)
+    return manifest
+
+
+def _checked_views(snapshot):
+    """Keep the source unchanged and build separately filtered groups and files."""
     value = snapshot.manifest
     try:
-        size = len(_json_bytes(value))
+        size = len(common.json_bytes(value))
     except (TypeError, ValueError, RecursionError):
-        _bad()
-    if size > MAX_MANIFEST_BYTES:
-        _bad("manifest_capacity")
-    if (not isinstance(value, dict) or type(value.get("schema")) is not int
-            or value["schema"] != 1 or not isinstance(value.get("version"), str)
-            or not _TOKEN.fullmatch(value["version"])
-            or not isinstance(value.get("files"), list)
-            or not isinstance(value.get("groups"), list)
-            or not isinstance(value.get("data_scope"), dict)
-            or not isinstance(value.get("discovery"), dict)
-            or not _finite(value.get("generated_at")) or value["generated_at"] < 0
-            or not _finite(value.get("verified_at")) or value["verified_at"] < 0):
-        _bad()
-    if not isinstance(snapshot.cursor_key, bytes) or len(snapshot.cursor_key) != 32:
-        _bad()
+        raise MaterialQueryError("material_corrupt")
+    _require(size <= MAX_MANIFEST_BYTES, "manifest_capacity")
+    _require(common.has_schema(value) and _is_token(value.get("version")))
+    _require(isinstance(value.get("files"), list) and isinstance(value.get("groups"), list))
+    _require(isinstance(value.get("data_scope"), dict) and isinstance(value.get("discovery"), dict))
+    for field in ("generated_at", "verified_at"):
+        _require(_nonnegative(value.get(field)))
+    _require(isinstance(snapshot.cursor_key, bytes) and len(snapshot.cursor_key) == 32)
+    # Produce a separate, allowlisted projection once per manifest. A query
+    # can return many rows from a single group without revalidating its facts.
     groups = {}
     for group in value["groups"]:
-        if (not isinstance(group, dict) or not _text(group.get("id"))
-                or group["id"] in groups or not _text(group.get("tag"))
-                or not _day(group.get("date")) or group.get("platform") not in ("douyin", "bilibili")
-                or not _window(group)
-                or group.get("window_is_session") is not False
-                or not isinstance(group.get("source"), dict)
-                or not isinstance(group.get("completeness"), dict)
-                or not isinstance(group.get("views"), dict)
-                or set(group["views"]) != {"canonical", "shared"}):
-            _bad()
-        for info in group["views"].values():
-            if (not isinstance(info, dict) or type(info.get("available")) is not bool
-                    or not _integer(info.get("records")) or not _text(info.get("status"), 64)
-                    or not isinstance(info.get("redaction"), dict)):
-                _bad()
-        _source(group["source"])
-        _completeness(group["completeness"])
+        _require(isinstance(group, dict) and _text(group.get("id")) and group["id"] not in groups)
+        _require(_text(group.get("tag")) and _day(group.get("date")) and group.get("platform") in ("douyin", "bilibili"))
+        _require(_window(group) and group.get("window_is_session") is False)
+        _require(isinstance(group.get("views"), dict) and group["views"].keys() == common.VIEW_FORMATS.keys())
+        public = {key: group[key] for key in
+                  ("id", "platform", "tag", "date", "from", "until_exclusive", "window_is_session")}
+        public["source"] = _group_source(group.get("source"))
+        public["completeness"] = _completeness(group.get("completeness"))
+        public["views"] = {}
         for view, info in group["views"].items():
-            _redaction(view, info["redaction"])
-        groups[group["id"]] = group
-    seen = set()
+            _require(isinstance(info, dict) and _boolean(info.get("available"))
+                     and _integer(info.get("records")) and _text(info.get("status"), 64))
+            public["views"][view] = {"available": info["available"], "records": info["records"],
+                "status": info["status"], "redaction": _redaction(view, info.get("redaction"))}
+        groups[group["id"]] = public
+    files, seen = [], set()
+    required = {"path", "view", "tag", "date", "platform", "group_id", "format",
+                "bytes", "sha256", "identity", "chunks"}
     for entry in value["files"]:
-        if not isinstance(entry, dict):
-            _bad()
-        required = {"path", "view", "tag", "date", "platform", "group_id", "format",
-                    "bytes", "sha256", "identity", "chunks"}
-        if not required <= set(entry):
-            _bad()
+        _require(isinstance(entry, dict) and required <= entry.keys())
         identity = entry["identity"]
-        if (not _relative(entry["path"]) or entry["path"].casefold() in seen
-                or entry["view"] not in ("canonical", "shared")
-                or not _text(entry["tag"]) or not _day(entry["date"])
-                or entry["platform"] not in ("douyin", "bilibili")
-                or not _text(entry["group_id"])
-                or entry["format"] != {"canonical": "canonical_records", "shared": "shared_projection"}[entry["view"]]
-                or not _integer(entry["bytes"]) or not isinstance(entry["sha256"], str)
-                or not _SHA.fullmatch(entry["sha256"])
-                or not isinstance(identity, dict)
-                or set(identity) != _IDENTITY
-                # Windows stat uses an unsigned 64-bit volume ID and up to 128 bits for the file ID.
-                or not _integer(identity["dev"], maximum=2**64 - 1)
-                or not _integer(identity["ino"], maximum=2**128 - 1)
-                or not all(_integer(identity[field]) for field in ("size", "mtime_ns", "nlink"))
-                or identity["size"] != entry["bytes"]
-                or identity["nlink"] != 1
-                or not isinstance(entry["chunks"], list)
-                or len(entry["chunks"]) != (entry["bytes"] + CHUNK_BYTES - 1) // CHUNK_BYTES
-                or any(not isinstance(digest, str) or not _SHA.fullmatch(digest) for digest in entry["chunks"])
-                or ("records" in entry and not _integer(entry["records"]))):
-            _bad()
+        _require(_relative(entry["path"]) and entry["path"].casefold() not in seen)
+        _require(entry["view"] in ("canonical", "shared") and _text(entry["group_id"]))
+        _require(entry["format"] == common.VIEW_FORMATS[entry["view"]])
+        _require(_integer(entry["bytes"]) and _is_digest(entry["sha256"]))
+        _require(isinstance(identity, dict) and set(identity) == _IDENTITY)
+        # Windows uses an unsigned 64-bit volume ID and up to 128 bits for the file ID.
+        _require(_integer(identity["dev"], maximum=2**64 - 1) and _integer(identity["ino"], maximum=2**128 - 1))
+        _require(all(_integer(identity[field]) for field in ("size", "mtime_ns", "nlink")))
+        _require(identity["size"] == entry["bytes"] and identity["nlink"] == 1)
+        _require(isinstance(entry["chunks"], list)
+                 and len(entry["chunks"]) == (entry["bytes"] + CHUNK_BYTES - 1) // CHUNK_BYTES
+                 and all(map(_is_digest, entry["chunks"])))
+        _require("records" not in entry or _integer(entry["records"]))
         group = groups.get(entry["group_id"])
-        if group is None or any(group[key] != entry[key] for key in ("tag", "date", "platform")):
-            _bad()
-        if "source" in entry:
-            _source(entry["source"])
-        if "completeness" in entry:
-            _completeness(entry["completeness"])
+        _require(group is not None and all(group[key] == entry[key] for key in ("tag", "date", "platform")))
+        entry = entry.copy()
+        entry["source"] = _group_source(entry.get("source", {}))
+        entry["completeness"] = _completeness(entry["completeness"]) if "completeness" in entry else group["completeness"]
         if "redaction" in entry:
             _redaction(entry["view"], entry["redaction"])
+        files.append(entry)
         seen.add(entry["path"].casefold())
-    return value
+    return value, groups, files
 
 
 def _filter_digest(filters):
-    return hashlib.sha256(_json_bytes(filters)).hexdigest()
+    return hashlib.sha256(common.json_bytes(filters)).hexdigest()
 
 
 def _encode_cursor(snapshot, kind, filters, position):
     value = {"schema": 1, "kind": kind, "version": snapshot.manifest["version"],
              "filters": _filter_digest(filters), "position": position}
-    raw = _json_bytes(value)
+    raw = common.json_bytes(value)
     encoded = base64.urlsafe_b64encode(raw).rstrip(b"=")
     mac = hmac.new(snapshot.cursor_key, raw, hashlib.sha256).hexdigest().encode("ascii")
     return (encoded + b"." + mac).decode("ascii")
@@ -362,41 +275,33 @@ def _cursor(snapshot, token, kind, filters):
     if token is None:
         return {"file": 0, "offset": 0} if kind == "query" else {"index": 0}
     try:
-        if not isinstance(token, str) or len(token.encode("utf-8")) > MAX_CURSOR_BYTES:
-            _bad("invalid_cursor")
+        _require(isinstance(token, str) and len(token.encode("utf-8")) <= MAX_CURSOR_BYTES, "invalid_cursor")
         encoded, mac = token.encode("ascii").split(b".")
-        if not re.fullmatch(rb"[A-Za-z0-9_-]+", encoded) or not re.fullmatch(rb"[0-9a-f]{64}", mac):
-            _bad("invalid_cursor")
+        _require(re.fullmatch(rb"[A-Za-z0-9_-]+", encoded) and re.fullmatch(rb"[0-9a-f]{64}", mac), "invalid_cursor")
         raw = base64.urlsafe_b64decode(encoded + b"=" * (-len(encoded) % 4))
-        if base64.urlsafe_b64encode(raw).rstrip(b"=") != encoded:
-            _bad("invalid_cursor")
+        _require(base64.urlsafe_b64encode(raw).rstrip(b"=") == encoded, "invalid_cursor")
         expected = hmac.new(snapshot.cursor_key, raw, hashlib.sha256).hexdigest().encode("ascii")
-        if not hmac.compare_digest(mac, expected):
-            _bad("invalid_cursor")
+        _require(hmac.compare_digest(mac, expected), "invalid_cursor")
         value = _decode(raw)
-        if (not isinstance(value, dict) or set(value) != {"schema", "kind", "version", "filters", "position"}
-                or type(value["schema"]) is not int or value["schema"] != 1
-                or value["kind"] != kind or value["filters"] != _filter_digest(filters)):
-            _bad("invalid_cursor")
-        if value["version"] != snapshot.manifest["version"]:
-            _bad("cursor_expired")
+        _require(common.has_schema(value, kind) and set(value) == {"schema", "kind", "version", "filters", "position"}
+                 and value["filters"] == _filter_digest(filters), "invalid_cursor")
+        _require(value["version"] == snapshot.manifest["version"], "cursor_expired")
         position = value["position"]
         keys = {"file", "offset"} if kind == "query" else {"index"}
-        if not isinstance(position, dict) or set(position) != keys or not all(_integer(n) for n in position.values()):
-            _bad("invalid_cursor")
+        _require(isinstance(position, dict) and set(position) == keys
+                 and all(_integer(n) for n in position.values()), "invalid_cursor")
         return position
     except MaterialQueryError as error:
         if error.reason in {"cursor_expired", "invalid_cursor"}:
             raise
-        _bad("invalid_cursor")
+        raise MaterialQueryError("invalid_cursor")
     except (ValueError, TypeError, UnicodeError):
-        _bad("invalid_cursor")
+        raise MaterialQueryError("invalid_cursor")
 
 
-def _matches_file(entry, filters):
-    return (entry["view"] == filters["view"]
-            and all(filters[key] is None or filters[key] == entry[field]
-                    for key, field in (("room", "tag"), ("date", "date"), ("platform", "platform"))))
+def _matches_group(entry, filters):
+    return all(filters[key] is None or filters[key] == entry[field]
+               for key, field in (("room", "tag"), ("date", "date"), ("platform", "platform")))
 
 
 class _Budget:
@@ -418,60 +323,49 @@ class _Reader:
     def chunk(self, index):
         if index not in self.cache:
             length = min(CHUNK_BYTES, self.entry["bytes"] - index * CHUNK_BYTES)
-            if length <= 0:
-                _bad()
-            if self.budget.bytes + length > MAX_DATA_BYTES:
-                _bad("query_budget")
+            _require(length > 0)
+            _require(self.budget.bytes + length <= MAX_DATA_BYTES, "query_budget")
             self.stream.seek(index * CHUNK_BYTES)
             raw = self.stream.read(length)
             self.budget.bytes += len(raw)
-            if len(raw) != length or hashlib.sha256(raw).hexdigest() != self.entry["chunks"][index]:
-                _bad("material_changed")
+            _require(len(raw) == length and hashlib.sha256(raw).hexdigest() == self.entry["chunks"][index],
+                     "material_changed")
             self.cache[index] = raw
         return self.cache[index]
 
     def boundary(self, offset):
-        if offset and self.chunk((offset - 1) // CHUNK_BYTES)[(offset - 1) % CHUNK_BYTES] != 10:
-            _bad("invalid_cursor")
+        if offset:
+            index, within = divmod(offset - 1, CHUNK_BYTES)
+            _require(self.chunk(index)[within] == 10, "invalid_cursor")
 
     def line(self, offset):
-        chunks = []
-        size, position = 0, offset
-        while position < self.entry["bytes"]:
-            raw = self.chunk(position // CHUNK_BYTES)[position % CHUNK_BYTES:]
-            end = raw.find(b"\n")
-            part = raw if end < 0 else raw[:end + 1]
-            size += len(part)
-            if size > MAX_LINE_BYTES:
-                _bad("material_line_too_large")
-            chunks.append(part)
-            position += len(part)
+        line = bytearray()
+        while offset + len(line) < self.entry["bytes"]:
+            index, within = divmod(offset + len(line), CHUNK_BYTES)
+            chunk = self.chunk(index)
+            end = chunk.find(b"\n", within)
+            line.extend(chunk[within:] if end < 0 else chunk[within:end + 1])
+            _require(len(line) <= MAX_LINE_BYTES, "material_line_too_large")
             if end >= 0:
-                return b"".join(chunks), position
-        _bad("material_corrupt")  # Published JSONL always terminates with LF.
+                return bytes(line), offset + len(line)
+        raise MaterialQueryError("material_corrupt")  # Published JSONL always terminates with LF.
 
 
 def _row(raw, entry):
     value = _decode(raw)
-    if (not isinstance(value, dict) or value.get("tag") != entry["tag"]
-            or value.get("platform") != entry["platform"]):
-        _bad()
+    _require(isinstance(value, dict) and value.get("tag") == entry["tag"] and value.get("platform") == entry["platform"])
     if value.get("stream") == "export_info" and entry["view"] == "shared":
-        if type(value.get("schema")) is not int or value["schema"] != 1 or value.get("window_is_session") is not False:
-            _bad()
+        _require(common.has_schema(value) and value.get("window_is_session") is False)
         return None
-    if set(value) - (_CANONICAL_KEYS if entry["view"] == "canonical" else _SHARED_KEYS):
-        _bad()
-    if value.get("stream") not in STREAMS or not _finite(value.get("ts")):
-        _bad()
-    if entry["view"] == "canonical" and (value["stream"] != "speech" or value.get("view") != "canonical"
-                                             or not isinstance(value.get("source"), dict)):
-        _bad()
-    if entry["view"] == "canonical":
-        source = _source(value["source"])
-        if any(source.get(key) is None for key in ("result_ref", "source_id", "generation", "result_sha256", "json_pointer")):
-            _bad()
+    canonical = entry["view"] == "canonical"
+    _require(value.keys() <= (_CANONICAL_KEYS if canonical else _SHARED_KEYS))
+    _require(value.get("stream") in STREAMS and common.finite(value.get("ts")))
+    if canonical:
+        _require(value["stream"] == "speech" and value.get("view") == "canonical")
+        source = _checked_fields(value.get("source"), _SOURCE_FIELDS)
+        _require(all(source.get(k) is not None for k in ("result_ref", "source_id", "generation", "result_sha256", "json_pointer")))
         _redaction("canonical", value.get("redaction"))
+        value["source"] = source
     return value
 
 
@@ -495,20 +389,17 @@ def query(snapshot, *, view="canonical", room=None, date=None, platform=None,
     """Return one bounded page; an empty limited page may have next_cursor."""
     filters = _filters(view, room, date, platform, stream, time_from, time_until)
     limit = _limit(limit)
-    manifest = _manifest(snapshot)
+    manifest, groups, files = _checked_views(snapshot)
     position = _cursor(snapshot, cursor, "query", filters)
-    files = manifest["files"]
-    groups = {group["id"]: group for group in manifest["groups"]}
     index, offset = position["file"], position["offset"]
-    if index > len(files) or (index == len(files) and offset):
-        _bad("invalid_cursor")
+    _require(index < len(files) or index == len(files) and not offset, "invalid_cursor")
     items, budget = [], _Budget()
     limited = False
     while index < len(files):
         entry = files[index]
-        if offset > entry["bytes"] or (offset and not _matches_file(entry, filters)):
-            _bad("invalid_cursor")
-        if not _matches_file(entry, filters) or offset == entry["bytes"]:
+        matches = entry["view"] == view and _matches_group(entry, filters)
+        _require(offset <= entry["bytes"] and (not offset or matches), "invalid_cursor")
+        if not matches or offset == entry["bytes"]:
             index, offset = index + 1, 0
             continue
         if budget.files >= MAX_SCAN_FILES or budget.lines >= MAX_SCAN_LINES or not budget.room_for_line():
@@ -525,35 +416,24 @@ def query(snapshot, *, view="canonical", room=None, date=None, platform=None,
                 start = offset
                 raw, offset = reader.line(offset)
                 budget.lines += 1
-                value = _row(raw, entry)
-                if value is None:
-                    if offset != entry["bytes"]:
-                        _bad()
+                item = _row(raw, entry)
+                if item is None:
+                    _require(offset == entry["bytes"])
                     continue
-                if filters["stream"] is not None and value["stream"] not in filters["stream"]:
+                if (filters["stream"] is not None and item["stream"] not in filters["stream"]
+                        or time_from is not None and item["ts"] < time_from
+                        or time_until is not None and item["ts"] >= time_until):
                     continue
-                if filters["time_from"] is not None and value["ts"] < filters["time_from"]:
-                    continue
-                if filters["time_until"] is not None and value["ts"] >= filters["time_until"]:
-                    continue
-                item = copy.deepcopy(value)
                 group = groups[entry["group_id"]]
-                source = _group_source(group["source"])
-                if isinstance(entry.get("source"), dict):
-                    source.update(_group_source(entry["source"]))
+                source = copy.deepcopy(group["source"] | entry["source"])
                 if view == "canonical":
-                    source.update(_source(item["source"]))
-                source["time_basis"] = ("writer_wall_clock_plus_offset" if view == "canonical"
-                                        else "stored_record_timestamp_unverified")
+                    source.update(item["source"])
+                source["time_basis"] = common.TIME_BASIS[view]
                 source["material"] = {"version": manifest["version"], "path": entry["path"],
                                       "sha256": entry["sha256"], "byte_offset": start}
                 source["freshness"] = FRESHNESS
-                item["source"] = source
-                item["view"] = view
-                item["completeness"] = _completeness(entry.get("completeness", group["completeness"]))
-                item["redaction"] = _redaction(view, entry.get("redaction", group["views"][view]["redaction"]))
-                item["window_is_session"] = False
-                item["tag_is_speaker"] = False
+                item.update(source=source, view=view, completeness=copy.deepcopy(entry["completeness"]),
+                            redaction=dict(common.REDACTION[view]), window_is_session=False, tag_is_speaker=False)
                 items.append(item)
                 if len(items) == limit:
                     break
@@ -571,31 +451,20 @@ def list_groups(snapshot, *, view="canonical", room=None, date=None, platform=No
     """List bounded manifest groups without opening any payload file."""
     filters = _filters(view, room, date, platform)
     limit = _limit(limit)
-    manifest = _manifest(snapshot)
+    _, by_id, _ = _checked_views(snapshot)
     position = _cursor(snapshot, cursor, "groups", filters)
     index = position["index"]
-    groups = manifest["groups"]
-    if index > len(groups):
-        _bad("invalid_cursor")
+    groups = list(by_id.values())
+    _require(index <= len(groups), "invalid_cursor")
     items, budget = [], _Budget()
     while index < len(groups) and budget.lines < MAX_SCAN_LINES and len(items) < limit:
         group = groups[index]
         index += 1
         budget.lines += 1
-        if all(filters[key] is None or filters[key] == group[field]
-               for key, field in (("room", "tag"), ("date", "date"), ("platform", "platform"))):
-            item = {key: copy.deepcopy(group[key]) for key in
-                    ("id", "platform", "tag", "date", "from", "until_exclusive",
-                     "window_is_session", "source", "completeness") if key in group}
-            item["view"] = view
-            item["source"] = _group_source(group["source"])
-            item["completeness"] = _completeness(group["completeness"])
-            info = group["views"][view]
-            item["view_info"] = {key: copy.deepcopy(info[key]) for key in ("available", "records", "status")}
-            item["view_info"]["redaction"] = _redaction(view, info["redaction"])
-            item["source_freshness"] = FRESHNESS
-            item["window_is_session"] = False
-            item["tag_is_speaker"] = False
+        if _matches_group(group, filters):
+            item = group.copy()
+            item.update(view=view, view_info=item.pop("views")[view],
+                        source_freshness=FRESHNESS, tag_is_speaker=False)
             items.append(item)
     following = (_encode_cursor(snapshot, "groups", filters, {"index": index}) if index < len(groups) else None)
     return _response(snapshot, items, following, budget, following is not None and len(items) < limit)

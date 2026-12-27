@@ -102,11 +102,16 @@ export function createMaterialsState() {
 }
 
 export function createMaterialsController({ api, state = createMaterialsState(), storage, uuid = () => crypto.randomUUID() }) {
-  let disposed = false, epoch = 0, groupsEpoch = 0, rowsEpoch = 0, statusSequence = 0, postSequence = 0
+  let disposed = false
   const pending = new Map()
   const abort = (kind) => { pending.get(kind)?.abort(); pending.delete(kind) }
-  const begin = (kind) => { abort(kind); const controller = new AbortController(); pending.set(kind, controller); return controller }
-  const live = (captured) => !disposed && state.connected && captured === epoch
+  function begin(kind) {
+    abort(kind)
+    const controller = new AbortController()
+    pending.set(kind, controller)
+    // A replaced or disconnected request can still resolve if the transport ignores cancellation.
+    return { signal: controller.signal, current: () => !disposed && state.connected && pending.get(kind) === controller }
+  }
   function saveRecovery(value) {
     state.recovery = value
     try { if (value) storage?.setItem(RECOVERY_KEY, JSON.stringify(value)); else storage?.removeItem(RECOVERY_KEY) }
@@ -119,8 +124,8 @@ export function createMaterialsController({ api, state = createMaterialsState(),
     }
   } catch (_) { state.storageWarning = '无法读取本页找回标识，请只读核对资料状态。' }
 
-  function clearRows() { ++rowsEpoch; abort('query'); state.rowsReading = false; state.page = null; state.rowsError = '' }
-  function clearPages() { clearRows(); ++groupsEpoch; abort('groups'); state.groupsReading = false; state.groups = null; state.groupsError = ''; state.selection = null }
+  function clearRows() { abort('query'); state.rowsReading = false; state.page = null; state.rowsError = '' }
+  function clearPages() { clearRows(); abort('groups'); state.groupsReading = false; state.groups = null; state.groupsError = ''; state.selection = null }
   function applyReceipt(value) {
     const own = state.recovery
     if (!own || value.service_id !== own.service_id || value.request_id !== own.request_id) return
@@ -140,30 +145,29 @@ export function createMaterialsController({ api, state = createMaterialsState(),
   }
   async function readStatus(loadGroups = false) {
     if (!state.connected || disposed) return
-    const captured = epoch, sequence = ++statusSequence, controller = begin('status')
+    const { signal, current } = begin('status')
     state.statusReading = true
     try {
-      const value = await api.status(state.recovery || {}, { signal: controller.signal })
-      if (!live(captured) || sequence !== statusSequence) return
+      const value = await api.status(state.recovery || {}, { signal })
+      if (!current()) return
       acceptStatus(value)
       if (loadGroups && state.material.state === 'ready') void readGroups(false)
     } catch (error) {
-      if (!live(captured) || sequence !== statusSequence || controller.signal.aborted) return
+      if (!current()) return
       state.statusFresh = false; state.statusError = materialsError(error); clearPages()
-    } finally { if (live(captured) && sequence === statusSequence) state.statusReading = false }
+    } finally { if (current()) state.statusReading = false }
   }
   async function readResource(kind, next = false) {
     if (!state.connected || !state.statusFresh || state.material?.state !== 'ready' || disposed) return
     const isGroups = kind === 'groups', old = isGroups ? state.groups : state.page
     if (next && !old?.next_cursor || !isGroups && state.filterError) return
-    const captured = epoch, resource = isGroups ? ++groupsEpoch : ++rowsEpoch, controller = begin(kind)
+    const { signal, current } = begin(kind)
     const filters = isGroups ? { view: state.view, limit: 50 } : clone(state.filters)
     const expectedVersion = state.material.version
     if (next) filters.cursor = old.next_cursor
     if (isGroups) { state.groupsReading = true; state.groupsError = '' } else { state.rowsReading = true; state.rowsError = '' }
-    const current = () => live(captured) && resource === (isGroups ? groupsEpoch : rowsEpoch)
     try {
-      const value = page(await api[kind](filters, { signal: controller.signal }))
+      const value = page(await api[kind](filters, { signal }))
       if (!current()) return
       if (value.items.some((item) => !item || item.view !== filters.view)) throw new Error('page')
       if (value.version !== expectedVersion || value.version !== state.material?.version) {
@@ -172,7 +176,7 @@ export function createMaterialsController({ api, state = createMaterialsState(),
       if (isGroups) state.groups = value
       else state.page = { ...value, filters: clone(state.filters) }
     } catch (error) {
-      if (!current() || controller.signal.aborted) return
+      if (!current()) return
       // A server-observed version/file change invalidates both resources.
       if (error.status === 409) clearPages()
       if (isGroups) { state.groups = null; state.groupsError = materialsError(error) }
@@ -192,29 +196,29 @@ export function createMaterialsController({ api, state = createMaterialsState(),
     if (!state.connected || !state.statusFresh || state.posting || state.activeId || state.stopping || disposed) return false
     const requestId = uuid()
     if (!UUID.test(requestId) || !UUID.test(state.serviceId)) { state.notice = '无法建立本次更新标识，请重新读取状态。'; return false }
-    const captured = epoch, sequence = ++postSequence, controller = begin('post'), serviceId = state.serviceId
-    ++statusSequence; abort('status'); state.statusReading = false
+    const { signal, current } = begin('post'), serviceId = state.serviceId
+    abort('status'); state.statusReading = false
     saveRecovery({ request_id: requestId, service_id: serviceId })
     state.posting = true; state.receipt = null; state.requestState = 'pending'; state.notice = ''
     try {
-      const value = status(await api.refresh(requestId, { signal: controller.signal }))
-      if (!live(captured) || sequence !== postSequence) return false
+      const value = status(await api.refresh(requestId, { signal }))
+      if (!current()) return false
       // A POST reply supplies only this request's receipt. Current material is read separately.
       if (value.serviceId === serviceId && state.serviceId === serviceId && value.operation) applyReceipt(value.operation)
       else state.requestState = 'unknown'
     } catch (error) {
-      if (!live(captured) || sequence !== postSequence) return false
+      if (!current()) return false
       if (error.status === 409 && error.code === 'materials_busy' || error.status === 503 && error.code === 'materials_stopping'
         || error.status === 400 && ['invalid_parameters', 'invalid_refresh_request'].includes(error.code)) {
         saveRecovery(null); state.requestState = 'not_accepted'; state.receipt = null; state.notice = materialsReason(error.code)
       } else { state.requestState = 'unknown'; state.receipt = null; state.notice = materialsError(error) }
     } finally {
-      if (live(captured) && sequence === postSequence) { state.posting = false; state.statusFresh = false; void readStatus(true) }
+      if (current()) { state.posting = false; state.statusFresh = false; void readStatus(true) }
     }
     return true
   }
   function disconnect() {
-    state.connected = false; ++epoch; ++statusSequence; ++postSequence
+    state.connected = false
     for (const kind of pending.keys()) abort(kind)
     state.statusFresh = false; state.statusReading = false; state.posting = false; clearPages()
     if (state.recovery && !TERMINAL.has(state.requestState)) state.requestState = 'unknown'

@@ -19,11 +19,12 @@
 import argparse
 import json
 import os
-import re
 import subprocess
 import sys
 import time
+from contextlib import suppress
 from datetime import datetime
+from pathlib import Path
 
 from board_usage import read_usage, usage_text
 
@@ -34,6 +35,15 @@ CONNECT_OK_PATTERNS = ("已连接", "connected", "连接成功", "认证")
 STATUS_OK = "OK"
 STATUS_WARN = "WARN"
 STATUS_FAIL = "FAIL"
+LEVELS = (STATUS_OK, STATUS_WARN, STATUS_FAIL)
+
+
+def _result(status, detail, **fields):
+    return {"status": status, **fields, "detail": detail}
+
+
+def _overall(checks):
+    return max((item["status"] for item in checks.values()), key=LEVELS.index)
 
 
 def _today() -> str:
@@ -47,54 +57,37 @@ def _safe_int(s, default=0):
         return default
 
 
+def _line_count(path, *, nonempty=False):
+    with open(path, encoding="utf-8") as f:
+        return sum(1 for line in f if not nonempty or line.strip())
+
+
 # ------------------------------------------------------------ 检查 1：进程
 def check_process(data_dir):
-    pid_file = os.path.join(data_dir, "stability_pid.txt")
-    pid = None
-    if os.path.exists(pid_file):
-        try:
-            with open(pid_file, encoding="utf-8") as f:
-                pid = _safe_int(f.read().strip())
-        except Exception:
-            pass
-
-    alive = False
-    mem_kb = 0
+    try:
+        pid = _safe_int((Path(data_dir) / "stability_pid.txt").read_text(encoding="utf-8").strip())
+    except Exception:
+        pid = None
     if pid:
-        alive = _is_pid_alive(pid)
-        if alive:
-            mem_kb = _get_pid_memory_kb(pid)
+        if not _is_pid_alive(pid):
+            return _result(STATUS_FAIL, f"PID={pid} 已不存在（进程退出/崩溃）", pid=pid, memory_mb=0)
+        status, detail = STATUS_OK, f"PID={pid} 存活"
+        memory = _get_pid_memory_kb(pid) / 1024
+    else:
+        # 无 PID 文件：尝试按进程名模糊匹配（python 运行 main.py / web_client.py）
+        found = _find_collector_process()
+        if not found:
+            return _result(STATUS_FAIL, "未找到采集进程（无 PID 文件，也无匹配进程）", pid=None, memory_mb=0)
+        pid, memory = found["pid"], found["mem_kb"] / 1024
+        status = STATUS_WARN
+        detail = f"未找到 stability_pid.txt，按进程名匹配到 PID={pid} （{found['name']}）"
+    return _result(status, f"{detail}，内存 {memory:.1f} MB", pid=pid, memory_mb=round(memory, 1))
 
-    if pid and alive:
-        return {
-            "status": STATUS_OK,
-            "pid": pid,
-            "memory_mb": round(mem_kb / 1024, 1),
-            "detail": f"PID={pid} 存活，内存 {mem_kb / 1024:.1f} MB",
-        }
-    if pid and not alive:
-        return {
-            "status": STATUS_FAIL,
-            "pid": pid,
-            "memory_mb": 0,
-            "detail": f"PID={pid} 已不存在（进程退出/崩溃）",
-        }
-    # 无 PID 文件：尝试按进程名模糊匹配（python 运行 main.py / web_client.py）
-    found = _find_collector_process()
-    if found:
-        return {
-            "status": STATUS_WARN,
-            "pid": found["pid"],
-            "memory_mb": round(found["mem_kb"] / 1024, 1),
-            "detail": f"未找到 stability_pid.txt，按进程名匹配到 PID={found['pid']} "
-                      f"（{found['name']}），内存 {found['mem_kb'] / 1024:.1f} MB",
-        }
-    return {
-        "status": STATUS_FAIL,
-        "pid": None,
-        "memory_mb": 0,
-        "detail": "未找到采集进程（无 PID 文件，也无匹配进程）",
-    }
+
+def _tasklist(pid):
+    return subprocess.check_output(
+        ["tasklist", "/fi", f"PID eq {pid}", "/fo", "csv", "/nh"], stderr=subprocess.DEVNULL,
+    ).decode("gbk", errors="ignore")
 
 
 def _is_pid_alive(pid):
@@ -102,75 +95,52 @@ def _is_pid_alive(pid):
     if os.name == "nt":
         # Windows: os.kill(pid,0) 在部分版本异常，用 tasklist 判断
         try:
-            out = subprocess.check_output(
-                ["tasklist", "/fi", f"PID eq {pid}", "/fo", "csv", "/nh"],
-                stderr=subprocess.DEVNULL,
-            ).decode("gbk", errors="ignore")
             # 进程存在时输出形如 "name","pid",...；不存在时输出 "INFO: 没有..."
-            return str(pid) in out
+            return str(pid) in _tasklist(pid)
         except Exception:
             return False
-    else:
-        try:
-            os.kill(pid, 0)
-            return True
-        except (ProcessLookupError, PermissionError):
-            return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except (ProcessLookupError, PermissionError):
+        return False
 
 
 def _get_pid_memory_kb(pid):
     """获取进程内存占用（KB），失败返 0。"""
-    try:
+    with suppress(Exception):
         if os.name == "nt":
-            out = subprocess.check_output(
-                ["tasklist", "/fi", f"PID eq {pid}", "/fo", "csv", "/nh"],
-                stderr=subprocess.DEVNULL,
-            ).decode("gbk", errors="ignore")
             # CSV 行："imagename","pid","session","session#","mem usage"
-            parts = [p.strip('"') for p in out.strip().split(",")]
+            parts = [p.strip('"') for p in _tasklist(pid).strip().split(",")]
             if len(parts) >= 5:
-                mem_str = parts[-1].replace(",", "").replace(" K", "").strip()
-                return _safe_int(mem_str, 0)
+                return _safe_int(parts[-1].replace(",", "").replace(" K", "").strip())
         else:
             with open(f"/proc/{pid}/status", encoding="utf-8") as f:
                 for line in f:
                     if line.startswith("VmRSS:"):
-                        return _safe_int(line.split()[1], 0)
-    except Exception:
-        pass
+                        return _safe_int(line.split()[1])
     return 0
 
 
 def _find_collector_process():
     """无 PID 文件时，按命令行包含 main.py / web_client.py 匹配。"""
-    try:
-        if os.name == "nt":
-            out = subprocess.check_output(
-                ["wmic", "process", "get", "ProcessId,Name,CommandLine",
-                 "/format:csv"],
-                stderr=subprocess.DEVNULL,
-            ).decode("utf-8", errors="ignore")
-            for line in out.splitlines():
-                if any(k in line for k in ("main.py", "web_client.py")):
-                    parts = line.strip().split(",")
-                    # csv 格式: Node,CommandLine,Name,ProcessId
-                    if len(parts) >= 4:
-                        pid = _safe_int(parts[-1])
-                        name = parts[-2]
-                        mem_kb = _get_pid_memory_kb(pid)
-                        return {"pid": pid, "name": name, "mem_kb": mem_kb}
-        else:
-            out = subprocess.check_output(["ps", "aux"], stderr=subprocess.DEVNULL
-                                          ).decode("utf-8", errors="ignore")
-            for line in out.splitlines():
-                if any(k in line for k in ("main.py", "web_client.py")):
-                    cols = line.split()
-                    if len(cols) >= 11:
-                        pid = _safe_int(cols[1])
-                        mem_kb = int(float(cols[5]))
-                        return {"pid": pid, "name": cols[10], "mem_kb": mem_kb}
-    except Exception:
-        pass
+    with suppress(Exception):
+        windows = os.name == "nt"
+        cmd = ["wmic", "process", "get", "ProcessId,Name,CommandLine", "/format:csv"] if windows else ["ps", "aux"]
+        out = subprocess.check_output(cmd, stderr=subprocess.DEVNULL).decode("utf-8", errors="ignore")
+        for line in out.splitlines():
+            if not any(k in line for k in ("main.py", "web_client.py")):
+                continue
+            if windows:
+                # csv 格式: Node,CommandLine,Name,ProcessId
+                parts = line.strip().split(",")
+                if len(parts) >= 4:
+                    pid = _safe_int(parts[-1])
+                    return {"pid": pid, "name": parts[-2], "mem_kb": _get_pid_memory_kb(pid)}
+            else:
+                cols = line.split()
+                if len(cols) >= 11:
+                    return {"pid": _safe_int(cols[1]), "name": cols[10], "mem_kb": int(float(cols[5]))}
     return None
 
 
@@ -180,89 +150,49 @@ def check_danmu(data_dir):
     files = [f for f in os.listdir(data_dir)
              if f.startswith("danmu_") and f.endswith(f"_{today}.jsonl")]
     if not files:
-        return {
-            "status": STATUS_FAIL,
-            "lines": 0,
-            "last_write": None,
-            "detail": f"今日（{today}）无弹幕 JSONL 文件",
-        }
+        return _result(STATUS_FAIL, f"今日（{today}）无弹幕 JSONL 文件", lines=0, last_write=None)
     total_lines = 0
     latest_mtime = 0
     latest_file = ""
     for fn in files:
         path = os.path.join(data_dir, fn)
-        try:
-            with open(path, encoding="utf-8") as f:
-                total_lines += sum(1 for _ in f)
+        with suppress(Exception):
+            total_lines += _line_count(path)
             mt = os.path.getmtime(path)
             if mt > latest_mtime:
-                latest_mtime = mt
-                latest_file = fn
-        except Exception:
-            continue
+                latest_mtime, latest_file = mt, fn
     age_sec = time.time() - latest_mtime if latest_mtime else 0
     # 5 分钟内有写入=正常；5~30 分钟=WARN；>30 分钟=FAIL
-    if age_sec < 300:
-        status = STATUS_OK
-    elif age_sec < 1800:
-        status = STATUS_WARN
-    else:
-        status = STATUS_FAIL
-    return {
-        "status": status,
-        "lines": total_lines,
-        "last_write": datetime.fromtimestamp(latest_mtime).strftime("%H:%M:%S")
-        if latest_mtime else None,
-        "detail": f"今日弹幕 {total_lines} 行，最近写入 "
-                  f"{int(age_sec)}s 前（{latest_file}）",
-    }
+    status = STATUS_OK if age_sec < 300 else STATUS_WARN if age_sec < 1800 else STATUS_FAIL
+    last_write = datetime.fromtimestamp(latest_mtime).strftime("%H:%M:%S") if latest_mtime else None
+    return _result(status, f"今日弹幕 {total_lines} 行，最近写入 {int(age_sec)}s 前（{latest_file}）",
+                   lines=total_lines, last_write=last_write)
 
 
 # ------------------------------------------------------------ 检查 3：断线重连
 def check_reconnect(data_dir):
     today = _today()
-    log_files = [f for f in os.listdir(data_dir)
-                 if f.startswith("stability_") and f.endswith(".log")
-                 and today in f]
-    # 也扫 err 日志
-    log_files += [f for f in os.listdir(data_dir)
-                  if f.startswith("stability_") and f.endswith("_err.log")
-                  and today in f]
+    # 也扫 err 日志；沿用先扫描所有 .log 再扫描 _err.log 的旧统计口径。
+    log_files = [f for suffix in (".log", "_err.log") for f in os.listdir(data_dir)
+                 if f.startswith("stability_") and f.endswith(suffix) and today in f]
     if not log_files:
-        return {
-            "status": STATUS_WARN,
-            "disconnect_count": 0,
-            "last_reconnect_ok": None,
-            "detail": f"今日（{today}）无 stability 日志，无法判断重连情况",
-        }
+        return _result(STATUS_WARN, f"今日（{today}）无 stability 日志，无法判断重连情况",
+                       disconnect_count=0, last_reconnect_ok=None)
     disconnect_count = 0
     last_reconnect_ok = None
     for fn in log_files:
         path = os.path.join(data_dir, fn)
-        try:
+        with suppress(Exception):
             with open(path, encoding="utf-8", errors="ignore") as f:
                 for line in f:
                     if any(p in line for p in RECONNECT_PATTERNS):
                         disconnect_count += 1
                     if any(p in line for p in CONNECT_OK_PATTERNS):
                         last_reconnect_ok = line.strip()[:120]
-        except Exception:
-            continue
-    if disconnect_count == 0:
-        status = STATUS_OK
-        detail = "无断线记录"
-    elif last_reconnect_ok:
-        status = STATUS_OK
-        detail = f"断线 {disconnect_count} 次，最近重连成功：{last_reconnect_ok}"
-    else:
-        status = STATUS_WARN
-        detail = f"断线 {disconnect_count} 次，未在日志中找到重连成功记录"
-    return {
-        "status": status,
-        "disconnect_count": disconnect_count,
-        "last_reconnect_ok": last_reconnect_ok,
-        "detail": detail,
-    }
+    status = STATUS_WARN if disconnect_count and not last_reconnect_ok else STATUS_OK
+    reconnect = f"最近重连成功：{last_reconnect_ok}" if last_reconnect_ok else "未在日志中找到重连成功记录"
+    detail = f"断线 {disconnect_count} 次，{reconnect}" if disconnect_count else "无断线记录"
+    return _result(status, detail, disconnect_count=disconnect_count, last_reconnect_ok=last_reconnect_ok)
 
 
 # ------------------------------------------------------------ 检查 4：LLM 产出
@@ -274,23 +204,12 @@ def check_llm_outputs(data_dir):
         path = os.path.join(data_dir, fn)
         if os.path.exists(path) and os.path.getsize(path) > 0:
             count = 0
-            try:
-                with open(path, encoding="utf-8") as f:
-                    count = sum(1 for line in f if line.strip())
-            except Exception:
-                count = 0
-            results[prefix] = {"status": STATUS_OK, "count": count,
-                               "detail": f"{fn}: {count} 条"}
+            with suppress(Exception):
+                count = _line_count(path, nonempty=True)
+            results[prefix] = _result(STATUS_OK, f"{fn}: {count} 条", count=count)
         else:
-            results[prefix] = {"status": STATUS_WARN, "count": 0,
-                               "detail": f"{fn}: 今日无产出或为空"}
-    overall = STATUS_OK if all(r["status"] == STATUS_OK for r in results.values()) \
-        else STATUS_WARN
-    return {
-        "status": overall,
-        "items": results,
-        "detail": "；".join(r["detail"] for r in results.values()),
-    }
+            results[prefix] = _result(STATUS_WARN, f"{fn}: 今日无产出或为空", count=0)
+    return _result(_overall(results), "；".join(r["detail"] for r in results.values()), items=results)
 
 
 # ------------------------------------------------------------ 检查 5：磁盘占用
@@ -300,32 +219,15 @@ def check_disk_usage(data_dir):
     try:
         for root, _, files in os.walk(data_dir):
             for fn in files:
-                try:
+                with suppress(OSError):
                     total += os.path.getsize(os.path.join(root, fn))
                     file_count += 1
-                except OSError:
-                    continue
     except Exception:
-        return {
-            "status": STATUS_FAIL,
-            "size_mb": 0,
-            "file_count": 0,
-            "detail": f"无法访问 data 目录: {data_dir}",
-        }
+        return _result(STATUS_FAIL, f"无法访问 data 目录: {data_dir}", size_mb=0, file_count=0)
     size_mb = round(total / 1024 / 1024, 1)
     # 阈值：>500MB WARN，>2GB FAIL
-    if size_mb > 2048:
-        status = STATUS_FAIL
-    elif size_mb > 512:
-        status = STATUS_WARN
-    else:
-        status = STATUS_OK
-    return {
-        "status": status,
-        "size_mb": size_mb,
-        "file_count": file_count,
-        "detail": f"data/ 共 {file_count} 个文件，{size_mb} MB",
-    }
+    status = STATUS_FAIL if size_mb > 2048 else STATUS_WARN if size_mb > 512 else STATUS_OK
+    return _result(status, f"data/ 共 {file_count} 个文件，{size_mb} MB", size_mb=size_mb, file_count=file_count)
 
 
 # ------------------------------------------------------------ 检查 6：LLM 费用
@@ -333,14 +235,9 @@ def check_llm_cost(data_dir):
     usage = read_usage(data_dir, _today())
     # Optional currency estimates are not a health threshold or a money cap.
     status = STATUS_OK if usage["coverage"]["status"] == "complete" else STATUS_WARN
-    return {
-        "status": status,
-        "prompt_tokens": usage["prompt_tokens"],
-        "completion_tokens": usage["completion_tokens"],
-        "cost_yuan": usage["cost_cny"],
-        "usage": usage,
-        "detail": "今日全局已记录用量；" + usage_text(usage),
-    }
+    return _result(status, "今日全局已记录用量；" + usage_text(usage),
+                   prompt_tokens=usage["prompt_tokens"], completion_tokens=usage["completion_tokens"],
+                   cost_yuan=usage["cost_cny"], usage=usage)
 
 
 # ------------------------------------------------------------ 主流程
@@ -353,14 +250,7 @@ def run_health_check(data_dir):
         "磁盘占用": check_disk_usage(data_dir),
         "LLM费用": check_llm_cost(data_dir),
     }
-    overall = STATUS_OK
-    for c in checks.values():
-        if c["status"] == STATUS_FAIL:
-            overall = STATUS_FAIL
-            break
-        if c["status"] == STATUS_WARN:
-            overall = STATUS_WARN
-    return {"overall": overall, "checks": checks, "timestamp": time.strftime("%Y-%m-%d %H:%M:%S")}
+    return {"overall": _overall(checks), "checks": checks, "timestamp": time.strftime("%Y-%m-%d %H:%M:%S")}
 
 
 def print_human(result):
@@ -385,8 +275,7 @@ def main():
     else:
         print_human(result)
     # 进程退出码：FAIL=2, WARN=1, OK=0
-    sys.exit(0 if result["overall"] == STATUS_OK
-             else (1 if result["overall"] == STATUS_WARN else 2))
+    sys.exit(LEVELS.index(result["overall"]))
 
 
 if __name__ == "__main__":

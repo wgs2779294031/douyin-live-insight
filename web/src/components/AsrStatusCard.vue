@@ -1,21 +1,20 @@
 <script setup>
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
-import { api, useBoard } from '../store'
+import { api, useBoard, useInterval } from '../store'
+import { fmtCount } from '../utils'
 
 const board = useBoard()
 const snapshot = ref(null)
-const accepted = ref(false)
-const reading = ref(false)
-const acting = ref(null)
+const busy = ref('')
 const limitDraft = ref(null)
 const receivedAt = ref(null)
 const clock = ref(Date.now() / 1000)
 const readHint = ref('')
 const actionHint = ref('')
-let sequence = 0, disposed = false, pending = null, tick = null, poll = null
+let disposed = false, pending = null
 let lastGeneration = '', lastSnapshotAt = null, lastSequence = 0
-let storageRejectedGeneration = '', storageRejectedSequence = 0
-let diskRejectedGeneration = '', diskRejectedSequence = 0
+// Rejections are per worker generation. A stale reading needs a newer sequence to recover.
+const rejected = { storage: 0, disk: 0 }
 const retiredGenerations = new Set()
 const TTL = 15
 const DISK_TTL = 60, LOW_SPACE = 1073741824
@@ -101,19 +100,30 @@ const timestamp = (value) => typeof value === 'number' && Number.isFinite(value)
 const safeTag = (value) => typeof value === 'string' && value.length <= 40
   && !/[\x00-\x1f/\\:*?"<>|]/.test(value) ? value : ''
 const storageNumber = (value) => Number.isSafeInteger(value) && value >= 0 ? value : null
-const nullableStorageNumber = (value) => value === null || storageNumber(value) !== null
-const nullableCount = (value) => value === null || count(value) !== null
-const nullableTimestamp = (value) => value === null || timestamp(value) !== null
+const nullable = (value, parse) => value === null || parse(value) !== null
+const workCounts = { pending: '可信待处理', projection_pending: '投影待恢复', retryable: '失败待重试',
+  blocked: '来源或证据阻断', complete: '已确认完成' }
+const storageCounts = { audio_bytes: '录音逻辑大小', audio_files: '录音文件', transcription_pending: '待完成转写', cleanup_pending: '待清理',
+  cleanup_failed: '清理失败', cleanup_blocked: '清理受阻' }
+function segmentInfo({ tag, date, segment }) {
+  return { tag: safeTag(tag), date: typeof date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(date) ? date : '',
+    segment: typeof segment === 'string' && /^seg_\d{4,}(?:\.flv)?$/.test(segment) && segment.length <= 64 ? segment : '' }
+}
+function scanInfo(scan) {
+  return { partial: scan?.partial !== false, limited: scan?.limited === true,
+    checked: count(scan?.checked), lastCompleteAt: timestamp(scan?.last_complete_at) }
+}
 function normalizeStorage(raw) {
   const source = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {}
   const scan = source.scan && typeof source.scan === 'object' ? source.scan : {}
   const disk = source.disk && typeof source.disk === 'object' ? source.disk : {}
-  const keys = ['audio_bytes', 'audio_files', 'transcription_pending', 'cleanup_pending', 'cleanup_failed', 'cleanup_blocked']
+  const counts = Object.fromEntries(Object.keys(storageCounts).map((key) =>
+    [key, key === 'audio_bytes' ? storageNumber(source[key]) : count(source[key])]))
   const known = source.schema === 1
   const shape = known && typeof source.verified === 'boolean' && typeof source.stale === 'boolean'
-    && keys.every((key) => key === 'audio_bytes' ? nullableStorageNumber(source[key]) : nullableCount(source[key]))
+    && Object.keys(counts).every((key) => source[key] === null || counts[key] !== null)
     && typeof scan.partial === 'boolean' && typeof scan.limited === 'boolean'
-    && nullableCount(scan.checked) && nullableTimestamp(scan.started_at) && nullableTimestamp(scan.last_complete_at)
+    && nullable(scan.checked, count) && nullable(scan.started_at, timestamp) && nullable(scan.last_complete_at, timestamp)
     && scan.approximate === true && scan.counts_scope === 'scan_round'
   const free = storageNumber(disk.free_bytes), total = storageNumber(disk.total_bytes)
   const diskShape = known && typeof disk.verified === 'boolean' && typeof disk.stale === 'boolean'
@@ -122,53 +132,41 @@ function normalizeStorage(raw) {
   const reason = typeof last?.reason === 'string' ? last.reason : ''
   return { known, shape, verified: source.verified === true, stale: source.stale !== false,
     snapshotAt: timestamp(source.snapshot_at), receivedValid: false, displayable: false,
-    ...Object.fromEntries(keys.map((key) => [key, key === 'audio_bytes' ? storageNumber(source[key]) : count(source[key])])),
-    scan: { partial: scan.partial !== false, limited: scan.limited === true, checked: count(scan.checked),
-      startedAt: timestamp(scan.started_at), updatedAt: timestamp(scan.updated_at), lastCompleteAt: timestamp(scan.last_complete_at) },
+    ...counts,
+    scan: { ...scanInfo(scan), startedAt: timestamp(scan.started_at), updatedAt: timestamp(scan.updated_at) },
     disk: { shape: diskShape, verified: disk.verified === true, stale: disk.stale !== false,
       free, total, sampledAt: timestamp(disk.sampled_at), receivedValid: false, displayable: false },
     lastHasRecord: source.last_cleanup !== null,
     last: last ? { state: typeof last.state === 'string' && Object.hasOwn(cleanupStates, last.state) ? last.state : '',
-      at: timestamp(last.at), timeValid: false, tag: safeTag(last.tag),
-      date: typeof last.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(last.date) ? last.date : '',
-      segment: typeof last.segment === 'string' && /^seg_\d{4,}(?:\.flv)?$/.test(last.segment) && last.segment.length <= 64 ? last.segment : '',
+      at: timestamp(last.at), timeValid: false, ...segmentInfo(last),
       reason: Object.hasOwn(cleanupReasons, reason) ? cleanupReasons[reason] : Object.hasOwn(errors, reason) ? errors[reason] : '清理原因待确认' } : null }
 }
-function rejectStorage(value) {
-  value.storage.receivedValid = false
-  if (!value.generation || value.sequence === null || value.sequence < 1) return
-  if (storageRejectedGeneration !== value.generation) { storageRejectedGeneration = value.generation; storageRejectedSequence = 0 }
-  storageRejectedSequence = Math.max(storageRejectedSequence, value.sequence)
-}
-function rejectDisk(value) {
-  value.storage.disk.receivedValid = false
-  if (!value.generation || value.sequence === null || value.sequence < 1) return
-  if (diskRejectedGeneration !== value.generation) { diskRejectedGeneration = value.generation; diskRejectedSequence = 0 }
-  diskRejectedSequence = Math.max(diskRejectedSequence, value.sequence)
+const fresh = (at, now, ttl = TTL) => at !== null && at <= now && now - at <= ttl
+function checkReading(value, key, valid) {
+  const reading = key === 'disk' ? value.storage.disk : value.storage
+  const bound = !!value.generation && value.sequence >= 1
+  if (bound && !valid) rejected[key] = Math.max(rejected[key], value.sequence)
+  reading.receivedValid = bound && valid && value.sequence > rejected[key]
 }
 function acceptStorage(value, received) {
-  const storage = value.storage, disk = storage.disk, generation = value.generation, statusSequence = value.sequence
-  const bound = !!generation && statusSequence !== null && statusSequence >= 1
+  const { storage } = value, { disk } = storage
   storage.displayable = storage.shape && storage.snapshotAt !== null && storage.snapshotAt <= received
     && storage.snapshotAt === storage.scan.updatedAt
     && (storage.scan.startedAt === null || storage.scan.startedAt <= storage.snapshotAt)
     && (storage.scan.lastCompleteAt === null || storage.scan.lastCompleteAt <= storage.snapshotAt)
-  const valid = bound && storage.displayable && storage.verified && !storage.stale && received - storage.snapshotAt <= TTL
-  if (!valid) rejectStorage(value)
-  storage.receivedValid = valid && (storageRejectedGeneration !== generation || statusSequence > storageRejectedSequence)
+  checkReading(value, 'storage', storage.displayable && storage.verified && !storage.stale && fresh(storage.snapshotAt, received))
   disk.displayable = disk.shape && disk.sampledAt !== null && disk.sampledAt <= received
-  const diskValid = bound && disk.displayable && disk.verified && !disk.stale && received - disk.sampledAt <= DISK_TTL
-  if (!diskValid) rejectDisk(value)
-  disk.receivedValid = diskValid && (diskRejectedGeneration !== generation || statusSequence > diskRejectedSequence)
+  checkReading(value, 'disk', disk.displayable && disk.verified && !disk.stale && fresh(disk.sampledAt, received, DISK_TTL))
   if (storage.last) storage.last.timeValid = storage.last.at !== null && storage.last.at <= received
 }
 function updateClock() {
   const current = Date.now() / 1000
   const value = snapshot.value
   if (value?.storage) {
-    if (value.snapshotAt !== null && (value.snapshotAt > current || current - value.snapshotAt > TTL)) { rejectStorage(value); rejectDisk(value) }
-    if (value.storage.snapshotAt !== null && (value.storage.snapshotAt > current || current - value.storage.snapshotAt > TTL)) rejectStorage(value)
-    if (value.storage.disk.sampledAt !== null && (value.storage.disk.sampledAt > current || current - value.storage.disk.sampledAt > DISK_TTL)) rejectDisk(value)
+    const expired = (at, ttl) => at !== null && !fresh(at, current, ttl)
+    const workerExpired = expired(value.snapshotAt)
+    if (workerExpired || expired(value.storage.snapshotAt)) checkReading(value, 'storage', false)
+    if (workerExpired || expired(value.storage.disk.sampledAt, DISK_TTL)) checkReading(value, 'disk', false)
   }
   clock.value = current
 }
@@ -186,22 +184,17 @@ function normalize(response) {
     snapshotAt: timestamp(value.snapshot_at), nextRetryAt: timestamp(value.next_retry_at),
     nextCondition: Object.hasOwn(conditions, value.next_condition) ? value.next_condition : 'unknown',
     lastProgressAt: timestamp(value.last_progress_at), lastCompletedAt: timestamp(value.last_completed_at),
-    counts: Object.fromEntries(['pending', 'projection_pending', 'retryable', 'blocked', 'complete']
-      .map((key) => [key, count(value.counts?.[key])])),
-    scan: { partial: value.scan?.partial !== false, limited: value.scan?.limited === true,
-      checked: count(value.scan?.checked), lastCompleteAt: timestamp(value.scan?.last_complete_at) },
-    current: { tag: safeTag(source.tag), date: typeof source.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(source.date) ? source.date : '',
-      segment: typeof source.segment === 'string' && /^seg_\d{4,}(?:\.flv)?$/.test(source.segment) && source.segment.length <= 64 ? source.segment : '',
+    counts: Object.fromEntries(Object.keys(workCounts).map((key) => [key, count(value.counts?.[key])])),
+    scan: scanInfo(value.scan),
+    current: { ...segmentInfo(source),
       phase: Object.hasOwn(phases, source.phase) ? source.phase : '', attempt: count(source.attempt) },
     error: Object.hasOwn(errors, value.error) || Object.hasOwn(cleanupReasons, value.error) ? value.error : (value.error ? 'unknown' : ''),
     parallel: normalizeParallel(value.parallel), storage: normalizeStorage(value.storage) }
 }
 const connected = computed(() => board.accessMode === 'local' && board.accessState === 'ready')
-const readCurrent = computed(() => accepted.value && receivedAt.value !== null
-  && receivedAt.value <= clock.value && clock.value - receivedAt.value <= TTL)
+const readCurrent = computed(() => fresh(receivedAt.value, clock.value))
 const workerCurrent = computed(() => readCurrent.value && snapshot.value?.verified && !snapshot.value.stale
-  && snapshot.value.snapshotAt !== null && snapshot.value.snapshotAt <= clock.value
-  && clock.value - snapshot.value.snapshotAt <= TTL)
+  && fresh(snapshot.value.snapshotAt, clock.value))
 const parallel = computed(() => workerCurrent.value && snapshot.value.parallel?.capacity
   && ['idle', 'scanning', 'busy', 'processing', 'backoff', 'dependency_error'].includes(snapshot.value.state)
   ? snapshot.value.parallel : null)
@@ -209,27 +202,29 @@ const selectedLimit = computed({
   get: () => limitDraft.value ?? snapshot.value?.parallel?.configured ?? null,
   set: (value) => { limitDraft.value = value === snapshot.value.parallel.configured ? null : value }
 })
-const canEditLimit = computed(() => connected.value && readCurrent.value && snapshot.value?.parallel && !acting.value
+const canEditLimit = computed(() => connected.value && readCurrent.value && snapshot.value?.parallel && (!busy.value || busy.value === 'read')
   && !['stopping', 'draining'].includes(snapshot.value.state))
-const canSaveLimit = computed(() => canEditLimit.value && !reading.value && limits.includes(selectedLimit.value)
+const canSaveLimit = computed(() => canEditLimit.value && !busy.value && limits.includes(selectedLimit.value)
   && selectedLimit.value !== snapshot.value.parallel.configured)
 const storageCurrent = computed(() => workerCurrent.value && snapshot.value.storage.receivedValid
-  && snapshot.value.storage.snapshotAt <= clock.value && clock.value - snapshot.value.storage.snapshotAt <= TTL)
+  && fresh(snapshot.value.storage.snapshotAt, clock.value))
 const diskCurrent = computed(() => workerCurrent.value && snapshot.value.storage.disk.receivedValid
-  && snapshot.value.storage.disk.sampledAt <= clock.value && clock.value - snapshot.value.storage.disk.sampledAt <= DISK_TTL)
+  && fresh(snapshot.value.storage.disk.sampledAt, clock.value, DISK_TTL))
 const diskLow = computed(() => diskCurrent.value && snapshot.value.storage.disk.free < LOW_SPACE)
 const healthy = computed(() => workerCurrent.value && snapshot.value.state === 'idle' && !snapshot.value.noProgress
   && (!parallel.value || parallel.value.active === 0)
   && !snapshot.value.scan.partial && !snapshot.value.scan.limited
   && ['pending', 'projection_pending', 'retryable', 'blocked'].every((key) => snapshot.value.counts[key] === 0))
+const blockedStates = ['not_started', 'starting', 'stopping', 'draining', 'identity_unknown', 'admission_unknown', 'snapshot_unconfirmed', 'unknown']
+const restartStates = ['failed', 'restart_limited', 'stopped']
 const stateText = computed(() => {
   if (!readCurrent.value || !snapshot.value) return '转写状态待确认'
-  if (['not_started', 'starting', 'failed', 'restart_limited', 'stopped', 'stopping', 'draining', 'identity_unknown', 'admission_unknown', 'snapshot_unconfirmed', 'unknown'].includes(snapshot.value.state)) return labels[snapshot.value.state]
-  return workerCurrent.value ? labels[snapshot.value.state] : '上次转写状态仅作记录，当前待确认'
+  const { state } = snapshot.value
+  return workerCurrent.value || blockedStates.includes(state) || restartStates.includes(state)
+    ? labels[state] : '上次转写状态仅作记录，当前待确认'
 })
-const canRetry = computed(() => connected.value && readCurrent.value && snapshot.value && !reading.value && !acting.value
-  && !['stopping', 'draining', 'identity_unknown', 'admission_unknown', 'snapshot_unconfirmed', 'unknown', 'not_started', 'starting'].includes(snapshot.value.state)
-  && (workerCurrent.value || ['failed', 'restart_limited', 'stopped'].includes(snapshot.value.state)))
+const canRetry = computed(() => connected.value && readCurrent.value && snapshot.value && !busy.value
+  && !blockedStates.includes(snapshot.value.state) && (workerCurrent.value || restartStates.includes(snapshot.value.state)))
 const currentText = computed(() => {
   const value = snapshot.value?.current
   if (!value?.tag && !value?.date && !value?.segment) return '尚无当前片段记录'
@@ -250,19 +245,16 @@ const shownBytes = (value) => {
   while (amount >= 1024 && index < units.length - 1) { amount /= 1024; index++ }
   return `${amount.toLocaleString('zh-CN', { maximumFractionDigits: index ? 2 : 0 })} ${units[index]}`
 }
-const shownStorage = (key) => snapshot.value?.storage.displayable && snapshot.value.storage[key] !== null
-  ? snapshot.value.storage[key].toLocaleString('zh-CN') : '待确认'
-const storageBytes = computed(() => shownBytes(snapshot.value?.storage.displayable ? snapshot.value.storage.audio_bytes : null))
-const diskBytes = computed(() => shownBytes(snapshot.value?.storage.disk.displayable ? snapshot.value.storage.disk.free : null))
+const storage = computed(() => snapshot.value?.storage.displayable ? snapshot.value.storage : null)
+const disk = computed(() => snapshot.value?.storage.disk.displayable ? snapshot.value.storage.disk : null)
+const shownStorage = (key) => key === 'audio_bytes' ? shownBytes(storage.value?.audio_bytes) : fmtCount(storage.value?.[key], '待确认')
 const lastCleanupText = computed(() => {
-  const storage = snapshot.value?.storage
-  if (!storage?.displayable) return '最近清理结果待确认'
-  if (!storage.lastHasRecord) return '尚无清理结果记录'
-  const last = storage.last
+  if (!storage.value) return '最近清理结果待确认'
+  if (!storage.value.lastHasRecord) return '尚无清理结果记录'
+  const last = storage.value.last
   if (!last?.state || !last.timeValid) return '最近清理结果待确认'
   return [cleanupStates[last.state], last.tag, last.date, last.segment, last.reason].filter(Boolean).join(' · ')
 })
-const shownCount = (key) => snapshot.value?.counts[key] === null || !snapshot.value ? '待确认' : snapshot.value.counts[key].toLocaleString('zh-CN')
 const shownTime = (value) => value ? new Date(value * 1000).toLocaleString('zh-CN', { hour12: false }) : '尚无记录'
 
 function accept(response) {
@@ -278,86 +270,69 @@ function accept(response) {
     lastGeneration = value.generation
     lastSnapshotAt = null
     lastSequence = 0
-    storageRejectedGeneration = diskRejectedGeneration = ''
-    storageRejectedSequence = diskRejectedSequence = 0
+    rejected.storage = rejected.disk = 0
   }
   acceptStorage(value, received)
   if (value.verified && value.generation) { lastSnapshotAt = value.snapshotAt; lastSequence = value.sequence }
   snapshot.value = value
   if (!value.parallel || limitDraft.value === value.parallel.configured) limitDraft.value = null
   receivedAt.value = received
-  clock.value = receivedAt.value
-  accepted.value = true
+  clock.value = received
 }
 function cancel() {
-  ++sequence
   pending?.abort()
   pending = null
-  accepted.value = false
-  reading.value = false
-  acting.value = null
+  receivedAt.value = null
+  busy.value = ''
   limitDraft.value = null
 }
-async function refresh(manual = false) {
-  if (!connected.value || reading.value || acting.value || disposed) return
-  const request = ++sequence
-  const controller = new AbortController()
-  pending = controller
-  reading.value = true
+function refresh(manual = false) {
+  if (!connected.value || busy.value || disposed) return
   if (manual) { readHint.value = ''; actionHint.value = '' }
-  try {
-    const response = await api.asrStatus({ signal: controller.signal })
-    if (disposed || request !== sequence || !connected.value) return
-    accept(response)
-    readHint.value = ''
-  } catch (_) {
-    if (!disposed && request === sequence) {
-      accepted.value = false
-      readHint.value = '状态读取失败，当前待确认。请重新读取；读取不会发起转写。'
-    }
-  } finally {
-    if (!disposed && request === sequence) { pending = null; reading.value = false }
-  }
+  return requestStatus(null, api.asrStatus)
 }
-async function submit(action) {
+function submit(action) {
   const saving = action === 'limit'
   if (saving ? !canSaveLimit.value : !canRetry.value) return
   const limit = selectedLimit.value
-  const request = ++sequence
-  const controller = new AbortController()
-  pending = controller
-  acting.value = action
-  accepted.value = false
+  receivedAt.value = null
   actionHint.value = ''
+  return requestStatus(action, saving ? (options) => api.asrSetLimit(limit, options) : api.asrRetry, limit)
+}
+async function requestStatus(action, send, limit) {
+  busy.value = action || 'read'
+  const request = new AbortController()
+  pending = request
+  const current = () => !disposed && request === pending
   try {
-    const response = saving ? await api.asrSetLimit(limit, { signal: controller.signal })
-      : await api.asrRetry({ signal: controller.signal })
-    if (disposed || request !== sequence || !connected.value) return
+    const response = await send({ signal: request.signal })
+    if (!current() || !connected.value) return
     accept(response)
-    if (response.ok !== true || (saving && snapshot.value.parallel?.configured !== limit)) {
+    const saving = action === 'limit'
+    if (!action) readHint.value = ''
+    else if (response.ok !== true || (saving && snapshot.value.parallel?.configured !== limit)) {
       actionHint.value = '本次请求尚未确认，请重新读取状态后再决定是否重试。'
     } else {
       actionHint.value = saving ? `转写并发上限已保存为${limitLabel(limit)}。` : '已请求重新检查可重试项；实际结果以之后的状态为准。'
     }
   } catch (_) {
-    if (!disposed && request === sequence) {
-      accepted.value = false
-      actionHint.value = '请求结果待确认。重新连接或读取只查看状态，不会自动重发本次请求。'
+    if (current()) {
+      receivedAt.value = null
+      if (action) actionHint.value = '请求结果待确认。重新连接或读取只查看状态，不会自动重发本次请求。'
+      else readHint.value = '状态读取失败，当前待确认。请重新读取；读取不会发起转写。'
     }
   } finally {
-    if (!disposed && request === sequence) { pending = null; acting.value = null }
+    if (current()) { pending = null; busy.value = '' }
   }
 }
 watch(connected, (ready) => {
   cancel()
   if (ready) refresh()
 })
-onMounted(() => {
-  refresh()
-  tick = setInterval(updateClock, 1000)
-  poll = setInterval(() => refresh(), 5000)
-})
-onUnmounted(() => { disposed = true; cancel(); clearInterval(tick); clearInterval(poll) })
+onMounted(refresh)
+onUnmounted(() => { disposed = true; cancel() })
+useInterval(updateClock, 1000)
+useInterval(refresh, 5000)
 </script>
 
 <template>
@@ -377,7 +352,7 @@ onUnmounted(() => { disposed = true; cancel(); clearInterval(tick); clearInterva
           <option v-if="snapshot.parallel.configured === null" :value="null" disabled>待确认</option>
           <option v-for="value in limits" :key="value" :value="value">{{ limitLabel(value) }}</option>
         </select>
-        <button class="btn" data-testid="asr-save-limit" :disabled="!canSaveLimit" @click="submit('limit')">{{ acting === 'limit' ? '保存中…' : '保存上限' }}</button>
+        <button class="btn" data-testid="asr-save-limit" :disabled="!canSaveLimit" @click="submit('limit')">{{ busy === 'limit' ? '保存中…' : '保存上限' }}</button>
         <span v-if="readCurrent" class="detail" data-testid="asr-configured">{{ snapshot.parallel.configured === null ? '已保存的上限待确认' : '已保存 ' + limitLabel(snapshot.parallel.configured) }}</span>
       </div>
       <p id="asr-limit-help" class="detail">本机所有主播共用。选 1 路可退回串行。调低后随下次负载采样生效，已开始的片段继续处理。调高超过模型容量时需重启软件，实际并发随负载调整。</p>
@@ -393,11 +368,9 @@ onUnmounted(() => { disposed = true; cancel(); clearInterval(tick); clearInterva
     </div>
     <p class="detail" data-testid="asr-scan">{{ !workerCurrent ? '以下为上次检查范围的记录，当前待确认；不能据此认定没有积压。' : (snapshot?.scan.partial || snapshot?.scan.limited ? '仅部分范围已检查，仍需继续；以下不是整库积压总数。' : '以下为本轮已检查范围内的记录。') }}</p>
     <dl class="counts" data-testid="asr-counts">
-      <div><dt>可信待处理</dt><dd>{{ shownCount('pending') }}</dd></div>
-      <div><dt>投影待恢复</dt><dd>{{ shownCount('projection_pending') }}</dd></div>
-      <div><dt>失败待重试</dt><dd>{{ shownCount('retryable') }}</dd></div>
-      <div><dt>来源或证据阻断</dt><dd>{{ shownCount('blocked') }}</dd></div>
-      <div><dt>已确认完成</dt><dd>{{ shownCount('complete') }}</dd></div>
+      <div v-for="(label, key) in workCounts" :key="key">
+        <dt>{{ label }}</dt><dd>{{ fmtCount(snapshot?.counts[key], '待确认') }}</dd>
+      </div>
     </dl>
     <p class="detail" data-testid="asr-current">{{ currentText }}</p>
     <p v-if="snapshot?.error" class="notice" data-testid="asr-error">{{ errors[snapshot.error] || cleanupReasons[snapshot.error] || '转写需要检查，请核对本地状态。' }}</p>
@@ -405,8 +378,8 @@ onUnmounted(() => { disposed = true; cancel(); clearInterval(tick); clearInterva
     <p class="detail">最近完整扫描：{{ shownTime(snapshot?.scan.lastCompleteAt) }}<br />下次重试：{{ shownTime(snapshot?.nextRetryAt) }}</p>
     <p class="detail" data-testid="asr-next-condition">下次条件：{{ nextConditionText }}</p>
     <div class="actions">
-      <button class="btn ghost" data-testid="asr-refresh" :disabled="!connected || reading || acting" @click="refresh(true)">{{ reading ? '读取中…' : '重新读取状态' }}</button>
-      <button class="btn" data-testid="asr-retry" :disabled="!canRetry" @click="submit('retry')">{{ acting === 'retry' ? '请求中…' : '重新检查 / 重试可重试失败' }}</button>
+      <button class="btn ghost" data-testid="asr-refresh" :disabled="!connected || !!busy" @click="refresh(true)">{{ busy === 'read' ? '读取中…' : '重新读取状态' }}</button>
+      <button class="btn" data-testid="asr-retry" :disabled="!canRetry" @click="submit('retry')">{{ busy === 'retry' ? '请求中…' : '重新检查 / 重试可重试失败' }}</button>
     </div>
     <p class="detail">刷新和重连只读取状态；重试不会强制重做成功片。完成凭据确认的原片由后台自动清理；停止会等待已接纳的当前片收尾。</p>
     <p v-if="readHint" class="notice" data-testid="asr-read-hint">{{ readHint }}</p>
@@ -415,15 +388,12 @@ onUnmounted(() => { disposed = true; cancel(); clearInterval(tick); clearInterva
       <h4>录音存储</h4>
       <p class="detail" data-testid="storage-scope">{{ storageScopeText }}</p>
       <dl class="counts">
-        <div><dt>录音逻辑大小</dt><dd data-testid="storage-audio-bytes">{{ storageBytes }}</dd></div>
-        <div><dt>录音文件</dt><dd data-testid="storage-audio-files">{{ shownStorage('audio_files') }}</dd></div>
-        <div><dt>待完成转写</dt><dd data-testid="storage-transcription-pending">{{ shownStorage('transcription_pending') }}</dd></div>
-        <div><dt>待清理</dt><dd data-testid="storage-cleanup-pending">{{ shownStorage('cleanup_pending') }}</dd></div>
-        <div><dt>清理失败</dt><dd data-testid="storage-cleanup-failed">{{ shownStorage('cleanup_failed') }}</dd></div>
-        <div><dt>清理受阻</dt><dd data-testid="storage-cleanup-blocked">{{ shownStorage('cleanup_blocked') }}</dd></div>
+        <div v-for="(label, key) in storageCounts" :key="key">
+          <dt>{{ label }}</dt><dd :data-testid="'storage-' + key.replaceAll('_', '-')">{{ shownStorage(key) }}</dd>
+        </div>
       </dl>
-      <p class="detail">本轮已检查：{{ snapshot?.storage.displayable && snapshot.storage.scan.checked !== null ? snapshot.storage.scan.checked.toLocaleString('zh-CN') : '待确认' }} 项<br />统计观察时间：{{ shownTime(snapshot?.storage.displayable ? snapshot.storage.snapshotAt : null) }}<br />最近完整扫描：{{ shownTime(snapshot?.storage.displayable ? snapshot.storage.scan.lastCompleteAt : null) }}</p>
-      <p class="detail" data-testid="storage-disk" :data-current="diskCurrent ? 'true' : 'false'">{{ diskCurrent ? '所在磁盘可用空间' : '上次磁盘可用空间（当前待确认）' }}：{{ diskBytes }}<br />磁盘采样：{{ shownTime(snapshot?.storage.disk.displayable ? snapshot.storage.disk.sampledAt : null) }}</p>
+      <p class="detail">本轮已检查：{{ fmtCount(storage?.scan.checked, '待确认') }} 项<br />统计观察时间：{{ shownTime(storage?.snapshotAt) }}<br />最近完整扫描：{{ shownTime(storage?.scan.lastCompleteAt) }}</p>
+      <p class="detail" data-testid="storage-disk" :data-current="diskCurrent ? 'true' : 'false'">{{ diskCurrent ? '所在磁盘可用空间' : '上次磁盘可用空间（当前待确认）' }}：{{ shownBytes(disk?.free) }}<br />磁盘采样：{{ shownTime(disk?.sampledAt) }}</p>
       <p v-if="diskLow" class="notice" data-testid="storage-low-space">所在磁盘可用空间不足 1 GiB，请关注存储容量。</p>
       <p class="detail" data-testid="storage-last-cleanup">{{ storageCurrent ? '最近清理结果' : '上次清理记录（当前待确认）' }}：{{ lastCleanupText }}<br />记录时间：{{ shownTime(snapshot?.storage.last?.timeValid ? snapshot.storage.last.at : null) }}</p>
       <p class="detail">扫描不是原子快照，录制增长和清理会让数值变化；逻辑大小与磁盘实际占用可能不同，清理确认不等于回收同量物理空间。上方刷新只读取缓存状态。</p>

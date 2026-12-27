@@ -97,6 +97,19 @@ def test_latest_danmu_capped(tmp_path):
     assert d["danmu"]["latest"][-1]["text"] == "点了3个赞"
 
 
+def test_review_limits_apply_after_filtering(tmp_path):
+    rows = [{"ts": i, "type": "gift", "room_id": "mine"} for i in range(br.LATEST_N + 1)]
+    _wl(tmp_path / f"danmu_douyin_{TAG}_{DATE}.jsonl", rows + [{"type": "enter"}] * br.LATEST_N)
+    _wl(tmp_path / f"coldline_{DATE}.jsonl",
+        [{"event": "cold_continue", "room_id": rid, "ts": i}
+         for rid in ("mine", "other") for i in range(br.COLD_N + 1)])
+    data = br.review_tag(str(tmp_path), DATE, TAG)
+    assert [r["type"] for r in data["danmu"]["latest"]] == ["enter"] * br.LATEST_N
+    assert [r["ts"] for r in data["danmu"]["latest_interactive"]] == list(range(1, br.LATEST_N + 1))
+    assert [(r["room_id"], r["ts"]) for r in data["coldline"]["events"]] == [
+        ("mine", i) for i in range(1, br.COLD_N + 1)]
+
+
 def test_cache_hit(tmp_path):
     d1 = _mk(tmp_path)
     d2 = br.review_tag(str(tmp_path), DATE, TAG)

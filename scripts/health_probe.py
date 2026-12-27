@@ -24,9 +24,7 @@ board_watchdog 的看板看护）都依赖「自己还活着」。2026-10-22 16:
 """
 from __future__ import annotations
 
-import json
-import math
-import os
+from contextlib import suppress
 import subprocess
 import sys
 import time
@@ -37,6 +35,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import anchor_manager as mgr          # noqa: E402
 import anchor_roster as roster_mod    # noqa: E402
 import notify                          # noqa: E402
+from board_alert import read_alert_state, write_alert_json as _save_json, _fmt_age  # noqa: E402
+from record_io import observed_by as _usable_ts  # noqa: E402
+from watch_records import committed_rows, recent_rows  # noqa: E402
 from watch_anchor_live import classify_env_failure, is_confirmed_offline  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -51,117 +52,73 @@ ALERT_COOLDOWN = 1800      # 同一路 30 分钟内只报一次
 ALERT_RETRY_SEC = 60       # 未送达不占成功冷却；后续探针运行可短周期重试
 HEAL_COOLDOWN = 3600       # 每小时最多自愈一次
 SILENT_HEAL_GAP = 300      # 静默路串行重启的最小间隔（一次只动一路，防抢浏览器）
+FAULT_TEXT = {"停写": "没更新", "空转": "无数据（在播）", "录音停写": "未见有效音频更新",
+              "录音格式异常": "未见有效音频包（录音格式异常）"}
 
 # pythonw 下 sys.stdout 是 None，print() 会直接抛 AttributeError 把探针搞死。
 # 2026-10-25：计划任务改用 pythonw 直调（不再经 .bat，否则每 5 分钟弹一次 cmd 黑窗），
 # 所以这里自己兜住输出，顺手把内容也落到同一个日志里。
 if sys.stdout is None:
-    try:
+    with suppress(Exception):
         sys.stdout = open(DATA / "health_probe.log", "a",
                           encoding="utf-8", buffering=1)
         sys.stderr = sys.stdout
-    except Exception:
-        pass
 
 
 def _load_state() -> dict:
-    try:
-        with open(STATE_PATH, "r", encoding="utf-8") as f:
-            v = json.load(f)
-        return v if isinstance(v, dict) else {}
-    except (OSError, ValueError):
-        return {}
+    return read_alert_state(STATE_PATH)
 
 
 def _save_state(st: dict) -> None:
     _save_json(STATE_PATH, st)
 
 
-def _save_json(path, doc):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    with tmp.open("w", encoding="utf-8") as f:
-        json.dump(doc, f, ensure_ascii=False)
-    os.replace(tmp, path)
-
-
 def _fmt(sec: float) -> str:
-    if sec >= 86400:
-        return "从未生成"
-    if sec < 90:
-        return "%d 秒" % sec
-    if sec < 5400:
-        return "%d 分钟" % round(sec / 60)
-    return "%.1f 小时" % (sec / 3600)
+    return "从未生成" if sec >= 86400 else _fmt_age(sec)
+
+
+def _watched_tags(roster):
+    return (a["tag"] for a in roster.get("anchors", []) if a.get("watch") and a.get("enabled"))
+
+
+def _file_age(filename, now):
+    try:
+        return now - (DATA / filename).stat().st_mtime
+    except OSError:
+        return 86400.0
 
 
 def probe(roster: dict, now: float | None = None) -> list:
     now = now if now is not None else time.time()
-    stale = []
-    for a in roster.get("anchors", []):
-        if not (a.get("watch") and a.get("enabled")):
-            continue
-        p = DATA / ("watch_%s.jsonl" % a["tag"])
-        try:
-            age = now - p.stat().st_mtime
-        except OSError:
-            age = 86400.0
-        if age > STALE_SEC:
-            stale.append({"tag": a["tag"], "age": age})
-    return stale
+    return [{"tag": tag, "age": age} for tag in _watched_tags(roster)
+            if (age := _file_age(f"watch_{tag}.jsonl", now)) > STALE_SEC]
 
 
 def _last_json_line(path: Path, tail_bytes: int = 8192):
     """读文件尾部最后一条能解析的 JSON（大文件不整读）。"""
-    try:
-        with open(path, "rb") as f:
-            f.seek(0, os.SEEK_END)
-            size = f.tell()
-            f.seek(max(0, size - tail_bytes))
-            raw = f.read().decode("utf-8", "replace")
-    except OSError:
-        return None
-    for line in reversed(raw.splitlines()):
-        line = line.strip()
-        if not line.startswith("{"):
-            continue
-        try:
-            return json.loads(line)
-        except ValueError:
-            continue
-    return None
+    return next(recent_rows(path, tail_bytes, objects_only=True), None)
 
 
 def _tail_records(path, limit):
-    """Yield committed records, newest first, including a barrier for unreadable records."""
-    try:
-        with path.open("rb") as f:
-            size = f.seek(0, os.SEEK_END)
-            offset = max(0, size - limit)
-            f.seek(offset)
-            data = f.read(size - offset)
-    except FileNotFoundError:
-        return
-    except OSError:
-        yield None
-        return
-    lines = data.split(b"\n")[1 if offset else 0:-1]
-    for line in reversed(lines):
-        if line.strip():
-            try:
-                row = json.loads(line)
-            except (ValueError, UnicodeError):
-                row = None
-            yield row if isinstance(row, dict) else None
-
-
-def _usable_ts(value, now):
-    return type(value) in (int, float) and math.isfinite(value) and 0 < value <= now
+    yield from committed_rows(path, limit, barriers=True)
 
 
 PRIMARY_CODES = {"profile_blocked_or_empty", "profile_unconfirmed", "profile_request_failed"}
 FALLBACK_CODES = {"no_cached_room", "unexpected_origin", "http_failure", "api_failure",
                   "unconfirmed_room", "owner_unconfirmed", "live_unconfirmed", "request_failed"}
+
+
+def _sustained(row):
+    return row["rounds"] >= INVALID_MIN_ROUNDS and row["span"] >= INVALID_MIN_SPAN
+
+
+def _probe_result(row):
+    kind = classify_env_failure(row)
+    if kind is not None or row.get("api_code") not in (None, 0):
+        return "unknown", kind if kind is not None else "channel"
+    if row.get("is_live") is True and row.get("web_rid"):
+        return "live", None
+    return ("offline", None) if is_confirmed_offline(row) else ("unknown", "channel")
 
 
 def _watch_report(tag, now):
@@ -181,18 +138,7 @@ def _watch_report(tag, now):
                 break
         elif not 0 < previous - ts <= STALE_SEC:
             break
-        kind = classify_env_failure(row)
-        if kind is None and row.get("api_code") not in (None, 0):
-            kind = "channel"
-        if kind is None:
-            if row.get("is_live") is True and row.get("web_rid"):
-                probe = "live"
-            elif is_confirmed_offline(row):
-                probe = "offline"
-            else:
-                probe, kind = "unknown", "channel"
-        else:
-            probe = "unknown"
+        probe, kind = _probe_result(row)
         if previous is None:
             # Values in a watch row may be upstream text. Only emit locally known labels.
             primary = row.get("profile_error")
@@ -209,7 +155,7 @@ def _watch_report(tag, now):
         previous = ts
         info["rounds"] += 1
         info["span"] = info["ts"] - ts
-        if info["rounds"] >= INVALID_MIN_ROUNDS and info["span"] >= INVALID_MIN_SPAN:
+        if _sustained(info):
             break
     return info
 
@@ -217,15 +163,13 @@ def _watch_report(tag, now):
 def probe_invalid(roster: dict, now: float):
     """Compatibility view for predicate callers; delivery also checks business evidence."""
     unknown, sustained = set(), []
-    for a in roster.get("anchors", []):
-        if a.get("watch") and a.get("enabled"):
-            tag = a["tag"]
-            row = _watch_report(tag, now)
-            if row["probe"] == "unknown":
-                unknown.add(tag)
-                if row["rounds"] >= INVALID_MIN_ROUNDS and row["span"] >= INVALID_MIN_SPAN:
-                    sustained.append({"tag": tag, "kind": "探测无效", "rounds": row["rounds"],
-                                      "span": row["span"], "last_ts": row["ts"], "last_error_kind": row["kind"]})
+    for tag in _watched_tags(roster):
+        row = _watch_report(tag, now)
+        if row["probe"] == "unknown":
+            unknown.add(tag)
+            if _sustained(row):
+                sustained.append({"tag": tag, "kind": "探测无效", "rounds": row["rounds"],
+                                  "span": row["span"], "last_ts": row["ts"], "last_error_kind": row["kind"]})
     return unknown, sustained
 
 
@@ -248,10 +192,7 @@ def _business_age(tag, stream, now):
 
 def diagnose(roster, now):
     result = {}
-    for a in roster.get("anchors", []):
-        if not (a.get("enabled") and a.get("watch")):
-            continue
-        tag = a["tag"]
+    for tag in _watched_tags(roster):
         row = _watch_report(tag, now)
         ages = {k: _business_age(tag, k, now) for k in BUSINESS_TYPES}
         row["stats_age_sec"], row["interaction_age_sec"] = ages["stats"], ages["danmu"]
@@ -260,7 +201,7 @@ def diagnose(roster, now):
         level = "normal" if row["probe"] in ("live", "offline") else "observe"
         if level == "observe" and row["evidence"]:
             level = "degraded_data_active"
-        elif row["rounds"] >= INVALID_MIN_ROUNDS and row["span"] >= INVALID_MIN_SPAN:
+        elif _sustained(row):
             level = "missed_start_risk"
         row["level"] = level
         result[tag] = row
@@ -286,21 +227,14 @@ def probe_silent(roster: dict, now: float | None = None) -> list:
     # 日期从 now 推（不是 time.strftime 默认取当前）—— 逻辑时间与文件名必须同一个时点
     day = time.strftime("%Y-%m-%d", time.localtime(now))
     silent = []
-    for a in roster.get("anchors", []):
-        if not (a.get("watch") and a.get("enabled")):
-            continue
-        tag = a["tag"]
+    for tag in _watched_tags(roster):
         last = _last_json_line(DATA / ("watch_%s.jsonl" % tag))
         if not isinstance(last, dict) or not last.get("is_live") or not _usable_ts(last.get("ts"), now):
             continue
         # 探测行本身太旧 → 那是「停写」，归 probe() 管，这里不重复报
         if now - float(last.get("ts") or 0) > STALE_SEC:
             continue
-        stats_path = DATA / ("stats_douyin_%s_%s.jsonl" % (tag, day))
-        try:
-            age = now - stats_path.stat().st_mtime
-        except OSError:
-            age = 86400.0
+        age = _file_age(f"stats_douyin_{tag}_{day}.jsonl", now)
         if age > SILENT_SEC:
             silent.append({"tag": tag, "age": age,
                            "online": last.get("user_count")})
@@ -326,17 +260,25 @@ def _beat(text: str) -> None:
     不靠 stdout 重定向 —— pythonw 无控制台时 stdout 句柄不可靠，而且 bat 里的
     `start` 是异步的，任务返回 0 并不代表 python 成功。
     """
-    try:
+    with suppress(OSError):
         DATA.mkdir(parents=True, exist_ok=True)
         with open(DATA / "health_probe_beat.log", "a", encoding="utf-8") as f:
             f.write("%s %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), text))
-    except OSError:
-        pass
 
 
 def _coverage_warning(risk):
     return ("[竞品监控][监控受限] %s 持续无法可靠判断直播状态，且近 3 分钟未发现新的人气或互动记录。"
             "可能漏采新开播，请核对这些直播间。" % "、".join(sorted(risk)))
+
+
+def _deliver(state, now, text, key, tags, send=None):
+    try:
+        deliver = notify.send_text if send is None else send
+        delivered = deliver(text, key=key, cooldown=0) is True
+    except Exception:
+        delivered = False
+    state["last_delivery"] = {"status": "sent" if delivered else "failed", "ts": now, "tags": sorted(tags)}
+    return delivered
 
 
 def _handle_probe_incident(tags, state, now, send=None, *, scope_trusted=True):
@@ -397,25 +339,23 @@ def _handle_probe_incident(tags, state, now, send=None, *, scope_trusted=True):
     if removed:
         incident["escalated"] = sorted(escalated)
     escalation = (risk & had_data) - escalated
-    unresolved = affected - (confirmed | covered)
-    incident["unresolved"] = sorted(unresolved)
+    unresolved = sorted(affected - (confirmed | covered))
+    incident["unresolved"] = unresolved
     state["probe_incident"] = incident
 
     if not unresolved:
-        if removed:
+        if removed or not incident["notified"]:
             state.pop("probe_incident")
-            return {"status": "scope_changed", **scope}
-        if not incident["notified"]:
-            state.pop("probe_incident")
-            return {"status": "clear"}
+            return {"status": "scope_changed", **scope} if removed else {"status": "clear"}
         action = "recovery"
     elif risk and (not incident["notified"] or escalation):
         action = "warning"
     else:
-        return {"status": "open", "unresolved": sorted(unresolved), "notified": incident["notified"], **scope}
+        return {"status": "open", "unresolved": unresolved, "notified": incident["notified"], **scope}
 
+    pending = {"status": "delivery_pending", "action": action, "unresolved": unresolved, **scope}
     if now - incident.get("last_failed_at", 0) < ALERT_RETRY_SEC:
-        return {"status": "delivery_pending", "action": action, "unresolved": sorted(unresolved), **scope}
+        return pending
     if action == "recovery":
         message_tags = affected
         live = sorted(tag for tag in affected if tags[tag]["probe"] == "live")
@@ -427,21 +367,14 @@ def _handle_probe_incident(tags, state, now, send=None, *, scope_trusted=True):
     else:
         message_tags = escalation if incident["notified"] else risk
         text = _coverage_warning(message_tags)
-    try:
-        deliver = notify.send_text if send is None else send
-        delivered = deliver(text, key="probe_coverage_" + action, cooldown=0) is True
-    except Exception:
-        delivered = False
-    state["last_delivery"] = {"status": "sent" if delivered else "failed", "ts": now,
-                              "tags": sorted(message_tags)}
-    if not delivered:
+    if not _deliver(state, now, text, "probe_coverage_" + action, message_tags, send):
         incident["last_failed_at"] = now
-        return {"status": "delivery_pending", "action": action, "unresolved": sorted(unresolved), **scope}
+        return pending
     if action == "recovery":
         state.pop("probe_incident")
         return {"status": "resolved", "notified": True, **scope}
     incident.update(notified=True, last_failed_at=0, escalated=sorted(escalated | escalation))
-    return {"status": "open", "notified": True, "unresolved": sorted(unresolved), **scope}
+    return {"status": "open", "notified": True, "unresolved": unresolved, **scope}
 
 
 def preview_probe(roster, now=None, state=None):
@@ -473,13 +406,13 @@ def main(argv=None) -> int:
     # An invalid status row cannot establish a live room or justify a restart.
     silent = [item for item in probe_silent(roster, now) if item["tag"] not in inconclusive]
     recording = [item for item in probe_recording(roster, now) if item["tag"] not in inconclusive]
+    faults = {"stalled": stale, "silent": silent, "recording_faults": recording}
     state = _load_state()
     incident = _handle_probe_incident(diagnostics, state, now, scope_trusted=not fell)
     snapshot = {"schema": 1, "generated_at": now, "tags": diagnostics, "incident": incident,
-                "stalled": [s["tag"] for s in stale], "silent": [s["tag"] for s in silent],
-                "recording_faults": [s["tag"] for s in recording]}
+                **{key: [row["tag"] for row in rows] for key, rows in faults.items()}}
     _save_json(DATA / "health_probe_diagnosis.json", snapshot)
-    if not stale and not silent and not recording:
+    if not any(faults.values()):
         state = {k: v for k, v in state.items() if k in ("probe_incident", "probe_had_data")
                  or (k == "last_delivery" and "probe_incident" in state)}
         _save_state(state)
@@ -528,27 +461,19 @@ def main(argv=None) -> int:
     # ---- 告警（同 tag 30 分钟冷却）----
     last_alerts = state.get("alerted") or {}
     failed_alerts = state.get("alert_failed") or {}
-    items = ([{"tag": s["tag"], "age": s["age"], "kind": "停写"} for s in stale]
-             + [{"tag": s["tag"], "age": s["age"], "kind": "空转"} for s in silent]
-             + recording)
-    fresh = [s for s in items
-             if now - float(last_alerts.get(s["tag"], 0) or 0) >= ALERT_COOLDOWN
-             and now - float(failed_alerts.get(s["tag"], 0) or 0) >= ALERT_RETRY_SEC]
+    fresh = [dict(row, kind=kind) if kind else row
+             for kind, rows in (("停写", stale), ("空转", silent), (None, recording)) for row in rows
+             if now - float(last_alerts.get(row["tag"], 0) or 0) >= ALERT_COOLDOWN
+             and now - float(failed_alerts.get(row["tag"], 0) or 0) >= ALERT_RETRY_SEC]
+    summary = f"停写 {len(stale)} / 空转 {len(silent)} / 录音异常 {len(recording)}"
 
     if fresh:
-        head = []
-        if stale:
-            head.append("采集停写 %d 路" % len(stale))
-        if silent:
-            head.append("直播中但空转 %d 路" % len(silent))
-        if recording:
-            head.append("录音异常 %d 路" % len(recording))
+        groups = (("采集停写", stale), ("直播中但空转", silent), ("录音异常", recording))
+        head = [f"{name} {len(rows)} 路" for name, rows in groups if rows]
         lines = ["[竞品监控][需人工处理] " + "、".join(head) + "（进程外探针发现）", ""]
         for s in fresh:
-            detail = ("录音进程未运行" if s["kind"] == "录音退出" else
-                      _fmt(s["age"]) + ("未见有效音频包（录音格式异常）" if s["kind"] == "录音格式异常" else
-                      "未见有效音频更新" if s["kind"] == "录音停写" else
-                      "没更新" if s["kind"] == "停写" else "无数据（在播）"))
+            kind = s["kind"]
+            detail = "录音进程未运行" if kind == "录音退出" else _fmt(s["age"]) + FAULT_TEXT.get(kind, "无数据（在播）")
             lines.append("- %s：%s" % (s["tag"], detail))
         lines.append("")
         if silent_healed:
@@ -558,11 +483,7 @@ def main(argv=None) -> int:
                                             ("（%s）" % heal_err) if heal_err else ""))
         lines.append("看板 https://weiguoshen.cn:8443 → 主播页")
         tags = sorted({s["tag"] for s in fresh})
-        try:
-            delivered = notify.send_text("\n".join(lines), key="probe_" + ",".join(tags),
-                                         cooldown=0) is True
-        except Exception:
-            delivered = False
+        delivered = _deliver(state, now, "\n".join(lines), "probe_" + ",".join(tags), tags)
         for key in tags:
             if delivered:
                 last_alerts[key] = now
@@ -570,15 +491,13 @@ def main(argv=None) -> int:
             else:
                 failed_alerts[key] = now
         state["alerted"], state["alert_failed"] = last_alerts, failed_alerts
-        state["last_delivery"] = {"status": "sent" if delivered else "failed",
-                                  "ts": now, "tags": tags}
         if delivered:
-            print("[alert] 停写 %d / 空转 %d / 录音异常 %d，已推送" % (len(stale), len(silent), len(recording)))
+            print(f"[alert] {summary}，已推送")
         else:
             print("[warn] 告警未推送；%ds 后允许下次探针重试，不占用成功冷却"
                   % ALERT_RETRY_SEC)
     else:
-        print("[warn] 停写 %d / 空转 %d / 录音异常 %d，等待重试或冷却" % (len(stale), len(silent), len(recording)))
+        print(f"[warn] {summary}，等待重试或冷却")
 
     _save_state(state)
     return 1

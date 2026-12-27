@@ -18,10 +18,10 @@
 from __future__ import annotations
 
 import base64
+from contextlib import suppress
 import hashlib
 import json
 import logging
-import queue
 import threading
 import time
 import urllib.parse
@@ -30,7 +30,7 @@ import zlib
 import requests
 import websocket
 
-from sources.base import SourceAdapter, normalize_record
+from sources.base import SourceAdapter, normalize_record, write_record
 
 # brotli 为可选依赖（protover=3 压缩包需要）；未安装时降级
 try:
@@ -108,14 +108,21 @@ def unpack_packets(data):
     return out
 
 
-def parse_danmaku(body):
-    """解析 DANMU_MSG：info[1]=内容, info[2][1]=昵称, info[0][7]=user_hash"""
+def _event_object(body):
     try:
         obj = json.loads(body.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError):
-        return None
-    if obj.get("cmd") != "DANMU_MSG":
-        return None
+        return None, None
+    return obj.get("cmd") or "", obj
+
+
+def parse_danmaku(body):
+    """解析 DANMU_MSG：info[1]=内容, info[2][1]=昵称, info[0][7]=user_hash"""
+    cmd, obj = _event_object(body)
+    return _danmaku_record(obj) if cmd == "DANMU_MSG" else None
+
+
+def _danmaku_record(obj):
     info = obj.get("info", [])
     try:
         content = info[1] if len(info) > 1 and isinstance(info[1], str) else ""
@@ -149,73 +156,42 @@ def _decode_pb(buf: bytes) -> dict:
     out: dict = {}
     pos = 0
     n = len(buf)
+    def varint():
+        nonlocal pos
+        value = shift = 0
+        while pos < n:
+            byte = buf[pos]
+            pos += 1
+            value |= (byte & 0x7F) << shift
+            if byte < 0x80:
+                return value
+            shift += 7
+        raise ValueError("truncated varint")
+
     while pos < n:
         try:
-            # read tag
-            shift = 0
-            tag = 0
-            while True:
-                if pos >= n:
-                    return out
-                b = buf[pos]
-                pos += 1
-                tag |= (b & 0x7F) << shift
-                if not (b & 0x80):
-                    break
-                shift += 7
-            field = tag >> 3
-            wire = tag & 7
+            tag = varint()
+            field, wire = tag >> 3, tag & 7
             if wire == 0:
-                # varint
-                shift = 0
-                val = 0
-                while True:
-                    if pos >= n:
-                        return out
-                    b = buf[pos]
-                    pos += 1
-                    val |= (b & 0x7F) << shift
-                    if not (b & 0x80):
-                        break
-                    shift += 7
-                out.setdefault(field, []).append((0, val))
+                value = varint()
             elif wire == 2:
-                # length-delimited
-                shift = 0
-                ln = 0
-                while True:
-                    if pos >= n:
-                        return out
-                    b = buf[pos]
-                    pos += 1
-                    ln |= (b & 0x7F) << shift
-                    if not (b & 0x80):
-                        break
-                    shift += 7
-                if ln < 0 or pos + ln > n:
+                length = varint()
+                end = pos + length
+                if end > n:
                     return out
-                seg = buf[pos:pos + ln]
-                pos += ln
-                stored = False
+                segment = buf[pos:end]
+                pos = end
                 try:
-                    s = seg.decode("utf-8")
-                    if s and _looks_like_text(s):
-                        out.setdefault(field, []).append((2, s))
-                        stored = True
+                    text = segment.decode("utf-8")
                 except UnicodeDecodeError:
-                    pass
-                if not stored:
-                    out.setdefault(field, []).append((2, _decode_pb(seg)))
-            elif wire == 1:
-                pos += 8
-                if pos > n:
-                    return out
-            elif wire == 5:
-                pos += 4
-                if pos > n:
-                    return out
+                    text = ""
+                value = text if text and _looks_like_text(text) else _decode_pb(segment)
+            elif wire in (1, 5):
+                pos += 8 if wire == 1 else 4
+                continue
             else:
                 return out
+            out.setdefault(field, []).append((wire, value))
         except Exception:
             return out
     return out
@@ -265,13 +241,11 @@ def parse_event(body):
     内部分发 cmd；产出与 parse_danmaku 同构的 dict（ts/type/user_hash/uname/text），
     交 normalize_record 走与弹幕完全一致的归一化链路。
     """
-    try:
-        obj = json.loads(body.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError):
+    cmd, obj = _event_object(body)
+    if cmd is None:
         return None
-    cmd = obj.get("cmd") or ""
     if cmd == "DANMU_MSG":
-        return parse_danmaku(body)
+        return _danmaku_record(obj)
     if cmd in ("INTERACT_WORD_V2", "INTERACT_WORD"):
         return _parse_enter(obj)
     if cmd in ("SEND_GIFT_V2", "SEND_GIFT"):
@@ -282,6 +256,16 @@ def parse_event(body):
         return None
     logger.debug("[B站] 未识别 cmd=%s，已忽略", cmd)
     return None
+
+
+def _interaction(kind, uid, uname, text, ts=None):
+    return {
+        "ts": int(ts) if ts else int(time.time()),
+        "type": kind,
+        "user_hash": str(uid) if uid else "",
+        "uname": uname or "",
+        "text": text,
+    }
 
 
 def _parse_enter(obj):
@@ -301,13 +285,7 @@ def _parse_enter(obj):
         raw_uname = d.get("uname")
         uname = raw_uname if isinstance(raw_uname, str) else ""
         ts = d.get("timestamp")
-    ts = int(ts) if ts else int(time.time())
-    return {
-        "ts": ts, "type": "enter",
-        "user_hash": str(uid) if uid else "",
-        "uname": uname or "",
-        "text": "进入直播间",
-    }
+    return _interaction("enter", uid, uname, "进入直播间", ts)
 
 
 def _parse_gift(obj):
@@ -352,13 +330,7 @@ def _parse_gift(obj):
         ts = d.get("timestamp")
     num = int(num) if num else 1
     gift_name = gift_name or "礼物"
-    ts = int(ts) if ts else int(time.time())
-    return {
-        "ts": ts, "type": "gift",
-        "user_hash": str(uid) if uid else "",
-        "uname": uname or "",
-        "text": f"赠送 {gift_name} x{num}",
-    }
+    return _interaction("gift", uid, uname, f"赠送 {gift_name} x{num}", ts)
 
 
 def _parse_like(obj):
@@ -369,12 +341,7 @@ def _parse_like(obj):
     if not uname:
         uname = ((d.get("uinfo") or {}).get("base") or {}).get("name")
     text = str(d.get("like_text") or "为主播点赞了")
-    return {
-        "ts": int(time.time()), "type": "like",
-        "user_hash": str(uid) if uid else "",
-        "uname": str(uname) if uname else "",
-        "text": text,
-    }
+    return _interaction("like", uid, str(uname) if uname else "", text)
 
 
 # ============================================================ 采集器
@@ -467,6 +434,8 @@ class BilibiliWebAdapter(SourceAdapter):
 
     def fetch_danmu_info(self):
         self.resolve_room_id()
+        if self._stop.is_set():
+            return
         url = "https://api.live.bilibili.com/xlive/web-room/v1/index/getDanmuInfo"
         resp = requests.get(
             url,
@@ -497,13 +466,8 @@ class BilibiliWebAdapter(SourceAdapter):
                 if rec:
                     # v2.6：归一化（user_hash→user_id）→ 落盘 → 投递下游，双出口
                     record = normalize_record(self.platform, rec, room_id=self.room_id)
-                    self.storage.write(record)
-                    if self.record_queue is not None:
-                        try:
-                            self.record_queue.put_nowait(record)
-                        except queue.Full:
-                            # 弹幕高峰丢旧保新，绝不阻塞采集（与抖音源一致）
-                            pass
+                    # 弹幕高峰丢弃满队列的投递，绝不阻塞采集（与抖音源一致）
+                    write_record(self.storage, self.record_queue, record)
                     self.danmaku_count += 1
                     logger.debug("[弹幕] %s %s: %s",
                                  record.get("uname"), record.get("user_id"),
@@ -540,6 +504,9 @@ class BilibiliWebAdapter(SourceAdapter):
         logger.warning("连接关闭 code=%s（累计断线 %s 次）", code, self.disconnect_count)
 
     def _on_open(self, ws):
+        if self._stop.is_set():
+            ws.close()
+            return
         # 连接成功：退避重置为 1，避免历史抖动推高的退避影响后续断线重连
         self._backoff = 1
         self.last_reconnect_success = time.strftime("%Y-%m-%d %H:%M:%S")
@@ -548,9 +515,7 @@ class BilibiliWebAdapter(SourceAdapter):
                 opcode=websocket.ABNF.OPCODE_BINARY)
 
     def _heartbeat_loop(self, ws):
-        while not self._stop.is_set():
-            if self._stop.wait(self.heartbeat_interval):
-                break
+        while not self._stop.wait(self.heartbeat_interval):
             try:
                 ws.send(pack_heartbeat(), opcode=websocket.ABNF.OPCODE_BINARY)
                 logger.debug("已发送心跳")
@@ -563,38 +528,41 @@ class BilibiliWebAdapter(SourceAdapter):
         # 日志配置由 main.py 统一负责；落盘目录由 JsonlStorage 负责
         logger.info("启动 B站弹幕采集（游客模式）room_id=%s", self.room_id)
 
-        self.buvid = self.fetch_buvid3()
+        if not self._stop.is_set():
+            self.buvid = self.fetch_buvid3()
         try:
             while not self._stop.is_set():
                 try:
                     # 每次重连前重新换取 token（token 会过期，不复用旧值）
                     self.fetch_danmu_info()
+                    if self._stop.is_set():
+                        break
                     host, port = self.hosts[0]
                     url = f"wss://{host}:{port}/sub"
                     logger.info("连接 %s", url)
-                    self._ws = websocket.WebSocketApp(
+                    ws = websocket.WebSocketApp(
                         url,
                         on_open=self._on_open,
                         on_message=self._on_message,
                         on_error=self._on_error,
                         on_close=self._on_close,
                     )
-                    t = threading.Thread(target=self._heartbeat_loop,
-                                         args=(self._ws,), daemon=True)
-                    t.start()
-                    self._ws.run_forever()
-                    # run_forever 返回 = 连接断开
+                    self._ws = ws
+                    if self._stop.is_set():
+                        break
+                    threading.Thread(target=self._heartbeat_loop, args=(ws,), daemon=True).start()
+                    if self._stop.is_set():
+                        break
+                    ws.run_forever()
+                except Exception as e:
+                    logger.error("连接异常: %s，%ss 后重试", type(e).__name__, self._backoff)
+                else:
                     if self._stop.is_set():
                         break
                     logger.info("%ss 后尝试重连（退避）...", self._backoff)
-                    if self._stop.wait(self._backoff):
-                        break
-                    self._backoff = min(self._backoff * 2, MAX_BACKOFF)
-                except Exception as e:
-                    logger.error("连接异常: %s，%ss 后重试", type(e).__name__, self._backoff)
-                    if self._stop.wait(self._backoff):
-                        break
-                    self._backoff = min(self._backoff * 2, MAX_BACKOFF)
+                if self._stop.wait(self._backoff):
+                    break
+                self._backoff = min(self._backoff * 2, MAX_BACKOFF)
         except KeyboardInterrupt:
             logger.info("收到 Ctrl+C，正在退出...")
         finally:
@@ -613,8 +581,6 @@ class BilibiliWebAdapter(SourceAdapter):
         """优雅退出：置停止位并关闭 WebSocket（幂等）。"""
         self._stop.set()
         if self._ws is not None:
-            try:
+            with suppress(Exception):
                 self._ws.close()
-            except Exception:
-                pass
             self._ws = None

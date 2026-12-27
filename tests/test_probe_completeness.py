@@ -54,7 +54,7 @@ def test_incomplete_live_response_does_not_mark_offline_or_refill_quota(tmp_path
     assert quota.state["bytes_used"] == 100
 
 
-def test_pull_loop_keeps_stream_on_incomplete_live_status(monkeypatch):
+def test_pull_loop_keeps_stream_on_incomplete_live_status(tmp_path, monkeypatch):
     quit_flag = [False]
     calls = []
     class Response:
@@ -68,8 +68,7 @@ def test_pull_loop_keeps_stream_on_incomplete_live_status(monkeypatch):
         def get(self, *_args, **_kwargs):
             calls.append("get")
             return Response()
-    class Writer:
-        seg_seconds, quota_bytes = 60, 1000
+    class Writer(recorder.FlvSegWriter):
         def feed(self, _chunk):
             quit_flag[0] = True
     monkeypatch.setattr(recorder, "pick_stream_url", lambda *_args: ("synthetic-url", "ld"))
@@ -78,7 +77,8 @@ def test_pull_loop_keeps_stream_on_incomplete_live_status(monkeypatch):
     monkeypatch.setattr(recorder, "now", lambda: 100.0)
     monkeypatch.setattr(recorder, "url_expire_ts", lambda *_args: 100000.0)
     monkeypatch.setattr(recorder, "capture_stream", lambda *_args: pytest.fail("unexpected recapture"))
-    result = recorder.pull_loop("synthetic", "synthetic-room", Writer(), lambda *_args: None,
+    writer = Writer(tmp_path / "recording", quota_bytes=1000)
+    result = recorder.pull_loop("synthetic", "synthetic-room", writer, lambda *_args: None,
                                 30, 30, 0, "synthetic-node", {}, quit_flag)
     assert result == "signal" and calls == ["get"]
 

@@ -5,7 +5,7 @@ signature. Management code runs outside the product runtime.
 """
 from __future__ import annotations
 
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 import ctypes
 from ctypes import wintypes
 import hashlib
@@ -26,6 +26,8 @@ COMPONENTS = {'product', 'manager', 'entry', 'bootstrap', 'guide'}
 VERSION_B1 = '0.1.0-local.11B1'
 VERSION_B2 = '0.1.0-local.11B2'
 UPGRADE_MANAGER = {'manager/code/customer_upgrade.py', 'manager/code/customer_upgrade_gate.py'}
+OWNER_KEYS = {'schema','kind','install_id','target','target_identity','version','channel',
+              'bundle_manifest_sha256','manager_cache','manager_manifest_sha256'}
 HEX = re.compile(r'[0-9a-f]{64}\Z')
 DOCTOR_TEMPLATE = 'app/baseline/installation-layout.example.json'
 DOCTOR_KEY_FILES = frozenset({
@@ -50,6 +52,13 @@ class BundleError(ValueError):
 def require(value, code):
     if not value:
         raise BundleError(code)
+
+
+def valid_uuid(value):
+    try:
+        return isinstance(value, str) and str(uuid.UUID(value)) == value
+    except ValueError:
+        return False
 
 
 def relative(value):
@@ -130,20 +139,29 @@ def _final_path(kernel, handle):
     return _absolute(value[4:], allow_volume_root=True)
 
 
-@contextmanager
-def _guard_file_record(path):
-    no_link(path)
+def file_api():
     kernel = ctypes.WinDLL('kernel32', use_last_error=True)
     kernel.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
         ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
     kernel.CreateFileW.restype = wintypes.HANDLE
     kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    return kernel
+
+
+@contextmanager
+def _guard_file_record(path, *, directory=False):
+    no_link(path, directory)
+    if directory:
+        require(os.name == 'nt', 'windows_required')
+    kernel = file_api()
     kernel.GetFileInformationByHandleEx.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
-    handle = kernel.CreateFileW(str(path), 0x80, 1 | 2, None, 3, 0x00200000, None)
+    access = 0x81 if directory else 0x80
+    flags = 0x00200000 | (0x02000000 if directory else 0)
+    handle = kernel.CreateFileW(str(path), access, 1 | 2, None, 3, flags, None)
     if handle == ctypes.c_void_p(-1).value:
-        raise BundleError('install_physical_path_unconfirmed')
+        raise BundleError('install_directory_unconfirmed' if directory else 'install_physical_path_unconfirmed')
     try:
-        no_link(path)
+        no_link(path, directory)
         buffer = ctypes.create_string_buffer(24)
         require(kernel.GetFileInformationByHandleEx(handle, 18, buffer, 24), 'install_identity_unconfirmed')
         raw = buffer.raw
@@ -206,31 +224,11 @@ def absent(path):
 @contextmanager
 def guard_directory(path, *, _record=None):
     """Pin a local directory against rename/delete; never follow a reparse point."""
-    path = Path(path)
-    no_link(path, True)
-    require(os.name == 'nt', 'windows_required')
-    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
-    kernel.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
-        ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
-    kernel.CreateFileW.restype = wintypes.HANDLE
-    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
-    kernel.GetFileInformationByHandleEx.argtypes = [wintypes.HANDLE, ctypes.c_int,
-        ctypes.c_void_p, wintypes.DWORD]
-    handle = kernel.CreateFileW(str(path), 1 | 0x80, 1 | 2, None, 3, 0x02000000 | 0x00200000, None)
-    if handle == ctypes.c_void_p(-1).value:
-        raise BundleError('install_directory_unconfirmed')
-    try:
-        no_link(path, True)
-        buffer = ctypes.create_string_buffer(24)
-        if not kernel.GetFileInformationByHandleEx(handle, 18, buffer, 24):
-            raise BundleError('install_identity_unconfirmed')
-        raw = buffer.raw
-        identity = {'volume_serial': f'{int.from_bytes(raw[:8], "little"):016x}', 'file_id': raw[8:24].hex()}
+    with _guard_file_record(Path(path), directory=True) as record:
         if _record is not None:
-            _record['final_path'] = lambda: _final_path(kernel, handle)
-        yield identity
-    finally:
-        kernel.CloseHandle(handle)
+            _record['final_path'] = record['final_path']
+        volume, identifier = record['identity']
+        yield {'volume_serial': volume, 'file_id': identifier}
 
 
 @contextmanager
@@ -247,11 +245,7 @@ def guard_path(path):
 def exclusive_new(path):
     """Keep an exclusively shared CREATE_NEW lock file open for this invocation."""
     import msvcrt
-    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
-    kernel.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
-        ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
-    kernel.CreateFileW.restype = wintypes.HANDLE
-    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel = file_api()
     handle = kernel.CreateFileW(str(path), 0x80000000 | 0x40000000, 0, None, 1, 0x80, None)
     if handle == ctypes.c_void_p(-1).value:
         raise BundleError('install_lock_unconfirmed')
@@ -416,21 +410,58 @@ def scan_tree(root, *, skip=()):
     return files, directories
 
 
+def stream_file(path, before, row=None, *, open_output=nullcontext, sync=False):
+    """Hash one pinned input, optionally copying it to a new file or ZIP member."""
+    digest, count = hashlib.sha256(), 0
+    limit = before.st_size if row is None else row['bytes']
+    with Path(path).open('rb') as incoming, open_output() as outgoing:
+        require(signature(os.fstat(incoming.fileno())) == signature(before), 'bundle_input_changed')
+        while chunk := incoming.read(BLOCK):
+            count += len(chunk)
+            require(count <= limit, 'bundle_input_changed')
+            if outgoing is not None:
+                outgoing.write(chunk)
+            digest.update(chunk)
+        require(signature(os.fstat(incoming.fileno())) == signature(before), 'bundle_input_changed')
+        if sync:
+            outgoing.flush()
+            os.fsync(outgoing.fileno())
+    unchanged = signature(no_link(path)) == signature(before)
+    if row is None:
+        require(unchanged, 'bundle_input_changed')
+    else:
+        require(unchanged and count == limit and digest.hexdigest() == row['sha256'], 'bundle_integrity_mismatch')
+    return {'bytes': count, 'sha256': digest.hexdigest()}
+
+
 def check_file(path, row, *, deep):
     with guard_path(Path(path).parent):
         info = no_link(path)
         require(info.st_size == row['bytes'], 'bundle_integrity_mismatch')
         if deep:
-            digest, count = hashlib.sha256(), 0
-            with Path(path).open('rb') as stream:
-                require(signature(os.fstat(stream.fileno())) == signature(info), 'bundle_input_changed')
-                while chunk := stream.read(BLOCK):
-                    count += len(chunk)
-                    require(count <= row['bytes'], 'bundle_input_changed')
-                    digest.update(chunk)
-                require(signature(os.fstat(stream.fileno())) == signature(info), 'bundle_input_changed')
-            require(signature(no_link(path)) == signature(info) and count == row['bytes']
-                and digest.hexdigest() == row['sha256'], 'bundle_integrity_mismatch')
+            stream_file(path, info, row)
+
+
+def check_tree(root, files, directories, error, *, deep, extra=(), skip=(), mutable=()):
+    """Count mutable files in the inventory, but verify their choices separately."""
+    seen, folders = scan_tree(root, skip=skip)
+    require(seen == files.keys() | set(extra) and folders == directories, error)
+    for name, row in files.items():
+        if name not in mutable:
+            check_file(root/name, row, deep=deep)
+
+
+def verified_json(raw, row, error='bundle_integrity_mismatch'):
+    require(len(raw) == row['bytes'] and hashlib.sha256(raw).hexdigest() == row['sha256'], error)
+    return parse(raw)
+
+
+def fixed_descriptor(descriptor):
+    return {key:value for key,value in descriptor.items() if key not in {'ports','browser'}}
+
+
+def manager_directories(directories):
+    return {name for name in directories if name == 'manager' or name.startswith('manager/')}
 
 
 def load_manifest(path, expected_sha256=None):
@@ -448,10 +479,7 @@ def verify_bundle(bundle, manifest_sha256, *, deep=True):
     bundle = absolute(bundle)
     with guard_path(bundle):
         value, raw, digest, files, directories = load_manifest(bundle / 'bundle.manifest.json', manifest_sha256)
-        actual_files, actual_dirs = scan_tree(bundle)
-        require(actual_files == set(files) | {'bundle.manifest.json'} and actual_dirs == directories, 'bundle_unlisted_path')
-        for name, row in files.items():
-            check_file(bundle / name, row, deep=deep)
+        check_tree(bundle, files, directories, 'bundle_unlisted_path', deep=deep, extra={'bundle.manifest.json'})
         require(read_bytes(bundle / 'manager/python/python314._pth') == b'python314.zip\n.\n../code\n', 'bundle_manager_python_invalid')
         require(not any(name.casefold().endswith(('/sitecustomize.py', '/usercustomize.py'))
             or '/site-packages/' in name.casefold() for name in files if name.startswith('manager/')), 'bundle_manager_python_invalid')
@@ -517,22 +545,23 @@ def initial_install_fact(target, owner, identity):
     return intent, legacy_cache
 
 
+def cache_owner(owner):
+    return {'schema':1, 'kind':'customer_manager_cache_owner', 'install_id':owner['install_id'],
+            'target':owner['target'], 'target_identity':owner['target_identity'],
+            'bundle_manifest_sha256':owner['manager_manifest_sha256']}
+
+
 def manager_inventory(cache, owner, *, deep):
     digest = owner['manager_manifest_sha256']
     with guard_path(cache):
-        expected_owner = {'schema':1,'kind':'customer_manager_cache_owner','install_id':owner['install_id'],
-            'target':owner['target'],'target_identity':owner['target_identity'],'bundle_manifest_sha256':digest}
+        expected_owner = cache_owner(owner)
         cached = read_json(cache/'cache-owner.json', 65536)
         require(isinstance(cached, dict) and type(cached.get('schema')) is int and cached == expected_owner,
             'installation_cache_invalid')
         manifest, raw, _, files, directories = load_manifest(cache/'bundle.manifest.json', digest)
         manager_files = {name:row for name,row in files.items() if row['component'] == 'manager'}
-        manager_dirs = {name for name in directories if name == 'manager' or name.startswith('manager/')}
-        seen_files, seen_dirs = scan_tree(cache)
-        require(seen_files == set(manager_files) | {'cache-owner.json','bundle.manifest.json'}
-            and seen_dirs == manager_dirs, 'installation_cache_invalid')
-        for name, row in manager_files.items():
-            check_file(cache/name, row, deep=deep)
+        check_tree(cache, manager_files, manager_directories(directories), 'installation_cache_invalid',
+                   deep=deep, extra={'cache-owner.json','bundle.manifest.json'})
     return manifest, raw, files, directories, manager_files
 
 
@@ -568,9 +597,7 @@ def _inspect_install(target, deep=False, *, doctor_quick=False):
     try:
         with guard_path(target) as identity:
             owner = read_json(target/'owner.json', 65536)
-            expected = {'schema','kind','install_id','target','target_identity','version','channel',
-                'bundle_manifest_sha256','manager_cache','manager_manifest_sha256'}
-            require(isinstance(owner, dict) and set(owner) == expected and type(owner.get('schema')) is int and owner['schema'] == 1
+            require(isinstance(owner, dict) and set(owner) == OWNER_KEYS and type(owner.get('schema')) is int and owner['schema'] == 1
                 and owner.get('kind') == 'customer_installation_owner', 'installation_owner_invalid')
             require(isinstance(owner['install_id'], str) and str(uuid.UUID(owner['install_id'])) == owner['install_id']
                 and same(absolute(owner['target']), target)
@@ -598,14 +625,9 @@ def _inspect_install(target, deep=False, *, doctor_quick=False):
                     'installation_completion_unconfirmed')
             else:
                 require(manager_raw == raw, 'installation_cache_invalid')
-            expected_files, expected_dirs = {}, set()
-            for name, row in files.items():
-                if row['component'] == 'product':
-                    expected_files[name.removeprefix('payload/')] = row
+            expected_files = {name.removeprefix('payload/'): row for name, row in files.items() if row['component'] == 'product'}
             expected_files.update({name:row for name,row in manager_rows.items() if row['component'] in {'entry','guide'}})
-            for name in directories:
-                if name.startswith('payload/'):
-                    expected_dirs.add(name.removeprefix('payload/'))
+            expected_dirs = {name.removeprefix('payload/') for name in directories if name.startswith('payload/')}
             expected_dirs.update(name for name in manager_dirs if name == 'entry' or name.startswith('entry/'))
             if doctor_quick:
                 missing = DOCTOR_KEY_FILES - expected_files.keys()
@@ -617,12 +639,8 @@ def _inspect_install(target, deep=False, *, doctor_quick=False):
                     except FileNotFoundError as exc:
                         raise _doctor_component_missing(name) from exc
             else:
-                seen_files, seen_dirs = scan_tree(target, skip=('state','.gate'))
-                require(seen_files == set(expected_files) | {'owner.json','installed.manifest.json'}
-                    and seen_dirs == expected_dirs, 'installation_unlisted_path')
-                for name, row in expected_files.items():
-                    if name != 'installation.json':
-                        check_file(target/name, row, deep=deep)
+                check_tree(target, expected_files, expected_dirs, 'installation_unlisted_path', deep=deep,
+                           skip=('state','.gate'), extra={'owner.json','installed.manifest.json'}, mutable={'installation.json'})
             descriptor = read_json(target/'installation.json', 65536)
             if doctor_quick:
                 # This immutable template authorizes mutable descriptor choices.
@@ -631,14 +649,10 @@ def _inspect_install(target, deep=False, *, doctor_quick=False):
                     template = read_bytes(target/DOCTOR_TEMPLATE, 65536)
                 except FileNotFoundError as exc:
                     raise _doctor_component_missing(DOCTOR_TEMPLATE) from exc
-                template_row = expected_files[DOCTOR_TEMPLATE]
-                require(len(template) == template_row['bytes']
-                    and hashlib.sha256(template).hexdigest() == template_row['sha256'], 'bundle_integrity_mismatch')
-                original = parse(template)
+                original = verified_json(template, expected_files[DOCTOR_TEMPLATE])
             else:
                 original = read_json(target/DOCTOR_TEMPLATE, 65536)
-            require({k:v for k,v in descriptor.items() if k not in {'ports','browser'}} ==
-                {k:v for k,v in original.items() if k not in {'ports','browser'}}, 'installation_descriptor_invalid')
+            require(fixed_descriptor(descriptor) == fixed_descriptor(original), 'installation_descriptor_invalid')
             layout = descriptor_layout(target, descriptor, owner)
             # Existing mutable roots are required, but their customer contents are not enumerated.
             no_link(layout['state'], True)

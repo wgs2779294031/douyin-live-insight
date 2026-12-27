@@ -31,11 +31,8 @@ onUnmounted(() => window.removeEventListener('resize', syncNarrow))
 const pxHeight = computed(() => (narrow.value ? Math.max(props.height, 150) : props.height))
 
 const bounds = computed(() => {
-  const all = []
-  for (const s of props.series) for (const p of (s.points || [])) all.push(p)
-  if (!all.length) return null
   let t0 = Infinity, t1 = -Infinity, v0 = Infinity, v1 = -Infinity
-  for (const [t, v] of all) {
+  for (const s of props.series) for (const [t, v] of (s.points || [])) {
     if (typeof t !== 'number' || typeof v !== 'number') continue
     if (t < t0) t0 = t
     if (t > t1) t1 = t
@@ -54,10 +51,10 @@ function pathOf(points) {
   if (!b) return ''
   const X = (t) => ((t - b.t0) / (b.t1 - b.t0)) * W
   const Y = (v) => H - ((v - b.v0) / (b.v1 - b.v0)) * H
-  const pts = (points || []).filter((p) => typeof p[0] === 'number' && typeof p[1] === 'number')
   let d = ''
   let prev = null
-  for (const p of pts) {
+  for (const p of (points || [])) {
+    if (typeof p[0] !== 'number' || typeof p[1] !== 'number') continue
     // 断档超过 gap 秒（场次切换/开播前）就断开，不画斜线连过去
     const cmd = (prev === null || p[0] - prev > props.gap) ? 'M' : 'L'
     d += cmd + X(p[0]).toFixed(1) + ',' + Y(p[1]).toFixed(1)
@@ -66,17 +63,12 @@ function pathOf(points) {
   return d
 }
 
-const paths = computed(() =>
-  props.series.map((s) => ({
-    name: s.name,
-    color: s.color || '#4c8dff',
-    d: pathOf(s.points),
-    last: (s.points || []).filter((p) => typeof p[1] === 'number').slice(-1)[0] || null
-  }))
-)
-
 const latest = computed(() => {
-  for (const p of paths.value) if (p.last) return p.last[1]
+  for (const { points } of props.series) {
+    for (let i = (points?.length || 0) - 1; i >= 0; i--) {
+      if (typeof points[i][1] === 'number') return points[i][1]
+    }
+  }
   return null
 })
 const spans = computed(() => {
@@ -112,15 +104,13 @@ const yTicks = computed(() => {
       preserveAspectRatio="none"
       :style="{ height: pxHeight + 'px', width: '100%' }"
     >
-      <line class="grid-line" x1="0" :y1="H * 0.25" :x2="W" :y2="H * 0.25" />
-      <line class="grid-line" x1="0" :y1="H * 0.5" :x2="W" :y2="H * 0.5" />
-      <line class="grid-line" x1="0" :y1="H * 0.75" :x2="W" :y2="H * 0.75" />
+      <line v-for="i in 3" :key="i" class="grid-line" x1="0" :y1="H * i / 4" :x2="W" :y2="H * i / 4" />
       <path
-        v-for="p in paths"
+        v-for="p in series"
         :key="'l' + p.name"
         class="line"
-        :d="p.d"
-        :stroke="p.color"
+        :d="pathOf(p.points)"
+        :stroke="p.color || '#4c8dff'"
         vector-effect="non-scaling-stroke"
       />
     </svg>

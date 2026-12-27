@@ -4,6 +4,7 @@ import http.client
 import json
 import os
 from pathlib import Path
+import queue
 import socket
 import subprocess
 import sys
@@ -39,6 +40,13 @@ def make_context(tmp_path, ports=None):
         roster=str(roster), dist=str(dist), python=sys.executable, port=port, cdp_port=cdp_port))
     app.atomic_json(app.runtime_dir(context) / "context.json", context)
     return context
+
+
+def role_only_manager(context, **kwargs):
+    """Reserve the injected spawn for toy roles, keeping real ASR drain checks."""
+    manager = app.RoleManager(context, **kwargs)
+    manager.asr._start = lambda: None
+    return manager
 
 
 def wait_for(predicate, seconds=12):
@@ -87,7 +95,7 @@ def test_empty_roster_and_no_key_do_not_create_watch_or_paid_work(tmp_path):
     context = make_context(tmp_path)
     before = Path(context["config"]).read_bytes()
     config, roster = app.check_configuration(context)
-    manager = app.RoleManager(context, command_builder=lambda *_: pytest.fail("empty roster cannot launch"))
+    manager = role_only_manager(context, command_builder=lambda *_: pytest.fail("empty roster cannot launch"))
     manager.tick(roster)
     assert manager.snapshot()["roles"] == {} and manager.snapshot()["manual_writers"] == 0
     assert Path(context["config"]).read_bytes() == before
@@ -179,7 +187,7 @@ def test_spawn_exceptions_back_off_and_fuse_until_explicit_recover(tmp_path):
     def denied(*args, **kwargs):
         calls.append(True)
         raise OSError("synthetic launch failure")
-    manager = app.RoleManager(context, spawn=denied, now=lambda: clock[0], command_builder=lambda *_: ["toy"])
+    manager = role_only_manager(context, spawn=denied, now=lambda: clock[0], command_builder=lambda *_: ["toy"])
     roster = {"anchors": [{"tag": "synthetic", "enabled": True, "watch": True}]}
     for index in range(20):
         manager.tick(roster)
@@ -200,14 +208,14 @@ def test_individual_user_stop_survives_reconcile_recover_and_app_restart(tmp_pat
     def denied(*args, **kwargs):
         calls.append(True)
         raise OSError("synthetic failure")
-    manager = app.RoleManager(context, spawn=denied, command_builder=lambda *_: ["toy"])
+    manager = role_only_manager(context, spawn=denied, command_builder=lambda *_: ["toy"])
     manager.stop_role("watch", "synthetic")
     entry = {"tag": "synthetic", "enabled": True, "watch": True}
     roster = {"anchors": [entry]}
     manager.tick(roster)
     manager.recover()
     manager.tick(roster)
-    restarted = app.RoleManager(context, spawn=denied, command_builder=lambda *_: ["toy"])
+    restarted = role_only_manager(context, spawn=denied, command_builder=lambda *_: ["toy"])
     restarted.tick(roster)
     assert calls == [] and restarted.suppressed == {"watch:synthetic"}
     restarted.start_role("watch", entry)  # Only an explicit start releases that stop.
@@ -458,7 +466,7 @@ def test_unacknowledged_owned_start_times_out_and_keeps_stopping_truth(tmp_path)
                 self.closed = True
             return self.closed
     owned = Pending()
-    manager = app.RoleManager(context, spawn=lambda *args, **kwargs: owned, now=lambda: clock[0],
+    manager = role_only_manager(context, spawn=lambda *args, **kwargs: owned, now=lambda: clock[0],
         command_builder=lambda *_: ["toy"])
     roster = {"anchors": [{"tag": "synthetic", "enabled": True, "watch": True}]}
     manager.tick(roster)
@@ -481,7 +489,18 @@ def test_crashed_supervisor_recovers_without_touching_unknown_work(tmp_path):
     progress = data / "asr-progress-synthetic.json"
     progress.write_text('{"done":["synthetic-fragment"]}', encoding="utf-8")
     preserved = {path: path.read_bytes() for path in (pending, ledger, progress, Path(context["config"]), Path(context["roster"]))}
-    command = [sys.executable, "-B", str(ROOT / "scripts/local_app.py"), "run"]
+    # Crash before ASR reserves a Job. The real restart must drain normally.
+    # Same-boot loss of an ASR Job handle is covered in test_asr_start_recovery.
+    first_supervisor = """
+import sys
+from unittest.mock import patch
+sys.path.insert(0, sys.argv.pop(1))
+import local_app
+from local_asr import AsrLane
+with patch.object(AsrLane, "_start", return_value=None):
+    raise SystemExit(local_app.main())
+"""
+    command = [sys.executable, "-B", "-c", first_supervisor, str(ROOT / "scripts"), "run"]
     for name in ("root", "data", "config", "roster", "dist", "python", "port", "cdp_port"):
         command += ["--" + name.replace("_", "-"), str(context[name])]
     owned = app.OwnedProcess.start(command, env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1"),
@@ -490,6 +509,7 @@ def test_crashed_supervisor_recovers_without_touching_unknown_work(tmp_path):
     try:
         old = wait_for(lambda: (value if (value := app.status(context)).get("board_ready") and value.get("ok") else None))
         assert owned.worker_identity(old["owner"]) is not None
+        assert old["asr"]["state"] == "not_started" and old["asr"]["resource_held"] is False
         assert owned.close(force=True)
         wait_for(lambda: app.process_fact(old["owner"]) == "dead")
         for _ in range(4):
@@ -601,6 +621,69 @@ def test_customer_cleanup_keeps_files_open_until_inflight_ai_finishes(sandbox, m
         release.set()
 
 
+@pytest.mark.parametrize("sink", ["analyzer", "feishu"])
+@pytest.mark.parametrize("late", [False, True], ids=["full", "producer_busy"])
+def test_customer_cleanup_drains_in_order_even_under_backpressure(sandbox, monkeypatch, tmp_path, sink, late):
+    runtime, _, _ = sandbox.runtime()
+    monkeypatch.setenv("DY_CUSTOMER_CONTEXT", str(tmp_path / "synthetic.json"))
+    busy, release = threading.Event(), threading.Event()
+    inbox = queue.Queue(maxsize=2 if late else 1)
+    seen, closed = [], []
+    runtime.storage = SimpleNamespace(close=lambda: closed.append(list(seen)))
+
+    def produce_tail():
+        busy.set()
+        release.wait(5)
+        inbox.put_nowait("tail")
+
+    def consume():
+        while True:
+            item = inbox.get()
+            if item is None:
+                return
+            seen.append(item)
+            busy.set()
+            release.wait(5)
+
+    consumer = threading.Thread(target=consume, daemon=True)
+    producer = threading.Thread(target=produce_tail, daemon=True) if late else None
+    if sink == "analyzer":
+        runtime._adapter_thread = producer
+        runtime.record_queue, runtime._analyzer_thread = inbox, consumer
+    else:
+        runtime._analyzer_thread = producer
+        runtime._feishu_queue, runtime._feishu_thread = inbox, consumer
+    waiter = threading.Thread(target=runtime.wait_customer_cleanup, daemon=True)
+    consumer.start()
+    try:
+        if late:
+            producer.start()
+        else:
+            inbox.put_nowait("first")
+        assert busy.wait(2)
+        if not late:
+            inbox.put_nowait("tail")
+        runtime.stop(join_timeout=.01)
+        assert not closed and consumer.is_alive()
+        release.set()
+        waiter.start()
+        waiter.join(3)
+        assert not waiter.is_alive() and not consumer.is_alive()
+        runtime.stop()
+        runtime.wait_customer_cleanup()
+        assert seen == (["tail"] if late else ["first", "tail"])
+        assert closed == [seen] and inbox.empty()
+    finally:
+        release.set()
+        if producer:
+            producer.join(1)
+        if consumer.is_alive():
+            inbox.put(None, timeout=1)
+            consumer.join(1)
+        if waiter.ident is not None:
+            waiter.join(1)
+
+
 def test_unknown_parent_stop_identity_is_strict_for_ai_only(tmp_path, monkeypatch):
     import scripts.backfill_tasks as tasks
     from local_context import customer_stop_requested
@@ -614,6 +697,22 @@ def test_unknown_parent_stop_identity_is_strict_for_ai_only(tmp_path, monkeypatc
     assert not customer_stop_requested(context, identity, allow_parent=True)
     with pytest.raises(ValueError):
         customer_stop_requested(context, identity, allow_parent=True, strict=True)
+
+
+def test_oversized_clock_is_not_a_valid_owner_or_stop_request(tmp_path, monkeypatch):
+    from local_context import customer_stop_requested
+    from scripts.backfill_tasks import _valid_identity
+    context = make_context(tmp_path)
+    marker = app.runtime_dir(context) / "owner-stop.json"
+    owner = dict(state="alive", pid=777, created=10 ** 400)
+    app.atomic_json(marker, dict(owner, schema=1, action="stop", instance_id=context["instance_id"]))
+    monkeypatch.setenv("DY_CUSTOMER_STOP", str(marker))
+    identity = dict(owner, created=1.5)
+    assert not customer_stop_requested(context, identity)
+    with pytest.raises(ValueError):
+        customer_stop_requested(context, identity, strict=True)
+    assert not _valid_identity(owner)
+    assert _valid_identity(identity) and _valid_identity(None)
 
 
 def test_direct_start_never_promotes_unknown_job_from_cached_running(tmp_path):

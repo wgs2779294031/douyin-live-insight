@@ -34,12 +34,14 @@ def cache_lane(*, asr_age=14.0, stats_age=14.0, disk_age=59.0, dynamic=False):
     lane.manager = SimpleNamespace(now=now, stopping=False)
     lane.wall_time = wall
     lane.state, lane.stop_requested = "running", False
+    lane._configured_limit = 0
     lane._storage_lock = threading.Lock()
     lane._storage_generation = "b" * 24
     lane._storage_invalid_through = {"stats": 0, "disk": 0}
     lane._cache = {
         "state": "running", "resource_held": True, "verified": True, "stale": False, "no_progress": False,
         "snapshot_at": at, "sequence": 4, "generation": "b" * 24,
+        "parallel": {},
         "counts": {"pending": None, "projection_pending": 2, "retryable": 0, "blocked": 0, "complete": 1},
         "scan": {"partial": True, "limited": False, "checked": 3, "last_complete_at": None},
         "current": {}, "error": "", "next_condition": "periodic_scan", "next_retry_at": None,

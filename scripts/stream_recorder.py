@@ -39,14 +39,13 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import suppress
 import json
-import math
 import os
 import shutil
 import signal
 import subprocess
 import sys
-import tempfile
 import urllib.parse
 import urllib.request
 import time
@@ -60,13 +59,15 @@ if str(ROOT) not in sys.path:
 from scripts.local_installation import bootstrap_entry, installed_layout
 bootstrap_entry()
 
-from watch_anchor_live import classify_env_failure, is_confirmed_offline
-from file_lock import FileLock, file_lock
+from watch_anchor_live import classify_env_failure, is_confirmed_offline, resolve_node as _resolve_node
+from file_lock import FileLock, atomic_json, file_lock
+from scripts.process_info import pid_alive, process_create_time as _process_created_at
+from scripts.record_io import finite
+from scripts.watch_records import recent_rows
 from scripts import audio_segments
 from scripts.local_context import (activate_customer_environment, browser_owner_valid, customer_stop_requested,
     load_customer_context, publish_role_ready, validate_role_tag)
 
-ROOT = Path(__file__).resolve().parents[1]
 CUSTOMER = load_customer_context()
 activate_customer_environment(CUSTOMER)
 DATA = Path(CUSTOMER["data"]) if CUSTOMER else ROOT / "data"
@@ -99,30 +100,8 @@ _NODE_FALLBACKS = []
 
 
 def resolve_node() -> str:
-    """定位 node：WATCH_NODE → 本机遗留位置 → PATH（shutil.which）→ 裸名兜底。
-
-    ★ 2026-11-01 审计 P0：原来在候选列表里直接写
-      ``os.popen("where node").read().strip().splitlines()[0]``。列表元素是**先全部
-      求值再赋值**的，所以 `where node` 一旦没有输出（PATH 里没有 node / nvm 未激活 /
-      PATH 被 launcher 截断），`splitlines()[0]` 直接 IndexError，`resolve_node()`
-      整个炸在录制启动路径上 —— 一台没配 node 的机器连「找不到 node」都报不出来。
-      改用 shutil.which：无输出就是 None，天然可判空，也不再拉一个 cmd 子进程。
-    """
-    installed = installed_layout()
-    if installed is not None:
-        selected = installed["node"]
-        if not selected.is_file():
-            raise RuntimeError("客户安装缺少固定的 Node.js")
-        return str(selected)
-    # ★ 逐个按顺序探测，**不要**把 which 写进列表字面量：列表元素先全部求值，
-    #   那样即使 WATCH_NODE 已经命中也会白探一次 PATH（原 bug 的同款形态）。
-    for c in (os.environ.get("WATCH_NODE"), *([] if CUSTOMER else _NODE_FALLBACKS)):
-        if c and Path(c).exists():
-            return c
-    which_node = shutil.which("node")
-    if which_node and Path(which_node).exists():
-        return which_node
-    return "node"
+    # A configured executable must short-circuit PATH lookup, including on machines without Node.
+    return _resolve_node(fallbacks=() if CUSTOMER else _NODE_FALLBACKS)
 
 
 class Log:
@@ -132,67 +111,21 @@ class Log:
 
     def __call__(self, msg: str) -> None:
         line = "[%s] %s" % (datetime.now().strftime("%Y-%m-%d %H:%M:%S"), msg)
-        try:
+        with suppress(Exception):
             with open(self.path, "a", encoding="utf-8") as f:
                 f.write(line + "\n")
-        except Exception:
-            pass
-        try:
+        with suppress(Exception):
             print(line, flush=True)
-        except Exception:
-            pass
-
-
-def pid_alive(pid: int) -> bool:
-    """⚠️ 绝不能用 os.kill(pid, 0) 判活：Windows 上 os.kill 对 0 号信号会直接
-    TerminateProcess，把正在跑的实例杀掉（本项目踩过）。"""
-    if pid <= 0:
-        return False
-    if os.name != "nt":
-        try:
-            os.kill(pid, 0)
-            return True
-        except Exception:
-            return False
-    import ctypes
-    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-    STILL_ACTIVE = 259
-    k32 = ctypes.windll.kernel32
-    h = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
-    if not h:
-        return False
-    try:
-        code = ctypes.c_ulong()
-        if not k32.GetExitCodeProcess(h, ctypes.byref(code)):
-            return False
-        return code.value == STILL_ACTIVE
-    finally:
-        k32.CloseHandle(h)
 
 
 # ------------------------------------------------------------------ 开播状态
 def read_watch_state(tag: str) -> Optional[Dict[str, Any]]:
     """读 data/watch_<tag>.jsonl 最后一行（watch_anchor_live.py 每轮一行）。"""
     p = DATA / ("watch_%s.jsonl" % tag)
-    if not p.exists():
-        return None
     try:
-        with open(p, "rb") as f:
-            f.seek(0, os.SEEK_END)
-            size = f.tell()
-            f.seek(max(0, size - 8192))
-            tail = f.read().decode("utf-8", "replace").strip().splitlines()
-        for line in reversed(tail):
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                return json.loads(line)
-            except Exception:
-                continue
+        return next(recent_rows(p, 8192, skip_errors=Exception), None)
     except Exception:
         return None
-    return None
 
 
 class SessionQuota:
@@ -211,19 +144,7 @@ class SessionQuota:
 
     def _save(self):
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        name = None
-        try:
-            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", delete=False,
-                                             dir=self.path.parent, prefix=self.path.name + ".",
-                                             suffix=".tmp") as fh:
-                name = fh.name
-                json.dump(self.state, fh, ensure_ascii=False)
-                fh.flush()
-                os.fsync(fh.fileno())
-            os.replace(name, self.path)
-        finally:
-            if name and os.path.exists(name):
-                os.unlink(name)
+        atomic_json(self.path, self.state)
 
     def observe(self, st: dict) -> bool:
         if classify_env_failure(st) is not None:
@@ -264,42 +185,39 @@ class SessionQuota:
 
 
 # ------------------------------------------------------------------ 抓流地址
+def _pages():
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:%d/json/list" % CDP_PORT, timeout=3) as response:
+            targets = json.loads(response.read().decode("utf-8", "replace"))
+    except Exception:
+        return ()
+    return (tab for tab in targets if tab.get("type") == "page")
+
+
+def _page_ids() -> set:
+    return {tab.get("id") for tab in _pages()}
+
+
+def _close_pages_if(matches) -> int:
+    if CUSTOMER:
+        return 0  # A URL match is never evidence that we own a customer's tab.
+    closed = 0
+    for tab in _pages():
+        if matches(tab):
+            with suppress(Exception):
+                url = "http://127.0.0.1:%d/json/close/%s" % (CDP_PORT, tab.get("id"))
+                urllib.request.urlopen(urllib.request.Request(url, method="PUT"), timeout=3).read()
+                closed += 1
+    return closed
+
+
 def _close_tab_for(web_rid: str) -> None:
     """关掉这个直播间残留的标签页（2026-10-27）。
 
     capture_stream.mjs 带 --close-tab 会自己关，但超时被 kill 时走不到那一步；
     这里按 url 兜底扫一遍，避免一个没关掉的 tab 永久占着一个 renderer 进程。
     """
-    if CUSTOMER:
-        return  # URL guesses do not establish ownership of a customer's tab.
-    try:
-        with urllib.request.urlopen(
-                "http://127.0.0.1:%d/json/list" % CDP_PORT, timeout=3) as r:
-            targets = json.loads(r.read().decode("utf-8", "replace"))
-    except Exception:
-        return
-    for t in targets:
-        if t.get("type") != "page":
-            continue
-        if str(web_rid) not in (t.get("url") or ""):
-            continue
-        try:
-            req = urllib.request.Request(
-                "http://127.0.0.1:%d/json/close/%s" % (CDP_PORT, t.get("id")),
-                method="PUT")
-            urllib.request.urlopen(req, timeout=3).read()
-        except Exception:
-            pass
-
-
-def _page_ids() -> set:
-    try:
-        with urllib.request.urlopen(
-                "http://127.0.0.1:%d/json/list" % CDP_PORT, timeout=3) as r:
-            ts = json.loads(r.read().decode("utf-8", "replace"))
-    except Exception:
-        return set()
-    return {t.get("id") for t in ts if t.get("type") == "page"}
+    _close_pages_if(lambda tab: str(web_rid) in (tab.get("url") or ""))
 
 
 def _close_orphan_pages(before: set) -> int:
@@ -307,33 +225,16 @@ def _close_orphan_pages(before: set) -> int:
 
     `_close_tab_for` 按 web_rid 匹配，可直播间一结束/被风控，reload 会把页面
     跳到 www.douyin.com/jingxuan —— 那时 URL 里已经没有 web_rid，扫不到。
-    所以再做一次「前后快照 diff」：本次新冒出来、URL 又不是直播间的页面，
-    一定是这次抓流留下的孤儿，关掉绝不会碰到别的路正在用的 tab。
+    非客户模式才允许用前后快照清理从直播页跳到普通抖音页的新增标签。
     """
     if CUSTOMER or not before:
         return 0
-    try:
-        with urllib.request.urlopen(
-                "http://127.0.0.1:%d/json/list" % CDP_PORT, timeout=3) as r:
-            ts = json.loads(r.read().decode("utf-8", "replace"))
-    except Exception:
-        return 0
-    killed = 0
-    for t in ts:
-        if t.get("type") != "page" or t.get("id") in before:
-            continue
-        u = t.get("url") or ""
-        if "douyin.com" not in u or "live.douyin.com" in u:
-            continue          # 只清理「跳到普通抖音页」的那种残留
-        try:
-            req = urllib.request.Request(
-                "http://127.0.0.1:%d/json/close/%s" % (CDP_PORT, t.get("id")),
-                method="PUT")
-            urllib.request.urlopen(req, timeout=3).read()
-            killed += 1
-        except Exception:
-            pass
-    return killed
+
+    def orphan(tab):
+        url = tab.get("url") or ""
+        return tab.get("id") not in before and "douyin.com" in url and "live.douyin.com" not in url
+
+    return _close_pages_if(orphan)
 
 
 def capture_stream(web_rid: str, out_json: Path, node: str, wait_ms: int = 20000) -> Optional[Dict[str, Any]]:
@@ -382,10 +283,8 @@ def _capture_stream_inner(web_rid: str, out_json: Path, node: str,
 def _windows_curl_ca_path(path: str) -> bytes:
     # The bundled PEM's relative path omits the Unicode part of the install root.
     # Curl opens narrow paths with the Windows ANSI code page, even in Python UTF-8 mode.
-    try:
+    with suppress(ValueError):  # Preserve a configured CA on a different drive.
         path = os.path.relpath(path)
-    except ValueError:
-        pass  # Preserve a configured CA on a different drive.
     encoded = path.encode("mbcs")
     if encoded.decode("mbcs") != path:
         raise UnicodeError("CA path is not representable in the Windows ANSI code page")
@@ -411,15 +310,11 @@ def build_session(cap: Dict[str, Any]):
         s.curl_options.update({CurlOpt.CAINFO: ca_path, CurlOpt.PROXY_CAINFO: ca_path})
     jar = {c["name"]: c["value"] for c in cap.get("cookies", []) if c.get("name")}
     for k, v in jar.items():
-        try:
+        with suppress(Exception):
             s.cookies.set(k, v, domain=".douyin.com")
-        except Exception:
-            pass
     if jar.get("ttwid"):
-        try:
+        with suppress(Exception):
             s.cookies.set("ttwid", jar["ttwid"], domain=".douyincdn.com")
-        except Exception:
-            pass
     # Direct media requests must use real addresses, rather than a proxy's
     # fake-IP DNS answers that cannot be reached through the normal route.
     from stream_network import wrap_session
@@ -520,19 +415,10 @@ class RecordingProgress:
             state["phase"] = phase
         state["updated_at"] = stamp
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = None
         try:
-            fd, tmp = tempfile.mkstemp(prefix=self.path.name + ".", suffix=".tmp", dir=self.path.parent)
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                json.dump(state, fh, ensure_ascii=False)
-                fh.flush()
-                os.fsync(fh.fileno())
-            os.replace(tmp, self.path)
+            atomic_json(self.path, state)
         except OSError as exc:
             raise ProgressWriteError("recording_progress_write_failed") from exc
-        finally:
-            if tmp and os.path.exists(tmp):
-                os.unlink(tmp)
         self.state, self._saved_at = state, stamp
 
 
@@ -549,8 +435,7 @@ def stop_requested(tag: str, process_created_at: Optional[float]) -> bool:
         created = request.get("process_created_at")
         return (request.get("schema") == 1 and request.get("action") == "stop"
                 and type(request.get("pid")) is int and request["pid"] == os.getpid()
-                and type(created) in (int, float) and math.isfinite(created)
-                and abs(created - process_created_at) < 0.000001)
+                and finite(created) and abs(created - process_created_at) < 0.000001)
     except (OSError, ValueError, TypeError, AttributeError):
         return False
 
@@ -731,18 +616,11 @@ class FlvSegWriter:
     def _valid_metadata(data: bytes) -> bool:
         # Only the bounded metadata event is initialization, not arbitrary script
         # payloads accidentally found inside a damaged byte stream.
-        def amf_string(offset):
-            if len(data) < offset + 3 or data[offset] != 2:
-                return None, offset
-            length = int.from_bytes(data[offset + 1:offset + 3], "big")
-            end = offset + 3 + length
-            if not 1 <= length <= 128 or end > len(data):
-                return None, offset
-            return data[offset + 3:end], end
-        name, end = amf_string(0)
-        if name == b"@setDataFrame":
-            name, end = amf_string(end)
-        return name == b"onMetaData"
+        # Include each AMF0 string marker and its exact big-endian length.
+        wrapper = b"\x02\x00\x0d@setDataFrame"
+        event = b"\x02\x00\x0aonMetaData"
+        offset = len(wrapper) if data[:len(wrapper)] == wrapper else 0
+        return data[offset:offset + len(event)] == event
 
     @staticmethod
     def _valid_aac_config(config: bytes) -> bool:
@@ -789,10 +667,7 @@ class FlvSegWriter:
                 self._invalid("invalid_first_previous_size")
             del self.buf[:hdr_len + 4]
             self.header_seen = True
-        while True:
-            if len(self.buf) < 11:
-                self._publish()
-                return
+        while len(self.buf) >= 11:
             ttype = self.buf[0]
             if ttype not in (TAG_AUDIO, TAG_VIDEO, TAG_SCRIPT):
                 self._invalid("invalid_tag_type")
@@ -804,25 +679,26 @@ class FlvSegWriter:
             tagms = int.from_bytes(self.buf[4:7], "big") | (self.buf[7] << 24)
             total = 11 + size + 4
             if len(self.buf) < total:
-                self._publish()
-                return
+                break
             if int.from_bytes(self.buf[total - 4:total], "big") != 11 + size:
                 self._invalid("invalid_previous_tag_size")
-            raw = bytes(self.buf[:total])
-            data = raw[11:11 + size]
+            # Drop video only after validation, without copying its payload.
+            raw = bytes(self.buf[:total]) if ttype != TAG_VIDEO or self.keep_video else b""
+            data = raw[11:-4]
             del self.buf[:total]
             is_audio = False
             if ttype == TAG_AUDIO:
                 if len(data) < 3 or data[0] >> 4 != 10 or data[1] not in (0, 1):
                     self._invalid("invalid_aac_tag")
                 if data[1] == 0:
-                    if not self._valid_aac_config(data[2:]):
+                    config = data[2:]
+                    if not self._valid_aac_config(config):
                         self._invalid("invalid_aac_config")
-                    if data[2:] == self._aac_config:
+                    if config == self._aac_config:
                         # No need to append identical initialization, even when
                         # timestamps differ. Rotation replays the cached one once.
                         continue
-                    if self._aac_config is not None and data[2:] != self._aac_config:
+                    if self._aac_config is not None:
                         # A configuration change starts a new independently decodable
                         # segment; never replay the obsolete sequence header into it.
                         self._close_seg()
@@ -832,7 +708,7 @@ class FlvSegWriter:
                     if self._aac_config is None:
                         self._invalid("aac_config_missing")
                     is_audio = True
-            if ttype != TAG_VIDEO or self.keep_video:
+            if raw:
                 # 先决定是否换片（换片会重放 init_tags），再登记 init tag —— 顺序不能反，
                 # 否则首片会把本条 tag 既当 init 重放一遍、又被写一遍（重复 28 字节）。
                 if self._need_rotate():
@@ -851,6 +727,7 @@ class FlvSegWriter:
                     self._publish(phase="recording")
             if self.total_bytes >= self.quota_bytes:
                 raise QuotaExceeded()
+        self._publish()
 
     def close(self) -> None:
         self.end_connection("stopped")
@@ -886,20 +763,7 @@ def write_meta(out_dir: Path, session_meta: Dict[str, Any]) -> None:
         merged["segments"] = sorted(segs.values(), key=lambda x: x.get("file", ""))
         merged["sessions"] = sessions
         merged["total_mb_all"] = round(sum(float(s.get("bytes", 0)) for s in segs.values()) / 1048576, 2)
-        tmp = None
-        try:
-            fd, tmp = tempfile.mkstemp(prefix="meta.json.", suffix=".tmp", dir=out_dir)
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                json.dump(merged, fh, ensure_ascii=False, indent=1)
-                fh.flush()
-                os.fsync(fh.fileno())
-            os.replace(tmp, mp)
-        finally:
-            if tmp is not None:
-                try:
-                    os.unlink(tmp)
-                except FileNotFoundError:
-                    pass
+        atomic_json(mp, merged, indent=1)
 
 
 def spawn_transcribe(tag: str, day: str, log: Log) -> None:
@@ -934,18 +798,12 @@ def spawn_transcribe(tag: str, day: str, log: Log) -> None:
         env = os.environ.copy()
         env["PYTHONIOENCODING"] = "utf-8"
         env["PYTHONUTF8"] = "1"
-        if CUSTOMER:
-            env.pop("DY_CUSTOMER_STOP", None)
-            env.pop("DY_CUSTOMER_ROLE_NONCE", None)
         proc = subprocess.Popen(
-            [CUSTOMER["python"] if CUSTOMER else sys.executable, str(script), "--tag", tag, "--date", day],
+            [sys.executable, str(script), "--tag", tag, "--date", day],
             cwd=str(ROOT), stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
             creationflags=NO_WINDOW, env=env,
         )
         out.close()  # Popen owns its copied handle; the recorder need not retain it.
-        if CUSTOMER:
-            _TRANSCRIBE_CHILDREN[:] = [child for child in _TRANSCRIBE_CHILDREN if child.poll() is None]
-            _TRANSCRIBE_CHILDREN.append(proc)
         lock.write_text(str(proc.pid), encoding="utf-8")
         log("📝 已触发转写 pid=%d → data/speech_%s_%s.jsonl（日志 data/transcribe_%s.log）"
             % (proc.pid, tag, day, tag))
@@ -1030,9 +888,6 @@ def _pull_loop_impl(tag: str, web_rid: str, writer: FlvSegWriter, log: Log,
     def should_stop() -> bool:
         return quit_flag[0] or bool(writer.stop_check and writer.stop_check())
 
-    def wait(seconds) -> bool:
-        return interruptible_wait(seconds, should_stop)
-
     def recapture() -> bool:
         """重抓 URL+cookie；成功则就地更新 url/session。"""
         nonlocal url, session, last_cap
@@ -1046,17 +901,32 @@ def _pull_loop_impl(tag: str, web_rid: str, writer: FlvSegWriter, log: Log,
         last_cap = now()
         return True
 
-    def still_live() -> bool:
-        """连续失败时先问一句：人是不是已经下播了？
+    def offline_due():
+        nonlocal last_state_check
+        if now() - last_state_check > 30:
+            last_state_check = now()
+            st = read_watch_state(tag)
+            if st is not None and is_confirmed_offline(st):
+                log("📴 下播（watch jsonl is_live=false，%s）" % st.get("time"))
+                return True
+        return False
 
-        实测（2026-10-19 研途）：主播一关播，CDN 立刻回 404，三次失败就把进程判死退出；
-        但此时根本不是故障，而是正常下播。不区分的话每播完一场就要靠外部拉起，
-        中间的空档等于没守（当天框框就是这么丢了 11 分钟）。
-        """
-        st = read_watch_state(tag)
-        if st is None:
-            return True          # 读不到状态 → 保守当作还播着
-        return not is_confirmed_offline(st)
+    def retry_failure(reason, offline_message):
+        # CDN errors immediately after a broadcast ends are normal. Missing
+        # watch data, however, must not silently confirm an offline state.
+        nonlocal fail_streak
+        fail_streak += 1
+        if fail_streak >= 3:
+            st = read_watch_state(tag)
+            if st is not None and is_confirmed_offline(st):
+                log("📴 %s → 按正常下播收尾" % offline_message)
+                return "offline"
+            return reason
+        delay = 5 if reason == "error" else 3
+        if interruptible_wait(delay * fail_streak, should_stop):
+            return "signal"
+        recapture()
+        return None
 
     def need_refresh() -> bool:
         """该不该重抓签名。
@@ -1081,12 +951,8 @@ def _pull_loop_impl(tag: str, web_rid: str, writer: FlvSegWriter, log: Log,
             return "signal"
         if max_minutes and (now() - started) / 60 >= max_minutes:
             return "max_minutes"
-        if now() - last_state_check > 30:
-            last_state_check = now()
-            st = read_watch_state(tag)
-            if st is not None and is_confirmed_offline(st):
-                log("📴 下播（watch jsonl is_live=false，%s）" % st.get("time"))
-                return "offline"
+        if offline_due():
+            return "offline"
         if need_refresh():
             log("🔄 签名将到期，重抓 URL+cookie")
             log("🔄 已换新 URL" if recapture() else "⚠️ 重抓失败，沿用旧 URL 继续")
@@ -1099,33 +965,19 @@ def _pull_loop_impl(tag: str, web_rid: str, writer: FlvSegWriter, log: Log,
         except Exception as error:
             elapsed_ms = round((time.monotonic() - request_started) * 1000)
             writer.end_connection("error")
-            fail_streak += 1
             log("❌ 连接失败(%d/3) %s elapsed_ms=%d" %
-                (fail_streak, _request_error_details(error), elapsed_ms))
-            if fail_streak >= 3:
-                if not still_live():
-                    log("📴 连续失败但已下播 → 按正常下播收尾")
-                    return "offline"
-                return "error"
-            if wait(5 * fail_streak):
-                return "signal"
-            recapture()
+                (fail_streak + 1, _request_error_details(error), elapsed_ms))
+            if reason := retry_failure("error", "连续失败但已下播"):
+                return reason
             continue
         if r.status_code != 200:
             elapsed_ms = round((time.monotonic() - request_started) * 1000)
             status = _http_status(r.status_code)
             r.close()
             writer.end_connection("error")
-            fail_streak += 1
-            log("❌ HTTP %s(%d/3)，重抓地址 elapsed_ms=%d" % (status, fail_streak, elapsed_ms))
-            if fail_streak >= 3:
-                if not still_live():
-                    log("📴 CDN 回 %s 且已下播 → 按正常下播收尾" % status)
-                    return "offline"
-                return "error"
-            if wait(5 * fail_streak):
-                return "signal"
-            recapture()
+            log("❌ HTTP %s(%d/3)，重抓地址 elapsed_ms=%d" % (status, fail_streak + 1, elapsed_ms))
+            if reason := retry_failure("error", "CDN 回 %s 且已下播" % status):
+                return reason
             continue
         got = 0
         refresh_due = False
@@ -1154,12 +1006,8 @@ def _pull_loop_impl(tag: str, web_rid: str, writer: FlvSegWriter, log: Log,
                 if need_refresh():
                     refresh_due = True
                     break
-                if now() - last_state_check > 30:
-                    last_state_check = now()
-                    st = read_watch_state(tag)
-                    if st is not None and is_confirmed_offline(st):
-                        log("📴 下播（watch jsonl is_live=false，%s）" % st.get("time"))
-                        return "offline"
+                if offline_due():
+                    return "offline"
         except QuotaExceeded:
             return "quota"
         except Exception as error:
@@ -1168,65 +1016,24 @@ def _pull_loop_impl(tag: str, web_rid: str, writer: FlvSegWriter, log: Log,
             writer.end_connection("error")
             log("⚠️ 拉流中断（本轮收 %.1f MB）：%s elapsed_ms=%d" %
                 (got / 1048576, _request_error_details(error, r.status_code), elapsed_ms))
-            fail_streak += 1
-            if fail_streak >= 3:
-                if not still_live():
-                    log("📴 反复中断且已下播 → 按正常下播收尾")
-                    return "offline"
-                return "stalled"
-            if wait(3 * fail_streak):
-                return "signal"
-            recapture()
+            if reason := retry_failure("stalled", "反复中断且已下播"):
+                return reason
             continue
         finally:
             writer.end_connection(connection_phase)
-            try:
+            with suppress(Exception):
                 r.close()
-            except Exception:
-                pass
         if refresh_due:
             log("🔄 到期换签名（流内触发，本轮收 %.1f MB）" % (got / 1048576))
             log("🔄 已换新 URL" if recapture() else "⚠️ 重抓失败，沿用旧 URL 继续")
             continue
         # 正常结束（服务端关流，通常是换清晰度/换 CDN）
         log("⚠️ 流被服务端结束（本轮收 %.1f MB），重抓" % (got / 1048576))
-        fail_streak += 1
-        if fail_streak >= 3:
-            if not still_live():
-                log("📴 服务端反复关流且已下播 → 按正常下播收尾")
-                return "offline"
-            return "stalled"
-        if wait(3 * fail_streak):
-            return "signal"
-        recapture()
+        if reason := retry_failure("stalled", "服务端反复关流且已下播"):
+            return reason
 
 
 # ------------------------------------------------------------------ 主流程
-def _process_created_at(pid: int) -> Optional[float]:
-    """Read process creation time, returning unknown on unsupported/denied access."""
-    if os.name != "nt":
-        return None
-    import ctypes
-    from ctypes import wintypes
-    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-    kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-    kernel.OpenProcess.restype = wintypes.HANDLE
-    kernel.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(ctypes.c_ulonglong)] * 4
-    kernel.GetProcessTimes.restype = wintypes.BOOL
-    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
-    kernel.CloseHandle.restype = wintypes.BOOL
-    handle = kernel.OpenProcess(0x1000, False, pid)
-    if not handle:
-        return None
-    try:
-        times = [ctypes.c_ulonglong(0) for _ in range(4)]
-        if not kernel.GetProcessTimes(handle, *(ctypes.byref(value) for value in times)):
-            return None
-        return times[0].value / 1e7 - 11644473600.0
-    finally:
-        kernel.CloseHandle(handle)
-
-
 def pid_owns_file(pid: int, pid_path: Path, skew: float = 5.0,
                   max_gap: float = 300.0, *, require_identity: bool = False) -> bool:
     """pid 活着**且**它确实是当初写这个 pidfile 的进程（防 PID 复用）。
@@ -1340,10 +1147,8 @@ def _record_main() -> int:
         quit_flag[0] = True
         log("收到信号 %s，准备收尾" % signum)
     for s in (signal.SIGINT, signal.SIGTERM):
-        try:
+        with suppress(Exception):
             signal.signal(s, _sig)
-        except Exception:
-            pass
 
     try:
         record_progress.publish(phase="starting", force=True)
@@ -1466,11 +1271,9 @@ def _record_main() -> int:
             record_progress.publish(phase="stopped", force=True)
         except OSError:
             log("⚠️ 无法写入录音停止进度")
-        try:
+        with suppress(Exception):
             if pid_path.exists() and pid_path.read_text().strip() == str(os.getpid()):
                 pid_path.unlink()
-        except Exception:
-            pass
         log("=== 录流器退出 pid=%d ===" % os.getpid())
     return 0
 

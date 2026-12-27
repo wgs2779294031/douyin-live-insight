@@ -1,4 +1,5 @@
 """Generated files only: accepted intents and exact generation succession."""
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -44,6 +45,29 @@ def ready(day, text="generation-A"):
     results.rebuild_projection(*day)
     assert results.validate_success(*day, name)["cleanup_eligible"]
     return name, outcome
+
+
+def test_incomplete_projection_write_preserves_previous_text(day, monkeypatch):
+    name, _ = ready(day)
+    speech, receipt, pending = results.projection_paths(*day)
+    before = speech.read_bytes(), receipt.read_bytes()
+    original = os.fdopen
+
+    @contextmanager
+    def short_write(*args, **kwargs):
+        # Only the speech stream is short. Receipt and recovery writes stay intact.
+        patch.setattr(os, "fdopen", original)
+        with original(*args, **kwargs) as stream:
+            yield SimpleNamespace(write=lambda raw: stream.write(raw[:-1]),
+                                  flush=stream.flush, fileno=stream.fileno)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fdopen", short_write)
+        with pytest.raises(results.ResultError, match="^projection_unverified$"):
+            results.rebuild_projection(*day)
+    assert (speech.read_bytes(), receipt.read_bytes()) == before
+    assert not pending.exists() and not list(day[0].rglob("*.tmp"))
+    assert results.validate_success(*day, name)["projection_ready"]
 
 
 def failed(_path):
@@ -204,6 +228,25 @@ def test_old_pair_cannot_overwrite_a_new_generation_published_before_receipt_com
     assert (speech.read_bytes(), receipt.read_bytes(), pending.read_bytes()) == published
     assert not results.validate_success(*day, name)["cleanup_eligible"]
     assert not list(day[1].rglob("*.tmp"))
+
+
+def test_retry_remembers_both_published_generations_only_for_its_source(day):
+    first, original = ready(day)
+    other = closed(day)
+    assert process(day, other, "unrelated")["state"] == "completed"
+    results.rebuild_projection(*day)
+    speech, receipt, pending = results.projection_paths(*day)
+    older = receipt.read_bytes()
+    newer = process(day, first, "generation-B", force=True)
+    results.rebuild_projection(*day)
+    # Model the interval between replacing the speech file and its receipt.
+    pending.write_bytes(receipt.read_bytes())
+    receipt.write_bytes(older)
+    attempt = results.begin_attempt(*day, first)
+    assert attempt["supersedes"] == sorted(
+        [{"generation": row["generation"], "result_sha256": row["result_sha256"]}
+         for row in (original, newer)], key=lambda row: row["generation"])
+    assert [json.loads(row)["text"] for row in speech.read_bytes().splitlines()] == ["generation-B", "unrelated"]
 
 
 def test_attempt_authorization_must_match_its_committed_result(day):
