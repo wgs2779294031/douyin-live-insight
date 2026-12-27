@@ -172,7 +172,7 @@
     {
       "path": "baseline/release-scope.json",
       "bytes": 16535,
-      "sha256": "24254568ba7cec10419208888dd812072537bbde03f30114907f96d450bbe208",
+      "sha256": "7023baeeed3e1c5066f00782178d4bf26076a3c61087434a82f00e6bb7cb3a4a",
       "origin": "public_document_or_packaging_or_regenerated_manifest"
     },
     {
@@ -672,8 +672,8 @@
     },
     {
       "path": "packaging/guide.template.html",
-      "bytes": 25164,
-      "sha256": "db5d450e97e6359626d61d936c88278388a50d6f4dfa3fe979de64534b08ebbc",
+      "bytes": 25299,
+      "sha256": "055a77140a16aa678cba42f6a2bd7b15685ef608b7b9534b35784ca32d144c36",
       "origin": "public_document_or_packaging_or_regenerated_manifest"
     },
     {
