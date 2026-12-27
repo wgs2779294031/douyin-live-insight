@@ -353,18 +353,26 @@ def transcribe_dir(model, d: Path, ffmpeg: Optional[str], force: bool, model_nam
                                        ffmpeg=fallback, temp_dir=lambda: d)
 
     with durable.writer(DATA):
-        completed, failed = 0, []
+        completed, failed, repairs = 0, [], []
         for item in _directory_status(d):
             name = item["name"]
+            if not force and item["audio_cleaned"] and item["state"] == "projection_pending":
+                # Only the directory projection needs repair. Recheck the cleanup proof afterwards.
+                repairs.append(name)
+                continue
             result = durable.process_segment(DATA, d, name, recognize, model_name, force=force)
             completed += bool(result.get("completed_now"))
-            if result.get("state") not in ("completed", "reused"):
+            if result.get("state") not in durable.ACCEPTED_STATES:
                 failed.append(name)
                 log("  ✗ %s: %s" % (name, result.get("reason", result.get("state", "unknown"))))
         try:
             projection = durable.rebuild_projection(DATA, d)
             if not projection.get("projection_ready"):
                 failed.append("projection:" + projection.get("reason", "unconfirmed"))
+            else:
+                for name in repairs:
+                    if not durable.cleaned_history(durable.validate_success(DATA, d, name)):
+                        failed.append(name)
         except (OSError, ValueError) as error:
             failed.append("projection:" + str(error))
         if failed:
@@ -377,7 +385,7 @@ def _print_status(item, directory=None):
     """The read-only commands share one public row and one completion rule."""
     row = {key: value for key, value in item.items() if key != "closed"}
     print(json.dumps(row if directory is None else dict(directory=directory, **row), ensure_ascii=False))
-    return bool(item.get("result_committed") and item.get("projection_ready") and item.get("current_result"))
+    return item["history_usable"] is True
 
 
 def verify_speech(tag: Optional[str], date: Optional[str]) -> int:

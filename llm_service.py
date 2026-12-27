@@ -41,7 +41,7 @@ from typing import Any, Callable, Dict, List, Optional, Union
 from file_lock import file_lock
 from storage import JsonlStorage
 from llm_client import (LLMClient, LLMRouter, MetricsCallback, application_control,
-                        canonical_llm_source, provider_settings,
+                        canonical_llm_source, control_block_reason, provider_settings, request_permitted,
                         source_secret_set, validate_llm_metadata, remember_llm_secrets)
 
 logger = logging.getLogger("llm")
@@ -1110,6 +1110,23 @@ class _WorkerProfile:
                            "（可能是口头禅过于特殊导致 LLM 难以命中，建议运营调整人设卡）", self.zero_hits)
 
 
+def close_llm_resources(metrics, router, writers=None):
+    """Attempt all closes before reporting a worker or backfill result."""
+    success = True
+    for label, resource in [*(writers or {}).items(), ("metrics", metrics), ("router", router)]:
+        if resource is None:
+            continue
+        try:
+            close = getattr(resource, "close", None)
+            if (label == "router" or writers is None) and not callable(close):
+                continue  # Trusted legacy in-memory router and backfill compatibility.
+            close()
+        except Exception:
+            logger.error("LLM worker 资源清理失败（%s）", label)
+            success = False
+    return success
+
+
 def run_llm_worker(q: "queue.Queue", cfg: LLMConfig,
                    output_dir: str = "data",
                    products: Optional[List[Dict[str, Any]]] = None,
@@ -1157,17 +1174,10 @@ def run_llm_worker(q: "queue.Queue", cfg: LLMConfig,
         return application_control(source_path, output_dir, tag=room_tag, automatic=True)
 
     def control_current():
-        if stop_event is not None and stop_event.is_set():
-            return False
         if not source_path:
-            return True  # Trusted in-memory callers retain their static contract.
-        try:
-            if request_guard is None or request_guard() is not True:
-                return False
-        except Exception:
-            return False
-        control = automatic_control()
-        return control["allowed"] and control["epoch"] == control_epoch
+            return request_permitted(stop_event, None)  # Trusted in-memory callers retain their static contract.
+        return (request_permitted(stop_event, request_guard, require_true=True)
+                and not control_block_reason(automatic_control(), control_epoch))
 
     if source_path and control_epoch is None:
         control_epoch = automatic_control()["epoch"]
@@ -1213,24 +1223,9 @@ def run_llm_worker(q: "queue.Queue", cfg: LLMConfig,
                              control_epoch=control_epoch, stop_event=stop_event,
                              control_data_dir=output_dir, request_guard=request_guard)
 
-    def close_resources(writers):
-        success = True
-        for label, resource in [*writers.items(), ("metrics", metrics_writer), ("router", router)]:
-            if resource is None:
-                continue
-            try:
-                close = getattr(resource, "close", None)
-                if label == "router" and not callable(close):
-                    continue  # Trusted legacy in-memory router compatibility.
-                close()
-            except Exception:
-                logger.error("LLM worker 资源清理失败（%s）", label)
-                success = False
-        return success
-
     if router is None or not router.is_available:
         logger.error("LLM worker 启动失败：无可用 provider（请检查 config.json 的 llm.providers 是否填了 api_key）")
-        close_resources({})
+        close_llm_resources(metrics_writer, router, {})
         notify("error", final=True)
         return
 
@@ -1267,9 +1262,8 @@ def run_llm_worker(q: "queue.Queue", cfg: LLMConfig,
     )
 
     def handle_snapshot(snapshot: Dict[str, Any]) -> None:
-        nonlocal last_snapshot, last_portrait, metric_data_date
+        nonlocal last_snapshot, last_portrait
         last_snapshot = snapshot
-        metric_data_date = source_date(snapshot)
         cw = snapshot.get("cold_window") or {}
         # 先更新快照并处理冷场续播，画像的空窗熔断不能阻断救场。
         handle_event(cw, repeat=True)
@@ -1302,7 +1296,7 @@ def run_llm_worker(q: "queue.Queue", cfg: LLMConfig,
 
         续播向模型提供同形的 cold_start，落盘记为 cold_continue，避免复盘重复计算冷场场次。
         """
-        nonlocal last_coldline_ts, metrics_pending, metric_data_date
+        nonlocal last_coldline_ts, metrics_pending
         if not cfg.coldline_enabled:
             return
         interval = cfg.coldline_repeat_seconds if repeat else cfg.coldline_min_interval_seconds
@@ -1324,7 +1318,6 @@ def run_llm_worker(q: "queue.Queue", cfg: LLMConfig,
             event = {"event": "cold_start", "ts": int(now), "count": count,
                      "threshold": float(event.get("threshold_enter") or 0)}
         event_name = "cold_continue" if repeat else "cold_start"
-        metric_data_date = source_date(event) or source_date(last_snapshot)
         # 计数仅附加到本次冷场的记录；异常时也不能串到下一次调用。
         pending = metrics_pending = []
         counts = {}
@@ -1373,13 +1366,19 @@ def run_llm_worker(q: "queue.Queue", cfg: LLMConfig,
             try:
                 kind = item.get("kind")
                 if kind in handlers:
-                    handlers[kind](item.get(kind) or {})
+                    # 同一输入派生的续词、画像、推荐共享素材日。合成冷场事件的处理时间
+                    # 不改变归属，SDK 发送时刻和预算日期仍由客户端及账本独立记录。
+                    payload = item.get(kind) or {}
+                    metric_data_date = source_date(payload)
+                    if kind == "event" and metric_data_date is None:
+                        metric_data_date = source_date(last_snapshot)
+                    handlers[kind](payload)
                 else:
                     logger.warning("LLM 队列收到未知消息类型，已丢弃: %s", kind)
             except Exception as e:
                 logger.warning("处理 LLM 消息异常，已跳过: %s", e)
     finally:
-        cleanup_failed = not close_resources(writers)
+        cleanup_failed = not close_llm_resources(metrics_writer, router, writers)
         notification_ok = False
         try:
             notification_ok = notify("error" if cleanup_failed else "stopped", final=True)

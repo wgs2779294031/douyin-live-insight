@@ -18,11 +18,11 @@ from pathlib import Path
 
 if __package__:
     from .process_info import pid_alive, process_create_time
-    from .record_io import observed_by as _valid_progress_time
+    from .record_io import aac_fields, flv_offset, flv_tag, has_schema, observed_by as _valid_progress_time
     from .watch_records import decode_rows, is_confirmed_offline, read_object, recent_rows, tail_window
 else:
     from process_info import pid_alive, process_create_time
-    from record_io import observed_by as _valid_progress_time
+    from record_io import aac_fields, flv_offset, flv_tag, has_schema, observed_by as _valid_progress_time
     from watch_records import decode_rows, is_confirmed_offline, read_object, recent_rows, tail_window
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -201,8 +201,7 @@ def _record_audio_progress(tag, instance, watch, stamp):
             return None
         progress = json.loads(raw)
         created = process_create_time(instance["pid"])
-        if (progress.get("schema") != 1 or progress.get("pid") != instance["pid"]
-                or created is None
+        if (progress.get("pid") != instance["pid"] or created is None
                 or not _valid_progress_time(progress.get("process_created_at"), stamp)
                 or abs(progress["process_created_at"] - created) > 0.001
                 or not _valid_progress_time(progress.get("updated_at"), stamp)
@@ -218,11 +217,11 @@ def _record_audio_progress(tag, instance, watch, stamp):
             return None
         initializing = (progress.get("phase") == "starting" and not progress.get("web_rid")
                         and not progress.get("session_id") and last_audio is None and packets == 0)
-        if not initializing and (
-                str(progress.get("web_rid") or "") != str(watch.get("web_rid") or "")
-                or (session_id and str(progress.get("session_id") or "") != session_id)):
-            # This is an identified worker for another scope, not an old recorder
-            # without receipts. Its newly-created files cannot prove this live room.
+        same_room = (str(progress.get("web_rid") or "") == str(watch.get("web_rid") or "")
+                     and (not session_id or str(progress.get("session_id") or "") == session_id))
+        # A receipt tied to this process rules out legacy fallback. Its schema,
+        # PID type and room must all be trustworthy before accepting fresh files.
+        if not has_schema(progress) or type(progress["pid"]) is not int or not (initializing or same_room):
             return {"last_audio": None, "created": created, "invalid_audio": False,
                     "scope_mismatch": True}
         return {"last_audio": last_audio, "created": created,
@@ -241,12 +240,7 @@ def _flv_has_recent_aac(path):
     try:
         with path.open("rb", buffering=0) as fh:
             size = os.fstat(fh.fileno()).st_size
-            header = fh.read(9)
-            if len(header) != 9 or header[:4] != b"FLV\x01" or header[4] & ~5:
-                return False
-            offset = int.from_bytes(header[5:9], "big")
-            if not 9 <= offset <= 4096:
-                return False
+            offset = flv_offset(fh.read(9))
             fh.seek(offset)
             if fh.read(4) != b"\0\0\0\0":
                 return False
@@ -255,10 +249,7 @@ def _flv_has_recent_aac(path):
             def tag_at(position):
                 """正反扫描共用边界和 AAC 封包校验。只读标签头、短前缀和尾部长度。"""
                 fh.seek(position)
-                head = fh.read(11)
-                if len(head) != 11 or head[0] not in (8, 9, 18) or head[8:] != b"\0\0\0":
-                    raise ValueError("invalid tag")
-                length = int.from_bytes(head[1:4], "big")
+                kind, length, timestamp = flv_tag(fh.read(11))
                 end = position + 15 + length
                 if end > size:
                     raise ValueError("incomplete tag")
@@ -267,13 +258,12 @@ def _flv_has_recent_aac(path):
                 if int.from_bytes(fh.read(4), "big") != length + 11:
                     raise ValueError("invalid previous tag size")
                 packet = None
-                if head[0] == 8:
+                if kind == 8:
                     if len(prefix) < 2 or prefix[0] >> 4 != 10 or prefix[1] not in (0, 1):
                         raise ValueError("invalid AAC packet")
                     packet = prefix[1]
                     if packet == 1 and length <= 2:
                         raise ValueError("empty AAC frame")
-                timestamp = int.from_bytes(head[4:7], "big") | head[7] << 24
                 return packet, prefix, end, timestamp
 
             position, configured = first_tag, False
@@ -286,9 +276,7 @@ def _flv_has_recent_aac(path):
                 if packet == 0:
                     if len(prefix) < 4:
                         return False
-                    audio_type = prefix[2] >> 3
-                    frequency = ((prefix[2] & 7) << 1) | (prefix[3] >> 7)
-                    channels = (prefix[3] >> 3) & 15
+                    audio_type, frequency, channels = aac_fields(prefix[2:])
                     if audio_type in (0, 31) or frequency > 12 or channels > 7:
                         return False
                     configured = True
@@ -361,9 +349,10 @@ def recording_health(entry: dict, now: float | None = None,
     if not watch or watch.get("error") or str(watch.get("api_msg") or "").lower() == "blocked":
         return {"state": "unknown", "age_sec": None}
     try:
-        if stamp - float(watch.get("ts") or 0) > WATCH_STALE_SEC:
-            return {"state": "unknown", "age_sec": None}
-    except (TypeError, ValueError):
+        observed = float(watch.get("ts") or 0)
+    except (TypeError, ValueError, OverflowError):
+        observed = None
+    if not _valid_progress_time(observed, stamp) or stamp - observed > WATCH_STALE_SEC:
         return {"state": "unknown", "age_sec": None}
     if watch.get("is_live") is not True:
         return {"state": "idle" if is_confirmed_offline(watch) else "unknown",

@@ -21,7 +21,6 @@ import sys
 import time
 import uuid
 from collections import deque
-from datetime import date as CalendarDate
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Dict, List
@@ -31,11 +30,12 @@ sys.path.insert(0, str(REPO_ROOT))
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
 
 import analyzer as az  # noqa: E402
-from backfill_tasks import DEFAULT_PARAMETERS  # noqa: E402
+from backfill_tasks import DEFAULT_PARAMETERS, valid_day  # noqa: E402
 from file_lock import file_lock  # noqa: E402
+from llm_client import PROVIDER_FIELDS  # noqa: E402
 from scripts.record_io import finite  # noqa: E402
 from llm_service import (  # noqa: E402
-    DailyJsonlWriter, LLMConfig, PortraitService, load_llm_config,
+    DailyJsonlWriter, LLMConfig, PortraitService, close_llm_resources, load_llm_config,
 )
 
 DEFAULT_EVERY = DEFAULT_PARAMETERS["every"]  # 画像点间隔（秒），对齐实时 portrait_interval_seconds
@@ -113,17 +113,9 @@ def _replay_windows(records, every, *, minimum=None, maximum=None):
 
 def _dates_for_tag(data_dir, tag):
     prefix = f"danmu_douyin_{tag}_"
-    dates = []
-    for path in data_dir.glob("danmu_douyin_*.jsonl"):
-        if not path.stem.startswith(prefix):
-            continue
-        suffix = path.stem[len(prefix):]
-        try:
-            if CalendarDate.fromisoformat(suffix).isoformat() == suffix:
-                dates.append(suffix)
-        except ValueError:
-            continue
-    return dates
+    suffixes = (path.stem[len(prefix):] for path in data_dir.glob("danmu_douyin_*.jsonl")
+                if path.stem.startswith(prefix))
+    return [suffix for suffix in suffixes if valid_day(suffix)]
 
 
 def _read_records(path: Path) -> List[Dict[str, Any]]:
@@ -193,8 +185,7 @@ _BLOCK_REASONS = {
 
 
 def _credentials(cfg):
-    return tuple(sorted((name, *(str(row.get(key) or "") for key in
-                        ("api_key", "base_url", "model", "protocol")))
+    return tuple(sorted((name, *(str(row.get(key) or "") for key in PROVIDER_FIELDS))
                         for name, row in cfg.providers.items()))
 
 
@@ -235,52 +226,44 @@ def execute_task(run, data_dir: Path, config_path: str) -> Dict[str, Any]:
                   "rows": 0, "byte_start": None, "byte_end": None}
     captured = None
     router = metrics_writer = None
-    context = SimpleNamespace(reason="", pending=False, sent=False, signature=None)
+    context = SimpleNamespace(reason="", sent=False, signature=None)
     stages = []
     state, reason = "failed", "execution_failed"
     processed = {}
 
-    def stop_reason():
+    def guard_failure():
+        try:
+            if not context.reason and run.guard():
+                if context.signature is None or _credentials(load_llm_config(config_path)) == context.signature:
+                    return ""
+                context.reason = "credentials_changed"
+        except Exception:
+            context.reason = "task_state_unavailable"
         return (getattr(run, "stop_reason", "") or context.reason
                 or getattr(router, "last_block_reason", "") or "task_blocked")
 
-    def guarded():
-        if context.reason:
-            return False
-        try:
-            if not run.guard():
-                return False
-            if context.signature is not None:
-                fresh = load_llm_config(config_path)
-                if _credentials(fresh) != context.signature:
-                    context.reason = "credentials_changed"
-                    return False
-            return True
-        except Exception:
-            context.reason = "task_state_unavailable"
-            return False
-
-    def fields():
+    def fields(settled):
         return {"counts": dict(counts), "input_snapshot": captured,
-                "output_ref": dict(output_ref), "processed": dict(processed)}
+                "output_ref": dict(output_ref), "processed": dict(processed), "dispatch_settled": settled}
 
-    def progress(settled=False):
+    def progress(settled=None):
+        # 普通进度保留账本中的发送状态。只有发送前的标记和结果确认能改变它。
         try:
-            run.progress(dispatch_settled=settled, **fields())
+            run.progress(**fields(settled))
             if settled:
-                context.pending = False
+                stages.clear()  # 仅在结果已持久确认后清空本次调用的阶段。
         except Exception:
             context.reason = "task_state_unavailable"
             raise _TaskAbort("unknown", "task_state_unavailable") from None
 
     def dispatch(provider, model):
-        if not guarded():
+        if guard_failure():
             raise RuntimeError("task_blocked")
         try:
             # 同一供应商和模型的重试共用一个阶段。切换后不能替前一个阶段确认结果。
             if not stages or stages[-1].target != (provider, model):
                 stages.append(SimpleNamespace(target=(provider, model), observed=False))
-            context.pending = True  # 发送标记写失败也可能处于不确定状态。
+            # 发送标记写失败也可能处于不确定状态。
             if run.before_send(provider, model) is False:
                 raise RuntimeError("task_blocked")
             context.sent = True
@@ -310,8 +293,8 @@ def execute_task(run, data_dir: Path, config_path: str) -> Dict[str, Any]:
             raise _TaskAbort("failed", "invalid_parameters")
         output_path = _data_path(data_dir, output_ref["path"])
         _data_path(data_dir, f"danmu_douyin_{tag}_{date}.jsonl")
-        if not guarded():
-            raise _TaskAbort("blocked", stop_reason())
+        if blocked := guard_failure():
+            raise _TaskAbort("blocked", blocked)
         cfg = load_llm_config(config_path)
         context.signature = _credentials(cfg)
         records, captured = _snapshot_input(Path(data_dir), tag, date)
@@ -324,14 +307,13 @@ def execute_task(run, data_dir: Path, config_path: str) -> Dict[str, Any]:
         metrics_writer = DailyJsonlWriter(str(data_dir), "llm_metrics")
         router = cfg.build_router(on_metrics=metrics, budget_dir=str(data_dir), tag=tag,
                                   automatic=False, control_epoch=record["control_epoch"],
-                                  request_guard=guarded, control_data_dir=str(data_dir),
+                                  request_guard=lambda: not guard_failure(), control_data_dir=str(data_dir),
                                   on_dispatch=dispatch)
         if router is None or not router.is_available:
             raise _TaskAbort("blocked", "client_unavailable")
         svc = PortraitService(router, purpose="review")
         while windows:
-            if not guarded():
-                blocked = stop_reason()
+            if blocked := guard_failure():
                 raise _TaskAbort("unknown" if blocked == "task_state_unavailable" else "blocked", blocked)
             if counts["calls"] >= maximum:
                 state, reason = ("partial" if counts["ok"] else "failed"), "call_limit"
@@ -346,13 +328,12 @@ def execute_task(run, data_dir: Path, config_path: str) -> Dict[str, Any]:
                 continue
             progress()
             counts["calls"] += 1
-            stages.clear()
             try:
                 portrait = svc.generate(snapshot, profile=None)
             except Exception:
                 portrait = None
-            blocked = getattr(router, "last_block_reason", "") if guarded() else stop_reason()
-            unresolved = context.pending and any(not stage.observed for stage in stages)
+            blocked = guard_failure() or getattr(router, "last_block_reason", "")
+            unresolved = any(not stage.observed for stage in stages)
             if portrait is not None:
                 try:
                     start, end = _append_task_output(output_path, {
@@ -373,7 +354,7 @@ def execute_task(run, data_dir: Path, config_path: str) -> Dict[str, Any]:
                 processed["processed_ts_end"] = ts
             if unresolved:
                 counts["unknown"] += 1
-                progress()
+                progress(settled=False)
                 raise _TaskAbort("unknown", "task_state_unavailable" if context.reason
                                  == "task_state_unavailable" else "request_result_unknown")
             progress(settled="task_state_unavailable" not in (context.reason, blocked))
@@ -389,26 +370,22 @@ def execute_task(run, data_dir: Path, config_path: str) -> Dict[str, Any]:
     except Exception:
         state, reason = ("unknown" if context.sent else "failed"), "execution_failed"
     finally:
-        for resource in (metrics_writer, router):
-            close = getattr(resource, "close", None)
-            if callable(close):
-                try:
-                    close()
-                except Exception:
-                    state, reason = "unknown", "cleanup_failed"
-        for settled in (not context.pending, False):
+        if not close_llm_resources(metrics_writer, router):
+            state, reason = "unknown", "cleanup_failed"
+        unavailable = {"task_id": task_id, "state": "unknown", "status": "unknown",
+                       "reason": "task_state_unavailable"}
+        for settled in (not stages, False):
             try:
-                run.finish(state, reason=reason, dispatch_settled=settled, **fields())
+                run.finish(state, reason=reason, **fields(settled))
                 break
             except Exception:
-                state, reason = "unknown", "task_state_unavailable"
+                state, reason = unavailable["state"], unavailable["reason"]
         else:
-            return {"task_id": task_id, "state": state, "status": state, "reason": reason}
+            return unavailable
     try:
         return run.public()
     except Exception:
-        return {"task_id": task_id, "state": "unknown", "status": "unknown",
-                "reason": "task_state_unavailable"}
+        return unavailable
 
 
 def main(argv=None) -> int:

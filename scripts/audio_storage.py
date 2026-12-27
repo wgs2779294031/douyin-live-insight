@@ -53,6 +53,36 @@ def disk_sizes(free, total):
     return None, None
 
 
+def _scan_fields(scan, missing_checked=None):
+    checked = unsigned(scan.get("checked"), MAX_COUNT)
+    return {"partial": scan.get("partial") is not False, "limited": scan.get("limited") is True,
+            "checked": checked if checked is not None else missing_checked}
+
+
+def recent_window(counts, scan, last_complete_at, *, missing_checked=None):
+    """The manager defaults an unknown sample count to zero. The bridge preserves null."""
+    fields = _scan_fields(scan, missing_checked)
+    fields.update(last_complete_at=last_complete_at, counts_scope="recent_window", sample_limit=256)
+    return {"counts": {key: unsigned(counts.get(key), MAX_COUNT) for key in STATUS_COUNTS}, "scan": fields}
+
+
+def storage_view(raw, scan, disk, stamp):
+    """Allowlisted measurements only. Each reader verifies freshness and low space separately."""
+    counts = {"audio_bytes": unsigned(raw.get("audio_bytes")),
+              **{key: unsigned(raw.get(key), MAX_COUNT) for key in STORAGE_COUNTS}}
+    fields = _scan_fields(scan)
+    if None in counts.values():
+        fields["partial"] = True
+    for key in ("started_at", "updated_at", "last_complete_at"):
+        fields[key] = stamp(scan.get(key))
+    fields.update(approximate=True, counts_scope="scan_round")
+    free, total = disk_sizes(disk.get("free_bytes"), disk.get("total_bytes"))
+    return {"schema": 1, "verified": False, "stale": True, "snapshot_at": stamp(raw.get("snapshot_at")),
+            **counts, "scan": fields,
+            "disk": {"free_bytes": free, "total_bytes": total, "threshold_bytes": LOW_SPACE_BYTES,
+                     "low_space": None, "sampled_at": stamp(disk.get("sampled_at"))}}
+
+
 def segment_label(value, *, truncate=False):
     """Local status truncates long segment labels. The read-only bridge omits them."""
     tag, day, name = value.get("tag"), value.get("date"), value.get("segment")

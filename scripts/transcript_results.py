@@ -24,6 +24,8 @@ from scripts.audio_segments import SEGMENT_FILE as _NAME
 from scripts.record_io import json_bytes as _bytes, sealed as _seal, valid_hex
 
 _MAX_RESULT_BYTES = 16 * 1024 * 1024
+MIN_AUDIO_BYTES = 4096
+ACCEPTED_STATES = ("completed", "reused")
 
 
 class ResultError(record_io.RecordError):
@@ -336,6 +338,12 @@ def validate_success(data, folder, name):
     return _read_transcript(data, folder, name)[0]
 
 
+def cleaned_history(status):
+    """A verified history can be reused without granting permission to delete audio."""
+    return (status.get("current_result") is True and status.get("audio_cleaned") is True
+            and status.get("history_usable") is True)
+
+
 def _read_transcript(data, folder, name):
     """Return facts with the exact result bytes' digest. Contents are private to the reader."""
     status = empty_status(name, "result_missing")
@@ -346,6 +354,7 @@ def _read_transcript(data, folder, name):
                       source_id=result["source"]["source_id"], result_sha256=digest)
         projection_ready = _current_text_for_result(data, folder, name, result, digest)
         status["current_result"] = True
+        from scripts import audio_cleanup as cleanup
         source_absent = False
         try:
             audio.verify_closed(data, folder, name)
@@ -354,14 +363,9 @@ def _read_transcript(data, folder, name):
             default = "source_missing" if isinstance(error, FileNotFoundError) else "source_unconfirmed"
             status["reason"] = getattr(error, "reason", default)
             # A cleanup operation can explain only an absent leaf below a still-valid folder.
-            source = audio.safe_folder(data, folder) / name
-            try:
-                source.lstat()
-            except FileNotFoundError:
-                source_absent = True
+            source_absent = not cleanup._present(audio.safe_folder(data, folder) / name)
         source_valid = status["reusable"]
         status["projection_ready"] = projection_ready
-        from scripts import audio_cleanup as cleanup
         try:
             operation = cleanup.read_operation(data, folder, name, result["source"], result["generation"], digest)
             status["cleanup_state"] = operation["state"] if operation is not None else "none"
@@ -377,10 +381,9 @@ def _read_transcript(data, folder, name):
         status["history_usable"] = (source_valid or status["audio_cleaned"]) and projection_ready
         status["cleanup_eligible"] = (source_valid and projection_ready
                                       and status["cleanup_state"] in {"none", "pending"})
-        if source_valid:
-            status["reason"] = "complete" if status["projection_ready"] else "projection_pending"
-        elif status["audio_cleaned"]:
-            status["reason"] = "audio_cleaned" if projection_ready else "projection_pending"
+        if source_valid or status["audio_cleaned"]:
+            ready_reason = "complete" if source_valid else "audio_cleaned"
+            status["reason"] = ready_reason if projection_ready else "projection_pending"
     except FileNotFoundError:
         pass
     except (ValueError, OSError) as error:
@@ -453,14 +456,14 @@ def commit_result(data, folder, name, closed, generation, raw_rows, audio_second
 def prepare_segment(data, folder, name, force=False):
     """The scheduling thread holds writer(data) across preparation, inference and finish."""
     status = validate_success(data, folder, name)
-    if not force and (status["reusable"] or (status["audio_cleaned"] and status["history_usable"] and status["current_result"])):
+    if not force and (status["reusable"] or cleaned_history(status)):
         return dict(status, state="reused", completed_now=False, inferred=False)
     try:
         closed = audio.verify_closed(data, folder, name)
     except (ValueError, OSError) as error:
         return dict(status, state="source_unconfirmed", completed_now=False, inferred=False,
                     reason=getattr(error, "reason", "source_unconfirmed"))
-    if closed["size"] < 4096:
+    if closed["size"] < MIN_AUDIO_BYTES:
         return dict(status, state="too_small", completed_now=False, inferred=False, cleanup_eligible=False, reason="too_small")
     attempt = begin_attempt(data, folder, name)
     return {"state": "prepared", "closed": closed, "generation": attempt["generation"]}
@@ -483,15 +486,20 @@ def finish_segment(data, folder, name, prepared, recognized, model_name):
     return dict(validate_success(data, folder, name), state="completed", completed_now=True, inferred=True)
 
 
+def capture_recognition(call):
+    """Both direct calls and queued results must settle ordinary errors against their intent."""
+    try:
+        return call()
+    except Exception as error:
+        return error
+
+
 @_locked
 def process_segment(data, folder, name, recognize, model_name, force=False):
     prepared = prepare_segment(data, folder, name, force=force)
     if prepared["state"] != "prepared":
         return prepared
-    try:
-        recognized = recognize(Path(folder) / name)
-    except Exception as error:
-        recognized = error
+    recognized = capture_recognition(lambda: recognize(Path(folder) / name))
     return finish_segment(data, folder, name, prepared, recognized, model_name)
 
 
@@ -562,12 +570,9 @@ def directory_status(data, folder):
 
     for name in sorted(discovered, key=order):
         status = validate_success(data, folder, name)
-        if status["current_result"]:
-            state = "completed" if status["projection_ready"] else "projection_pending"
-        elif status["result_committed"]:
-            state = status["reason"]
-        else:
-            state = discovered[name]["state"]
+        state = status["reason"] if status["result_committed"] else discovered[name]["state"]
+        if status["history_usable"]:
+            state = "completed"
         statuses.append(dict(discovered[name], **status, state=state))
     return statuses
 

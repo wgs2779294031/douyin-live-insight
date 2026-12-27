@@ -65,6 +65,10 @@ def iter_rooms(payload, *, captured):
         yield row
 
 
+def scan_output(out, prefix, extension="jsonl"):
+    return out or f"data/{prefix}_{time.strftime('%Y-%m-%d')}.{extension}"
+
+
 def judge(room: Dict[str, Any], now: int) -> str:
     marks = []
     lft = room["lottery_finish_time"]
@@ -85,7 +89,7 @@ def main() -> int:
     args = ap.parse_args()
 
     cfg = load_config(args.config)
-    out_path = args.out or f"data/feed_scan_{time.strftime('%Y-%m-%d')}.jsonl"
+    out_path = scan_output(args.out, "feed_scan")
     hits: List[Dict[str, Any]] = []
 
     with open(out_path, "a", encoding="utf-8") as f:

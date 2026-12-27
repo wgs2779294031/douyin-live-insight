@@ -97,6 +97,38 @@ def test_busy_preserves_two_sources_and_no_later_offline_event_is_needed(tmp_pat
         engine.close()
 
 
+@pytest.mark.parametrize("cleanup", [False, True], ids=["batch", "cleanup"])
+def test_locked_probe_error_escapes_and_releases_writer(tmp_path, monkeypatch, cleanup):
+    from concurrent.futures import ThreadPoolExecutor
+
+    folder, name = closed(tmp_path)
+    engine = make(tmp_path, Clock(), cleanup_enabled=cleanup)
+    entry = {"folder": folder, "name": name}
+    failure = RuntimeError("generated probe failure")
+
+    def fail_probe(*_args, **_kwargs):
+        raise failure
+
+    def acquire_from_another_thread():
+        # A same-thread check could pass even if the reentrant lock leaked.
+        with results.writer(tmp_path):
+            return True
+
+    monkeypatch.setattr(engine, "_probe", fail_probe)
+    try:
+        with pytest.raises(RuntimeError) as caught:
+            if cleanup:
+                engine._cleanup_unit(entry)
+            else:
+                engine._batch([entry])
+        assert caught.value is failure
+        assert engine._active == 0 and not engine.path.exists()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            assert pool.submit(acquire_from_another_thread).result(timeout=5)
+    finally:
+        engine.close()
+
+
 def test_cleanup_rechecks_source_under_writer_after_discovery(tmp_path, monkeypatch):
     from scripts import audio_cleanup
 
@@ -130,6 +162,77 @@ def test_projection_only_repairs_without_model_and_keeps_matching_pending(tmp_pa
         assert results.result_path(tmp_path, folder, name).read_bytes() == original
         assert results.attempt_path(tmp_path, folder, name).read_bytes() == intent
         assert engine.snapshot()["last_completed_at"] is not None
+    finally:
+        engine.close()
+
+
+def test_inline_then_standalone_projection_charge_once_per_failure(tmp_path, monkeypatch):
+    folder, name = closed(tmp_path)
+    clock, calls = Clock(), []
+    engine = make(tmp_path, clock, recognize=lambda path: calls.append(path) or recognized(path))
+    key = folder.name + "/" + name
+
+    def fail_projection(*_args):
+        raise results.ResultError("projection_failed")
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(results, "rebuild_projection", fail_projection)
+            for attempt in (1, 2):
+                engine.step()
+                record = audio.read_json(engine.path)["entries"][key]
+                assert record["attempts"] == record["lifetime"] == 1
+                assert record["projection_attempts"] == attempt
+                assert record["wait_seconds"] == engine.delays[attempt - 1]
+                assert record["last_error"] == "projection_failed"
+                engine.close()
+                clock.advance(record["wait_seconds"])
+                engine = make(tmp_path, clock, prepare_model=lambda: pytest.fail("repair loaded model"))
+        engine.step()
+        assert calls == [folder / name]
+        assert results.validate_success(tmp_path, folder, name)["projection_ready"]
+        assert audio.read_json(engine.path)["entries"] == {}
+    finally:
+        engine.close()
+
+
+@pytest.mark.parametrize("cancel", ["busy", "stop"])
+def test_cleanup_refund_restores_previous_attempt_and_deadline(tmp_path, monkeypatch, cancel):
+    from scripts import audio_cleanup
+
+    folder, name = closed(tmp_path)
+    assert results.process_segment(tmp_path, folder, name, recognized, "fake")["completed_now"]
+    assert results.rebuild_projection(tmp_path, folder)["projection_ready"]
+    clock, calls = Clock(), []
+    engine = make(tmp_path, clock, cleanup_enabled=True)
+
+    def cleanup(*_args):
+        calls.append(name)
+        return {"state": "pending", "reason": "cleanup_unconfirmed"} if len(calls) == 1 else {"state": "busy"}
+
+    monkeypatch.setattr(audio_cleanup, "cleanup_segment", cleanup)
+    try:
+        engine.step()
+        before = audio.read_json(engine.path)["cleanup"]
+        deadlines = dict(engine._cleanup_due)
+        assert len(before) == len(deadlines) == 1
+        clock.advance(engine.delays[0])
+        stopped = []
+        if cancel == "stop":
+            def stop_after_reservation():
+                if any(record["attempts"] == 2 for record in engine._cleanup_entries.values()):
+                    stopped.append(audio.read_json(engine.path)["cleanup"])
+                return bool(stopped)
+
+            engine.should_stop = stop_after_reservation
+        _, entry = engine._probe(folder, name, fresh=True)
+        engine._cleanup_unit(entry)
+        assert len(calls) == (1 if cancel == "stop" else 2)
+        if cancel == "stop":
+            assert next(iter(stopped[0].values()))["attempts"] == 2
+        assert engine._cleanup_entries == audio.read_json(engine.path)["cleanup"] == before
+        assert engine._cleanup_due == deadlines
+        assert (folder / name).exists()
     finally:
         engine.close()
 
@@ -300,6 +403,26 @@ def test_global_model_failure_has_one_budget_and_projection_still_completes(tmp_
         assert engine.snapshot()["next_condition"] == "explicit_retry_or_dependency_change"
         raw = engine.path.read_text(encoding="utf-8")
         assert "private detail" not in raw
+    finally:
+        engine.close()
+
+
+def test_final_model_dependency_failure_blocks_recognition(tmp_path):
+    folder, name = closed(tmp_path)
+    loads = []
+
+    def dependency_token():
+        if loads:
+            raise OSError("generated dependency read failure after load")
+        return "before"
+
+    engine = make(tmp_path, Clock(), dependency_token=dependency_token, prepare_model=lambda: loads.append(1),
+                  recognize=lambda _: pytest.fail("missing final dependency confirmation"))
+    try:
+        engine.step()
+        assert loads == [1] and not engine._model_ready
+        assert audio.read_json(engine.path)["model"]["attempts"] == 1
+        assert not results.attempt_path(tmp_path, folder, name).exists()
     finally:
         engine.close()
 

@@ -30,7 +30,6 @@
 from __future__ import annotations
 
 import glob
-from functools import wraps
 import json
 import logging
 import os
@@ -40,7 +39,7 @@ import tempfile
 import threading
 import time
 import uuid
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, NamedTuple, Optional
 from types import MappingProxyType
 from urllib.parse import unquote
 
@@ -283,51 +282,15 @@ def _provider_fields(raw):
     return tuple(row.values()) if all(row[key] for key in PROVIDER_REQUIRED) else None
 
 
-def _client_request(method):
-    """The send lock + fresh read defines one immutable request/retry snapshot."""
-    probe = method.__name__ == "probe"
-    failed = False if probe else None
+class _SendPlan(NamedTuple):
+    """One route guard, optionally bound to the client's pre-lock permission epoch."""
+    before: Optional[Callable]
+    control: Optional[Callable] = None
+    epoch: Optional[list] = None
 
-    @wraps(method)
-    def call(self, *args, **kwargs):
-        control = application_control(self._config_path, self._gate_dir)
-        if not control["allowed"]:
-            if self._config_path:
-                self._invalidate_credentials()
-            return failed
-        original_guard = kwargs.get("_before_send")
-        if self._config_path or self._gate_dir:
-            def check_control():
-                current = application_control(self._config_path, self._gate_dir)
-                if not current["allowed"] or current["epoch"] != control["epoch"]:
-                    raise _DispatchCancelled("control_paused")
-                final_check = getattr(original_guard, "_control_check", None)
-                if final_check is not None:
-                    final_check()
-            def guarded_send():
-                check_control()
-                if original_guard is not None:
-                    original_guard()
-                check_control()
-            guarded_send._control_check = check_control
-            kwargs["_before_send"] = guarded_send
-        with self._request_lock:
-            if not self._reload_credentials():
-                self._emit_metrics(latency_ms=0, success=False, error_type="config_unavailable",
-                                   probe=probe, on_metrics=kwargs.get("on_metrics"))
-                return failed
-            self._sending_depth += 1
-            try:
-                return method(self, *args, **kwargs)
-            except _DispatchCancelled:
-                if original_guard is not None:
-                    raise
-                return failed
-            finally:
-                self._sending_depth -= 1
-                if self._invalidate_pending and not self._sending_depth:
-                    self._invalidate_credentials()
-    return call
+    def __call__(self):
+        if self.before is not None:
+            self.before()
 
 
 # ================================================================ 运行时闸门
@@ -486,6 +449,26 @@ def application_control(config_path=None, data_dir=None, tag="", automatic=False
                       or source and tag not in (gate.get("tags_on") or [])):
         return result("automatic_disabled")
     return result("allowed")
+
+
+def control_block_reason(control, expected_epoch, *, changed="control_changed"):
+    """A pause followed by resume still invalidates work admitted before the pause."""
+    if not control["allowed"]:
+        return control.get("reason") or "control_unavailable"
+    return changed if control["epoch"] != expected_epoch else ""
+
+
+def request_permitted(stop_event, guard, *, require_true=False):
+    """Source-bound workers require explicit live evidence. Legacy router guards accept truthy values."""
+    if stop_event is not None and stop_event.is_set():
+        return False
+    if guard is None:
+        return not require_true
+    try:
+        allowed = guard()
+        return allowed is True if require_true else bool(allowed)
+    except Exception:
+        return False
 
 
 # ================================================================ 日 token 预算
@@ -713,6 +696,30 @@ class LLMClient:
             return {"extra_body": {"thinking": {"type": "disabled"}}}
         return {}
 
+    def _client_request(self, on_metrics, before_send, on_send, timeout, *, probe=False, **prompt):
+        """The send lock + fresh read defines one immutable request/retry snapshot."""
+        failed = False if probe else None
+        control = application_control(self._config_path, self._gate_dir)
+        if not control["allowed"]:
+            if self._config_path:
+                self._invalidate_credentials()
+            return failed
+        guard = before_send if isinstance(before_send, _SendPlan) else _SendPlan(before_send)
+        if self._config_path or self._gate_dir:
+            guard = guard._replace(epoch=control["epoch"])
+        with self._request_lock:
+            if not self._reload_credentials():
+                self._emit_metrics(latency_ms=0, success=False, error_type="config_unavailable",
+                                   probe=probe, on_metrics=on_metrics)
+                return failed
+            self._sending_depth += 1
+            try:
+                return self._complete(on_metrics, guard, on_send, timeout, probe=probe, **prompt)
+            finally:
+                self._sending_depth -= 1
+                if self._invalidate_pending and not self._sending_depth:
+                    self._invalidate_credentials()
+
     def _before_http_send(self, guard, issued):
         """Revoke unsent HTTP attempts without swapping an issued call's SDK."""
         def check_credentials():
@@ -722,15 +729,26 @@ class LLMClient:
                     self._invalidate_pending = True
                     raise _DispatchCancelled("credentials_changed", issued)
 
+        def check_control():
+            if guard.epoch is not None:
+                current = application_control(self._config_path, self._gate_dir)
+                if control_block_reason(current, guard.epoch):
+                    raise _DispatchCancelled("control_paused")
+            # Legacy callers may install or change their final veto during budget I/O.
+            check = guard.control if guard.control is not None else getattr(guard.before, "_control_check", None)
+            if check is not None:
+                check()
+
         try:
             check_credentials()
-            if guard is not None:
-                guard()
+            if guard.epoch is not None:
+                check_control()
+            guard()
+            if guard.epoch is not None:
+                check_control()
             # Budget I/O and its callbacks may have changed the canonical file.
             check_credentials()
-            final_check = getattr(guard, "_control_check", None)
-            if final_check is not None:
-                final_check()
+            check_control()
         except _DispatchCancelled as error:
             error.issued = error.issued or issued
             raise
@@ -777,7 +795,6 @@ class LLMClient:
             logger.debug("metrics 回调异常（忽略）: %s", type(e).__name__)
 
     # ------------------------------------------------------------------ chat
-    @_client_request
     def chat(self, system: str, user: str, temperature: float = 0.7,
              timeout_override: Optional[int] = None,
              on_metrics: Optional[MetricsCallback] = None,
@@ -790,11 +807,10 @@ class LLMClient:
         :param timeout_override: 单次请求超时覆盖（如冷场台词独立 5s）；None 用默认
         :param on_metrics: 单次调用 metrics 回调（覆盖类构造时传入的全局回调）
         """
-        return self._complete(on_metrics, _before_send, _on_send, timeout_override,
-                              system=system, user=user, temperature=temperature)
+        return self._client_request(on_metrics, _before_send, _on_send, timeout_override,
+                                    system=system, user=user, temperature=temperature)
 
     # ------------------------------------------------------------------ probe
-    @_client_request
     def probe(self, probe_timeout: int = 5,
               on_metrics: Optional[MetricsCallback] = None,
               _before_send=None, _on_send=None) -> bool:
@@ -802,7 +818,7 @@ class LLMClient:
 
         用于 LLMRouter 处于备 Provider 时周期性探测主是否恢复。
         """
-        return self._complete(on_metrics, _before_send, _on_send, probe_timeout, probe=True)
+        return self._client_request(on_metrics, _before_send, _on_send, probe_timeout, probe=True)
 
     def _complete(self, on_metrics, before_send, on_send, timeout, *,
                   probe=False, system=None, user=None, temperature=None):
@@ -863,7 +879,7 @@ class LLMClient:
                 return finish(result=result)
             except _DispatchCancelled:
                 finish("send_cancelled")
-                if before_send is not None:
+                if before_send.before is not None:
                     raise
                 return failed
             except BudgetLedgerError:
@@ -1041,10 +1057,6 @@ class LLMRouter:
             if name in self._clients and name not in self._backup_budgets:
                 self._backup_budgets[name] = DailyTokenBudget(limit, self._budget_dir, name=name)
 
-    def _reload_clients(self):
-        with self._route_lock:
-            return self._reload_clients_locked()
-
     def _reload_clients_locked(self):
         if self._closed:
             return False
@@ -1148,28 +1160,17 @@ class LLMRouter:
         self._dispatch_local.block_reason = reason
         return None
 
-    def _lifecycle_allows(self):
-        if self._closed or self._stop_event is not None and self._stop_event.is_set():
-            return False
-        try:
-            return self._request_guard is None or bool(self._request_guard())
-        except Exception:
-            return False
-
-    def _control(self, purpose=""):
-        """Read the gate afresh at every admission, including final SDK guards."""
-        return application_control(self._config_path, self._gate_dir, self._tag, self._automatic, purpose)
-
     def _admission(self, purpose, expected_epoch=None, *, refresh=False, lifecycle=False):
-        control = self._control(purpose)
-        if not control["allowed"]:
-            self._block(control["reason"])
-            if refresh and control["reason"] == "control_unavailable":
-                self._reload_clients()
+        """Read the gate afresh at every admission, including final SDK guards."""
+        control = application_control(self._config_path, self._gate_dir, self._tag, self._automatic, purpose)
+        reason = control_block_reason(control, control["epoch"] if expected_epoch is None else expected_epoch)
+        if reason:
+            self._block(reason)
+            if refresh and reason == "control_unavailable":
+                with self._route_lock:
+                    self._reload_clients_locked()
             return None
-        if expected_epoch is not None and control["epoch"] != expected_epoch:
-            return self._block("control_changed")
-        if lifecycle and not self._lifecycle_allows():
+        if lifecycle and (self._closed or not request_permitted(self._stop_event, self._request_guard)):
             return self._block("task_blocked")
         return control
 
@@ -1242,8 +1243,8 @@ class LLMRouter:
                 raise _DispatchCancelled("budget_exhausted", approved)
             self._require_current(plan, approved)
             approved = True
-        before_send._control_check = check_control
 
+        guard = _SendPlan(before_send, check_control)
         client = plan["client"]
         guarded = getattr(client, "_supports_dispatch_guard", False)
 
@@ -1260,13 +1261,13 @@ class LLMRouter:
                 # The durable write may outlive a pause, key change or lease loss.
                 # A conservative pending marker is harmless; sending afterwards is not.
                 if guarded:
-                    client._before_http_send(before_send, bool(dispatch_state and dispatch_state["issued"]))
+                    client._before_http_send(guard, bool(dispatch_state and dispatch_state["issued"]))
                 check_control()
                 self._require_current(plan)
             if dispatch_state is not None:
                 dispatch_state["issued"] = True
         # Older offline clients lack SDK hooks. Apply the same checks eagerly in send order.
-        hooks = {"_before_send": before_send}
+        hooks = {"_before_send": guard}
         if not probe or self._on_dispatch is not None:
             hooks["_on_send"] = mark_sent
         if not guarded:

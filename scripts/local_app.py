@@ -206,28 +206,33 @@ def status(context, *, probe=True):
         now = time.time()
         return observed_by(updated, now) and now - updated <= 10
 
+    error = ""
     if fact == "alive" and fresh():
         if not (probe and result.get("board_ready")):
             return result
         error = _verify_board(context, result["owner"])
-        if error:
-            result.update(ok=False, state=error)
-        if fresh():  # Looking up the listener and checking health can outlast a valid ASR snapshot.
+        if fresh():  # A probe can outlast the snapshot, even if the Board answers.
+            if error:
+                result.update(ok=False, state=error)
             return result
+    exited = fact == "dead" or fact == "reused" and stopped
+    if exited:
+        result.update(ok=stopped, state="stopped" if stopped else "exited")
     else:
-        exited = fact == "dead" or fact == "reused" and stopped
-        if exited:
-            result.update(ok=stopped, state="stopped" if stopped else "exited")
-        else:
-            result.update(ok=False, state="identity_unknown" if fact == "unknown" else "stale_instance")
-        for role in result.get("roles", {}).values():
-            role.update(state="stopped" if exited and stopped else "unknown", running=False)
+        result.update(ok=False, state=error or ("identity_unknown" if fact == "unknown" else "stale_instance"))
+    for role in result.get("roles", {}).values():
+        role.update(state="stopped" if exited and stopped else "unknown", running=False)
     asr = result.get("asr")
     if isinstance(asr, dict):
         asr.update(state="stopped" if stopped else "snapshot_unconfirmed", verified=False, stale=True)
         if isinstance(asr.get("counts"), dict):
             asr["counts"] = dict.fromkeys(asr["counts"], None)
         asr.pop("parallel", None)
+        storage = asr.get("storage")
+        if isinstance(storage, dict):
+            storage.update(verified=False, stale=True)
+            if isinstance(storage.get("disk"), dict):
+                storage["disk"].update(verified=False, stale=True, low_space=None)
     return result
 
 
@@ -319,9 +324,6 @@ class RoleManager:
             if not self.command_builder and kind == "record" and importlib.util.find_spec("curl_cffi") is None:
                 self.last_error = "record_dependency_missing_curl_cffi"
                 return {"ok": False, "state": "dependency_missing", "dependency": "curl_cffi"}
-            failed = self.launch_failures.get(key, {"failures": 0, "retry_at": 0})
-            if failed["failures"] >= 3 or self.now() < failed["retry_at"]:
-                return {"ok": False, "state": "restart_limited"}
             existing = self.roles.get(key)
             if existing:
                 count = existing["owned"].active_count()
@@ -331,11 +333,12 @@ class RoleManager:
                 if count != 0:
                     return {"ok": existing["state"] not in ("stopping", "draining", "identity_unknown"), "state": existing["state"],
                             "pid": (existing.get("worker") or {}).get("pid", 0)}
-                if self.now() < existing["retry_at"] or existing["failures"] >= 3:
-                    return {"ok": False, "state": "restart_limited"}
-                if not existing["owned"].close():
-                    return {"ok": False, "state": "identity_unknown"}
-            failures = existing["failures"] if existing else failed["failures"]
+            previous = existing or self.launch_failures.get(key)
+            failures = previous["failures"] if previous else 0
+            if previous and (failures >= 3 or self.now() < previous["retry_at"]):
+                return {"ok": False, "state": "restart_limited"}
+            if existing and not existing["owned"].close():
+                return {"ok": False, "state": "identity_unknown"}
             legacy = Path(self.context["data"]) / (("watchdog_" if kind == "watch" else "stream_") + entry["tag"] + ".pid")
             if legacy.exists():
                 try:
@@ -358,6 +361,7 @@ class RoleManager:
                                    log_path=self.directory / "logs" / (stop_path.stem + ".log"))
             except Exception:
                 self.last_error = "role_start_failed"
+                self.roles.pop(key, None)  # The previous Job was verified empty and closed.
                 self.launch_failures[key] = self._defer_role({"failures": failures})
                 return {"ok": False, "state": "failed", "error": self.last_error}
             self.launch_failures.pop(key, None)
@@ -552,7 +556,7 @@ class RoleManager:
         count = owned.active_count()
         if count == 0:
             if owned.close():
-                if role["state"] not in ("stopped", "failed"):
+                if not role["stop_requested"] and role["state"] not in ("stopped", "failed"):
                     self._defer_role(role)
                 role["state"] = "stopped" if role["stop_requested"] else "failed"
             return

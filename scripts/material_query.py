@@ -426,23 +426,26 @@ def _page(snapshot, kind, filters, cursor, limit):
                 entry.update(view=view, view_info=entry.pop("views")[view],
                              source_freshness=FRESHNESS, tag_is_speaker=False)
                 items.append(entry)
-        else:
-            matches = entry["view"] == view and _matches_group(entry, filters)
-            _require(offset <= entry["bytes"] and (not offset or matches), "invalid_cursor")
-            if matches and offset < entry["bytes"]:
-                if budget.files >= MAX_SCAN_FILES or not budget.room_for_line():
-                    break
-                budget.files += 1
-                with common.open_file(snapshot.root, entry["path"], expected=entry["identity"]) as handle:
-                    for raw in _verified_lines(handle, entry, offset, budget):
-                        item = _project(raw, entry, filters, manifest["version"], offset)
-                        offset += len(raw)
-                        if item is not None:
-                            items.append(item)
-                            if len(items) == limit:
-                                break
-                if offset < entry["bytes"]:  # Page full or scan budget reached within this file.
-                    break
+            index += 1
+            continue
+
+        matches = entry["view"] == view and _matches_group(entry, filters)
+        _require(offset <= entry["bytes"] and (not offset or matches), "invalid_cursor")
+        if matches and offset < entry["bytes"]:
+            if budget.files >= MAX_SCAN_FILES or not budget.room_for_line():
+                break
+            budget.files += 1
+            with common.open_file(snapshot.root, entry["path"], expected=entry["identity"]) as handle:
+                for raw in _verified_lines(handle, entry, offset, budget):
+                    item = _project(raw, entry, filters, manifest["version"], offset)
+                    offset += len(raw)
+                    if item is None:
+                        continue
+                    items.append(item)
+                    if len(items) == limit:
+                        break
+            if offset < entry["bytes"]:
+                break  # Resume at the first unconsumed byte in this file.
         index, offset = index + 1, 0
     position = {"index": index} if listing else {"file": index, "offset": offset}
     following = _encode_cursor(snapshot, kind, filters, position) if index < len(entries) else None

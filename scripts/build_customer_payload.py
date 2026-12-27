@@ -9,13 +9,20 @@ import hashlib
 import json
 import os
 from pathlib import Path, PurePosixPath
-import re
-import stat
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
-BLOCK = 1024 * 1024
-RESERVED = {'CON', 'PRN', 'AUX', 'NUL', *(f'COM{i}' for i in range(1, 10)), *(f'LPT{i}' for i in range(1, 10))}
+if __package__:
+    from . import prepare_customer_assets as assets
+else:
+    # A standalone -I invocation need not put this source tree on sys.path.
+    import importlib.util
+    spec = importlib.util.spec_from_file_location('prepare_customer_assets', ROOT / 'scripts/prepare_customer_assets.py')
+    assets = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(assets)
+
+BLOCK = assets.BLOCK
+RESERVED = assets.RESERVED
 
 
 def require(condition, code):
@@ -24,12 +31,7 @@ def require(condition, code):
 
 
 def relative(value):
-    require(isinstance(value, str) and 0 < len(value) <= 2048, 'invalid_relative_path')
-    parts = value.split('/')
-    require(all(p and p not in ('.', '..') and len(p) <= 255 and not p.endswith((' ', '.'))
-                and p.split('.')[0].upper() not in RESERVED and not re.search(r'[<>:"\\|?*\x00-\x1f]', p)
-                for p in parts), 'invalid_relative_path')
-    return PurePosixPath(value)
+    return assets._relative(value, 2048, require)
 
 
 def program_path(name):
@@ -41,11 +43,7 @@ def program_path(name):
 
 
 def no_link(path, directory=False):
-    info = Path(path).lstat()
-    require(not stat.S_ISLNK(info.st_mode) and not getattr(info, 'st_file_attributes', 0) & 0x400, 'linked_path')
-    require(stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode) and info.st_nlink == 1,
-            'invalid_file_kind')
-    return info
+    return assets._no_link(Path(path), directory, require, 'invalid_file_kind')
 
 
 def directory(path):
@@ -66,26 +64,18 @@ def local_path(value):
 
 
 def absent(path):
-    try:
-        path.lstat()
-    except FileNotFoundError:
-        return
-    raise ValueError('output_must_be_new')
+    assets._absent(path, ValueError('output_must_be_new'))
 
 
 def signature(info):
-    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_nlink
+    return assets.signature(info)
 
 
 def read_json(path):
     path = local_path(path)
     directory(path.parent)
     require(no_link(path).st_size <= 8 * BLOCK, 'manifest_too_large')
-    def unique(pairs):
-        value = dict(pairs)
-        require(len(value) == len(pairs), 'duplicate_json_key')
-        return value
-    return json.loads(path.read_bytes(), object_pairs_hook=unique,
+    return json.loads(path.read_bytes(), object_pairs_hook=lambda pairs: assets._unique(pairs, require),
         parse_constant=lambda _v: (_ for _ in ()).throw(ValueError('invalid_json_number')))
 
 
@@ -97,7 +87,7 @@ def inventory(value):
         require(isinstance(row, dict) and set(row) >= {'path', 'bytes', 'sha256'}, 'invalid_inventory_row')
         name = str(relative(row['path']))
         require(name.casefold() not in folded and type(row['bytes']) is int and row['bytes'] >= 0
-                and isinstance(row['sha256'], str) and re.fullmatch('[0-9a-f]{64}', row['sha256']), 'invalid_inventory_row')
+                and assets._digest(row['sha256']), 'invalid_inventory_row')
         folded.add(name.casefold())
         files[name] = row
     dirs = value.get('directories', [])
@@ -170,18 +160,13 @@ def build(args):
         target = output / relative(target_name)
         require(target_name.casefold() not in copied, 'duplicate_payload_target')
         before = signature(no_link(source))
-        h, count = hashlib.sha256(), 0
         with source.open('rb') as incoming, target.open('xb') as outgoing:
             require(signature(os.fstat(incoming.fileno())) == before, 'input_changed')
-            while chunk := incoming.read(BLOCK):
-                count += len(chunk)
-                require(count <= row['bytes'], 'input_size_changed')
-                h.update(chunk)
-                outgoing.write(chunk)
+            count, digest = assets._copy_blocks(incoming, outgoing, row['bytes'], ValueError('input_size_changed'))
             require(signature(os.fstat(incoming.fileno())) == before, 'input_changed')
-        require(signature(no_link(source)) == before and count == row['bytes'] and h.hexdigest() == row['sha256'],
+        require(signature(no_link(source)) == before and count == row['bytes'] and digest == row['sha256'],
                 'input_integrity_mismatch')
-        copied[target_name.casefold()] = {'path': target_name, 'bytes': count, 'sha256': h.hexdigest()}
+        copied[target_name.casefold()] = {'path': target_name, 'bytes': count, 'sha256': digest}
 
     destinations = {'node': 'runtime/node', 'ffmpeg': 'runtime/ffmpeg',
                     'model': 'assets/models/faster-whisper-small', 'notices': 'notices'}

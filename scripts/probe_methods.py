@@ -143,18 +143,16 @@ def _summarize(obj: Any, depth: int = 0) -> Any:
 
 
 def _decode_sample(method: str, payload: bytes) -> Dict[str, Any]:
-    name = method[len("Webcast"):] if method.startswith("Webcast") else method
+    name = method.removeprefix("Webcast")
     cls = getattr(douyin_proto, name, None)
-    if cls is None:
-        # 没有对应类：留下前缀 hex，便于事后人工辨认结构
-        return {"_decoded": False, "payload_len": len(payload),
-                "payload_prefix_hex": payload[:PREFIX_BYTES].hex()}
-    try:
-        m = cls().parse(payload)  # type: ignore[union-attr]
-        return {"_decoded": True, "fields": _summarize(m)}
-    except Exception as e:  # 解析失败也如实记录，别让它看起来像「没信号」
-        return {"_decoded": False, "err": str(e)[:100], "payload_len": len(payload),
-                "payload_prefix_hex": payload[:PREFIX_BYTES].hex()}
+    result = {"_decoded": False}
+    if cls is not None:
+        try:
+            return {"_decoded": True, "fields": _summarize(cls().parse(payload))}
+        except Exception as error:
+            result["err"] = str(error)[:100]
+    # 未定义类型和损坏样本都保留长度和前缀，后者额外标注解析错误。
+    return dict(result, payload_len=len(payload), payload_prefix_hex=payload[:PREFIX_BYTES].hex())
 
 
 def _scan_keywords(text: str, bucket: Dict[str, list], start: float) -> None:
@@ -216,7 +214,7 @@ def _install_recorder(raw_sink: Dict[str, list], raw_limit: int) -> None:
                 if len(rec["samples"]) < 3:
                     rec["samples"].append(_decode_sample(m.method, m.payload))
                 # 未解码 method → 留下完整 payload（供离线逆向字段结构）
-                name = m.method[len("Webcast"):] if m.method.startswith("Webcast") else m.method
+                name = m.method.removeprefix("Webcast")
                 if getattr(douyin_proto, name, None) is None:
                     lst = raw_sink.setdefault(m.method, [])
                     if len(lst) < raw_limit:
@@ -332,7 +330,7 @@ def main() -> int:
             names = collections.Counter(g["name"] for g in data["gifts"])
             print(f"  —— 礼物种类：{dict(names)}")
 
-    if raw_sink:
+    if raw_sink and args.raw_limit > 0:
         print("\n===== 未解码 method（proto 无类）完整载荷已存 =====")
         for name, lst in raw_sink.items():
             print(f"  {name}: {len(lst)} 条，首条 hex 前 60 字节：{lst[0]['hex'][:120]}")

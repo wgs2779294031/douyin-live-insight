@@ -472,3 +472,21 @@ def test_real_sdk_borrow_records_are_not_extra_usage_or_budget(tmp_path, sdk, mo
         assert all(path.read_bytes() == content for path, content in before.items())
     finally:
         router.close()
+
+
+def test_usage_limits_each_read_and_skips_a_long_line_as_one_bad_row(tmp_path, monkeypatch):
+    import io
+
+    limit = 1024 * 1024
+    content = ('{"ok":1}' + ' ' * (limit - 9) + '\n' + ' ' * (2 * limit) + '\n'
+               + ' ' * (limit + 1) + '{"not_another_row": true}\n{"ok":2}')
+
+    class Bounded(io.StringIO):
+        def readline(self, size=-1):
+            assert 0 < size <= limit + 1
+            return super().readline(size)
+
+    path = tmp_path / "llm_metrics_2026-11-15.jsonl"
+    monkeypatch.setattr(usage, "_metric_files", lambda _: [path])
+    monkeypatch.setattr(Path, "open", lambda *_args, **_kw: Bounded(content))
+    assert list(usage._metric_rows(tmp_path)) == [{"ok": 1}, None, {"ok": 2}]

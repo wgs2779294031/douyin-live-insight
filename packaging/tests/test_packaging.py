@@ -162,6 +162,20 @@ class PackagingTests(unittest.TestCase):
         facts = fixture_bundle(bad, symlink=True)
         self.reject("linked_or_special_member", bundle=bad, bundle_sha256=facts["bundle_sha256"])
 
+    def test_zip_requires_exact_parents_even_for_empty_directories(self):
+        for index, name in enumerate(("absent/empty/", "Payload/app/empty/", "payload/missing/file.txt")):
+            with self.subTest(name=name):
+                bad = self.work / f"parent-{index}.zip"
+                fixture_bundle(bad)
+                with zipfile.ZipFile(bad, "a") as archive:
+                    archive.writestr(name, b"")
+                self.reject("missing_directory_member", bundle=bad, bundle_sha256=digest_file(bad))
+
+    def test_matching_digest_does_not_replace_executable_header_check(self):
+        bad = self.work / "no-header.zip"
+        facts = fixture_bundle(bad, extra={"CustomerSetup.exe": b"synthetic plain text"})
+        self.reject("setup_not_windows_executable", bundle=bad, bundle_sha256=facts["bundle_sha256"])
+
     def test_member_bytes_must_match_manifest(self):
         bad = self.work / "tampered.zip"
         facts = fixture_bundle(bad, wrong_content=True)

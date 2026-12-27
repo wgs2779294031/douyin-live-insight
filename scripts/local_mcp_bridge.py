@@ -21,8 +21,8 @@ from local_process import listener_pid, same_identity
 from scripts import audio_cleanup, audio_segments as audio
 from scripts import material_common as common
 from scripts.record_io import identity_valid, signature
-from scripts.audio_storage import (CLEANUP_STATES, LOW_SPACE_BYTES, STATUS_COUNTS as _COUNTS, STORAGE_COUNTS as _STORAGE_COUNTS,
-                                   disk_sizes, segment_label, unsigned as _count)
+from scripts.audio_storage import (CLEANUP_STATES, LOW_SPACE_BYTES, recent_window, segment_label,
+                                   storage_view, unsigned as _count)
 from scripts.local_access import cookie_name
 from scripts.local_context import CONTEXT_FIELDS, CONTEXT_PATHS, valid_instance, valid_ports
 from scripts.material_common import (regular_file as _regular, safe_token as _token, timestamp as _number,
@@ -57,6 +57,10 @@ def _require(condition, code="response_invalid"):
 
 def _current_at(value, wall, ttl):
     return _number(value) is not None and common.finite(wall) and 0 <= wall - value <= ttl
+
+
+def _current_claim(raw, timestamp, wall, ttl):
+    return raw.get("verified") is True and raw.get("stale") is False and _current_at(timestamp, wall, ttl)
 
 
 def _decode(raw):
@@ -128,31 +132,23 @@ def _storage(raw, parent_current, wall):
         return None
     scan, disk = raw.get("scan"), raw.get("disk")
     _require(isinstance(scan, dict) and isinstance(disk, dict))
-    snapshot_at, updated, sampled = _number(raw.get("snapshot_at")), _number(scan.get("updated_at")), _number(disk.get("sampled_at"))
-    verified = (parent_current and raw.get("verified") is True and raw.get("stale") is False
-                and _current_at(snapshot_at, wall, 15.0) and updated == snapshot_at)
-    disk_current = (parent_current and disk.get("verified") is True and disk.get("stale") is False
-                    and _current_at(sampled, wall, 60.0))
-    free, total = disk_sizes(disk.get("free_bytes"), disk.get("total_bytes"))
-    disk_error = _token(disk.get("error"))
-    if free is None or disk_error or disk.get("threshold_bytes") != LOW_SPACE_BYTES:
-        disk_current = False
-    values = {key: _count(raw.get(key), 1000000000) for key in _STORAGE_COUNTS}
-    audio_bytes = _count(raw.get("audio_bytes"))
+    result = storage_view(raw, scan, disk, _number)
+    snapshot_at, sample = result["snapshot_at"], result["disk"]
+    if parent_current and _current_claim(raw, snapshot_at, wall, 15.0) and result["scan"]["updated_at"] == snapshot_at:
+        result.update(verified=True, stale=False)
+    sample["error"] = _token(disk.get("error"))
+    disk_current = bool(parent_current and _current_claim(disk, sample["sampled_at"], wall, 60.0)
+                        and sample["free_bytes"] is not None and not sample["error"]
+                        and disk.get("threshold_bytes") == LOW_SPACE_BYTES)
+    if disk_current and type(disk.get("low_space")) is bool:
+        sample["low_space"] = disk["low_space"]
+    result["disk"] = {"verified": disk_current, "stale": not disk_current, **sample}
     last = raw.get("last_cleanup")
-    last = ({"at": _number(last.get("at")), **segment_label(last),
-             "state": last["state"], "reason": _token(last.get("reason"))}
-            if isinstance(last, dict) and last.get("state") in CLEANUP_STATES else None)
-    return {"schema": 1, "verified": bool(verified), "stale": not bool(verified), "snapshot_at": snapshot_at,
-            "audio_bytes": audio_bytes, **values,
-            "scan": {"partial": scan.get("partial") is not False or any(value is None for value in values.values()) or audio_bytes is None,
-                     "limited": scan.get("limited") is True,
-                     "checked": _count(scan.get("checked"), 1000000000), "started_at": _number(scan.get("started_at")),
-                     "updated_at": updated, "last_complete_at": _number(scan.get("last_complete_at")),
-                     "approximate": True, "counts_scope": "scan_round"},
-            "disk": {"verified": bool(disk_current), "stale": not bool(disk_current), "free_bytes": free, "total_bytes": total,
-                     "threshold_bytes": LOW_SPACE_BYTES, "low_space": disk.get("low_space") if disk_current and type(disk.get("low_space")) is bool else None,
-                     "sampled_at": sampled, "error": disk_error}, "last_cleanup": last}
+    result["last_cleanup"] = None
+    if isinstance(last, dict) and last.get("state") in CLEANUP_STATES:
+        result["last_cleanup"] = {"at": _number(last.get("at")), **segment_label(last),
+                                  "state": last["state"], "reason": _token(last.get("reason"))}
+    return result
 
 
 def _asr(value, wall):
@@ -164,16 +160,12 @@ def _asr(value, wall):
     counts, scan = raw.get("counts"), raw.get("scan")
     _require(isinstance(counts, dict) and isinstance(scan, dict))
     snapshot_at = _number(raw.get("snapshot_at"))
-    current = raw["verified"] and not raw["stale"]
     # Completion can only downgrade the manager's claim, never promote a stale
     # or rejected generation/sequence or create another sequence watermark.
-    current = current and _current_at(snapshot_at, wall, 15.0)
-    return {"state": raw["state"], "resource_held": raw["resource_held"], "verified": bool(current), "stale": not bool(current),
+    current = _current_claim(raw, snapshot_at, wall, 15.0)
+    return {"state": raw["state"], "resource_held": raw["resource_held"], "verified": current, "stale": not current,
             "no_progress": raw["no_progress"], "snapshot_at": snapshot_at, "sequence": _count(raw.get("sequence")), "generation": generation,
-            "counts": {key: _count(counts.get(key), 1000000000) for key in _COUNTS},
-            "scan": {"partial": scan.get("partial") is not False, "limited": scan.get("limited") is True,
-                     "checked": _count(scan.get("checked"), 1000000000), "last_complete_at": _number(scan.get("last_complete_at")),
-                     "counts_scope": "recent_window", "sample_limit": 256},
+            **recent_window(counts, scan, _number(scan.get("last_complete_at"))),
             "current": _current(raw.get("current")), "error": _token(raw.get("error")), "next_condition": _token(raw.get("next_condition")),
             "next_retry_at": _number(raw.get("next_retry_at")), "last_progress_at": _number(raw.get("last_progress_at")),
             "last_completed_at": _number(raw.get("last_completed_at")), "storage": _storage(raw.get("storage"), current, wall)}

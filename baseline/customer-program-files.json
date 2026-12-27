@@ -373,8 +373,8 @@
     },
     {
       "path": "llm_client.py",
-      "bytes": 69594,
-      "sha256": "8f10646848388ee6683d1f148ceefaa0d7045895888b9453036e430d193d9d2f"
+      "bytes": 69994,
+      "sha256": "cc4498a5d15be96e7bf556dda1b75a3c85310366b9116a46c932a87bcae2538c"
     },
     {
       "path": "llm_pricing.py",
@@ -383,8 +383,8 @@
     },
     {
       "path": "llm_service.py",
-      "bytes": 67699,
-      "sha256": "76c591c1f926b1cf3a172fed35e16d2d2b80d71a68d95c08ed3c6b11a1f98d8a"
+      "bytes": 68020,
+      "sha256": "0f343ce457609e9515f7d10568be3d2566ae73e67db55b140c81633e41a15ceb"
     },
     {
       "path": "main.py",
@@ -433,8 +433,8 @@
     },
     {
       "path": "room_runtime.py",
-      "bytes": 33243,
-      "sha256": "2123f658ab7b307be87e372cdee1059555386e15d92240c92b952b97813352bd"
+      "bytes": 33295,
+      "sha256": "2a68bb420110113eda881cd97dd2c924240eb06b3d4bd1115c0a0a10e6aeafd4"
     },
     {
       "path": "runtime-bootstrap/sitecustomize.py",
@@ -443,8 +443,8 @@
     },
     {
       "path": "scripts/anchor_manager.py",
-      "bytes": 28131,
-      "sha256": "1b7570e0742d1e855e107e6910075329db03e57b2e055cbe2af25167423df73f"
+      "bytes": 27736,
+      "sha256": "882d4dd9d738c3c7d2d5745aa297f761cace9708dfe579790c688dd4ee7d8fdd"
     },
     {
       "path": "scripts/anchor_roster.py",
@@ -463,8 +463,8 @@
     },
     {
       "path": "scripts/asr_sweep.py",
-      "bytes": 52307,
-      "sha256": "be44a244004f8154c2b7756f953f8486cfc1c7fc2ae17c4ed575a8e60441936b"
+      "bytes": 51812,
+      "sha256": "8487d5b6f66d806253bc2a5d6aadd6a896d1716aeae0d9ae13a1428d9535eb50"
     },
     {
       "path": "scripts/asr_worker.py",
@@ -493,13 +493,13 @@
     },
     {
       "path": "scripts/audio_storage.py",
-      "bytes": 9903,
-      "sha256": "655dfba645e6470e203400dd1d747566934c3c416d9b7c83a8c2d29b138ea055"
+      "bytes": 11569,
+      "sha256": "d682f0ee24ac6879041e3f5db3596fd8bad376f816e793ea1d754bf5680dd5e8"
     },
     {
       "path": "scripts/backfill_tasks.py",
-      "bytes": 34824,
-      "sha256": "56d2361faace58b5d22dd8a56453e7328996b61ce749669a4630ba331b6e3f61"
+      "bytes": 34489,
+      "sha256": "afff5c96abdc72b73adbce7c5b7f66714d35322e740b1cd483d9fe8bb0f92422"
     },
     {
       "path": "scripts/board_alert.py",
@@ -518,8 +518,8 @@
     },
     {
       "path": "scripts/board_llm.py",
-      "bytes": 40592,
-      "sha256": "3fdbd4762229724fc22573e90626928300f37b6fb0f9dc315bcf285e7ce9142b"
+      "bytes": 40602,
+      "sha256": "fe123b1727cd3aa8b00ea4185bcce723ed42b0cb32f67a37408941eca300a154"
     },
     {
       "path": "scripts/board_review.py",
@@ -528,8 +528,8 @@
     },
     {
       "path": "scripts/board_usage.py",
-      "bytes": 21480,
-      "sha256": "6c5158d16f3d109e156b7916eb4c849ed4dc5cdb83eb2f82f11fc8d9606590c4"
+      "bytes": 21836,
+      "sha256": "75db9a6eaa6b7e0df8a013540e3bb8dd20626a3f54b3f9e9c92a0a335bca098f"
     },
     {
       "path": "scripts/capture_stream.mjs",
@@ -543,8 +543,8 @@
     },
     {
       "path": "scripts/customer_bundle.py",
-      "bytes": 34822,
-      "sha256": "67affef923ce0a21bb09f5ecf4da79b1fe7d750e25a804c4a9281b9589d5a868"
+      "bytes": 34448,
+      "sha256": "c04d79d6283f624000e360a7cce44451bf1f52bd8fc001bc5d1bfb6f521bb07b"
     },
     {
       "path": "scripts/dashboard.py",
@@ -563,13 +563,13 @@
     },
     {
       "path": "scripts/local_app.py",
-      "bytes": 53619,
-      "sha256": "972f4459a9dcc80faeee674e71df768ab0afacf0cfc5d3db2d3809da2085a449"
+      "bytes": 53814,
+      "sha256": "ba5ecfd00ed51ac60c22e60c1965680546b364b51df081542dc0cb1145ada466"
     },
     {
       "path": "scripts/local_asr.py",
-      "bytes": 42870,
-      "sha256": "b96b530b162b337b163b239e3cc6aa520f534d5f622e84c7ab3fea80ba243b8c"
+      "bytes": 41466,
+      "sha256": "3e0c2d26e30c9e4f073d4b551e11741cb7e5887ba058dd25d9f71d540c49321e"
     },
     {
       "path": "scripts/local_autostart.py",
@@ -628,8 +628,8 @@
     },
     {
       "path": "scripts/local_mcp_bridge.py",
-      "bytes": 23799,
-      "sha256": "f3bac5593521173528ec1fd2f651d29f36eb19eb73444e85fa26d071f699f841"
+      "bytes": 22525,
+      "sha256": "936ede2aa4dfae4e679581f85204e138feca8617cdd6d177f5bb9b0fd60daa4f"
     },
     {
       "path": "scripts/local_mcp_data.py",
@@ -658,8 +658,8 @@
     },
     {
       "path": "scripts/material_query.py",
-      "bytes": 21505,
-      "sha256": "a893a57d024be769c6b5acae377e4023cf9dcadaab581b253317686fffdf94de"
+      "bytes": 21488,
+      "sha256": "56854111a60fbdbe3956fa9e25ce567acc83a769843783ec381e8cd154f67910"
     },
     {
       "path": "scripts/monitoring_alerts.py",
@@ -678,8 +678,8 @@
     },
     {
       "path": "scripts/portrait_backfill.py",
-      "bytes": 21170,
-      "sha256": "bbf407832951e3cb8d072ad6d2b3b3b05bd343dc7be31dc953f3943fabc0b217"
+      "bytes": 20707,
+      "sha256": "ae54dc5e4e6894a11a5840e4f2c8c9cef8a38bd27a44707c713228258fb5a6c5"
     },
     {
       "path": "scripts/process_info.py",
@@ -688,13 +688,13 @@
     },
     {
       "path": "scripts/record_io.py",
-      "bytes": 4407,
-      "sha256": "14be63c7722d15d8c8077c0b8169c31d05b5359110e4c5093b46456101573020"
+      "bytes": 5462,
+      "sha256": "00b777764fccf24a5881b045a50d37f69ccc628e1b30c188f0188fff5f3c85d9"
     },
     {
       "path": "scripts/run_watchdog.py",
-      "bytes": 34264,
-      "sha256": "2d1374fb3dc4837ee317be295465c4bbdc8d795021fb34b64157ea10f236f957"
+      "bytes": 34719,
+      "sha256": "4436134ddcbc483e2ecfef6e8c1b417e312e4d8aaec92ff57b5ab611077b60cc"
     },
     {
       "path": "scripts/stream_dns_query.py",
@@ -718,18 +718,18 @@
     },
     {
       "path": "scripts/stream_recorder.py",
-      "bytes": 58249,
-      "sha256": "233ba3cfb83578e345f08f2ff69797b771262c61679bfdb3d16fefb661466aa6"
+      "bytes": 57110,
+      "sha256": "4d8591721d3b8468a28ea3b16b01fcc8c047733577d64245440914f01fa32bfb"
     },
     {
       "path": "scripts/transcribe_backfill.py",
-      "bytes": 19145,
-      "sha256": "6d59536a5a8f4d017622f0f644cd70879034a740096f4d51df5357f06e5f73b8"
+      "bytes": 19538,
+      "sha256": "d7d8ddc739cf5759f173c22876245d1b946ad0d5c2e938d3228e3829c2f720c3"
     },
     {
       "path": "scripts/transcript_results.py",
-      "bytes": 25672,
-      "sha256": "9a83619f6012b6ed3ac0c33c907a15de7abedacb9467c25f845fc9384d5b833a"
+      "bytes": 25890,
+      "sha256": "f4920b0d5b28d9017466861b69462106de37d40625bce4d44aec8686c6c9a360"
     },
     {
       "path": "scripts/watch_anchor_live.py",

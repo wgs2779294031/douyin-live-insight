@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import sys
 import threading
 
 import pytest
@@ -342,6 +343,34 @@ def test_missing_audio_preserves_result_and_text_but_cannot_redo_or_cleanup(day)
     assert results.process_segment(data, folder, name, never, "model", force=True)["state"] == "source_unconfirmed"
     results.rebuild_projection(data, folder)
     assert speech.read_bytes() == previous
+
+
+@pytest.mark.parametrize("reason", ["source_missing", "source_changed"])
+def test_cli_and_directory_reject_unexplained_audio_loss_with_intact_text(day, monkeypatch, capsys, reason):
+    from scripts import transcribe_backfill as tb
+
+    data, folder = day
+    name = committed(day)
+    results.rebuild_projection(*day)
+    source = folder / name
+    retained = source.rename(source.with_suffix(".retained"))
+    if reason == "source_changed":
+        source.write_bytes(retained.read_bytes())
+        info = retained.stat()
+        os.utime(source, ns=(info.st_atime_ns, info.st_mtime_ns))
+    before = {path: path.read_bytes() for path in data.rglob("*") if path.is_file()}
+    item, = results.directory_status(*day)
+    assert item["current_result"] and item["projection_ready"] and not item["history_usable"]
+    assert item["state"] == item["reason"] == reason
+    monkeypatch.setattr(tb, "DATA", data)
+    monkeypatch.setattr(sys, "argv", ["transcribe_backfill", "--verify"])
+    assert tb.main() == 1
+    assert json.loads(capsys.readouterr().out)["state"] == reason
+    monkeypatch.setattr(sys, "argv", ["transcribe_backfill", "--list"])
+    assert tb.main() == 0
+    row, summary = capsys.readouterr().out.splitlines()
+    assert json.loads(row)["state"] == reason and "未确认完成合计 1 片" in summary
+    assert before == {path: path.read_bytes() for path in data.rglob("*") if path.is_file()}
 
 
 def test_valid_no_speech_is_success_but_small_or_undecoded_is_not(day):

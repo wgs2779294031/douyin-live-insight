@@ -424,8 +424,25 @@ def read_usage(data_dir, call_date=None, *, tag=None, task_id=None, purpose=None
                       data_date=data_date)
 
 
+def _metric_lines(stream, limit=1024 * 1024):
+    """Consume an oversized line once without first loading its entire contents."""
+    while line := stream.readline(limit + 1):
+        if len(line) > limit:
+            blank = line.isspace()
+            while line and not line.endswith("\n"):
+                line = stream.readline(limit + 1)
+                blank = blank and not line.strip()
+            if not blank:
+                yield None
+        elif line.strip():
+            try:
+                yield json.loads(line)
+            except (ValueError, TypeError, RecursionError):
+                yield None
+
+
 def _metric_rows(data_dir):
-    """Stream metrics, distinguishing malformed rows from an unreadable file."""
+    """A missing file is a coverage gap, distinct from a malformed row."""
     try:
         for path in _metric_files(data_dir):
             if path.is_symlink():
@@ -433,12 +450,7 @@ def _metric_rows(data_dir):
                 continue
             try:
                 with path.open(encoding="utf-8-sig") as stream:
-                    for line in stream:
-                        if line.strip():
-                            try:
-                                yield json.loads(line) if len(line) <= 1024 * 1024 else None
-                            except (ValueError, TypeError):
-                                yield None
+                    yield from _metric_lines(stream)
             except (OSError, UnicodeError):
                 yield _INCOMPLETE_FILE
     except OSError:

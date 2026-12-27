@@ -18,6 +18,32 @@ from scripts import asr_protocol as protocol
 from test_local_app import make_context, wait_for
 
 
+def test_worker_scan_defaults_and_constraints_are_independent_of_disk_samples():
+    from local_asr import _summary
+
+    storage = {"schema": 1, "snapshot_at": 100, "audio_bytes": 2**53 - 1, "audio_files": 10**9,
+               "transcription_pending": 0, "cleanup_pending": 0, "cleanup_blocked": 0, "cleanup_failed": 0,
+               "scan": {"started_at": 98, "updated_at": 100, "last_complete_at": 101,
+                        "checked": 1, "partial": False, "private": "omit"},
+               "disk": {"free_bytes": 1, "total_bytes": 2, "sampled_at": 99, "error": "", "low_space": False},
+               "last_cleanup": {"at": 98, "state": "kept", "reason": "generated_token",
+                                "segment": "seg_" + "1" * 61, "path": "omit"}}
+    raw = {"storage": storage, "scan": {"checked": True, "last_complete_at": 103}}
+    safe = _summary(raw, 100)
+    assert safe["scan"]["checked"] == 0 and safe["scan"]["last_complete_at"] is None
+    result = safe["storage"]
+    assert not result["scan"]["partial"] and result["scan"]["last_complete_at"] is None
+    assert result["disk"]["low_space"] is True and not result["disk"]["verified"]
+    assert result["last_cleanup"]["segment"] == storage["last_cleanup"]["segment"][:64]
+    assert result["last_cleanup"]["reason"] == "cleanup_unconfirmed" and "omit" not in json.dumps(safe)
+    storage["scan"]["started_at"] = 101
+    storage["last_cleanup"]["at"] = 103
+    storage["disk"]["free_bytes"] = True
+    result = _summary(raw, 102)["storage"]
+    assert result["scan"]["started_at"] is None and result["scan"]["partial"]
+    assert result["disk"]["error"] == "disk_sample_invalid" and result["last_cleanup"] is None
+
+
 class Job:
     def __init__(self):
         self.count, self.forced = 1, 0

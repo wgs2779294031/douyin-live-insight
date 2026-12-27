@@ -223,19 +223,18 @@ class ValidatedBundle:
             else:
                 require(kind != stat.S_IFDIR, "invalid_file_member")
                 files[name] = info
+        # Directory entries must have parents too. One exact lookup per member
+        # checks the entire chain, including the spelling of empty directories.
         for name in (*files, *directories):
-            parts = name.split("/")
-            require(all("/".join(parts[:n]) in directories for n in range(1, len(parts))),
-                    "missing_directory_member")
+            require("/" not in name or name.rpartition("/")[0] in directories, "missing_directory_member")
         require("bundle.manifest.json" in files and files["bundle.manifest.json"].file_size <= MAX_MANIFEST,
                 "bundle_manifest_missing")
         self.manifest_raw = self.zip.read("bundle.manifest.json")
         self.manifest = read_json_bytes(self.manifest_raw)
         manifest = self.manifest
         require(isinstance(manifest, dict) and type(manifest.get("schema")) is int
-                and manifest["schema"] == 1 and manifest.get("kind") == "customer_bundle",
-                "bundle_manifest_invalid")
-        require(isinstance(manifest.get("version"), str) and isinstance(manifest.get("channel"), str),
+                and manifest["schema"] == 1 and manifest.get("kind") == "customer_bundle"
+                and isinstance(manifest.get("version"), str) and isinstance(manifest.get("channel"), str),
                 "bundle_manifest_invalid")
         rows, dirs = manifest.get("files"), manifest.get("directories")
         require(isinstance(rows, list) and isinstance(dirs, list), "bundle_manifest_invalid")
@@ -252,10 +251,10 @@ class ValidatedBundle:
             declared[name] = row
         normalized = [relative_name(name) for name in dirs]
         require(len(normalized) == len(set(name.casefold() for name in normalized)), "duplicate_manifest_path")
-        require(set(files) == set(declared) | {"bundle.manifest.json"}
+        require(files.keys() == declared.keys() | {"bundle.manifest.json"}
                 and directories == set(normalized), "bundle_inventory_mismatch")
         self.manifest_sha256 = hashlib.sha256(self.manifest_raw).hexdigest()
-        self.expected_files = dict(declared)
+        self.expected_files = declared
         self.expected_files["bundle.manifest.json"] = {
             "path": "bundle.manifest.json", "bytes": len(self.manifest_raw), "sha256": self.manifest_sha256}
         verify_members(self.zip, self.expected_files, "member")

@@ -62,7 +62,7 @@ bootstrap_entry()
 from watch_anchor_live import classify_env_failure, is_confirmed_offline, resolve_node as _resolve_node
 from file_lock import FileLock, atomic_json, file_lock
 from scripts.process_info import pid_alive, process_create_time as _process_created_at
-from scripts.record_io import finite
+from scripts.record_io import aac_fields, finite, flv_offset, flv_tag
 from scripts.watch_records import recent_rows
 from scripts import audio_segments
 from scripts.local_context import (activate_customer_environment, browser_owner_valid, customer_stop_requested,
@@ -490,20 +490,14 @@ class FlvSegWriter:
         self.seg_index = 0  # Allocation consults the durable counter at creation.
         self.seg_start_wall: Optional[float] = None
         self.seg_start_tagms: Optional[int] = None
-        self.seg_bytes = 0
-        self.total_bytes = 0
+        self.seg_bytes = self.total_bytes = 0
         self.segments: List[Dict[str, Any]] = []
         self._tags_in_seg = 0
-        self._script_init = None
-        self._aac_init = None
-        self._aac_config = None
+        self._script_init = self._aac_init = self._aac_config = None
         self.connection_id = 0
         self.connection_active = False
-        self.connection_started_at = None
-        self.connection_audio_at = None
-        self.last_valid_audio_at = None
-        self.valid_audio_packets = 0
-        self.valid_audio_bytes = 0
+        self.connection_started_at = self.connection_audio_at = self.last_valid_audio_at = None
+        self.valid_audio_packets = self.valid_audio_bytes = 0
         self.parser_error = None
         self.progress = self.stop_check = None
         self.closure_errors = []
@@ -615,15 +609,15 @@ class FlvSegWriter:
             self.log("⚠️ 分片闭合记录发布失败，音频保留且来源未确认：%s (%s)" % (self._cur_name, reason))
 
     def _need_rotate(self) -> bool:
-        if self.fh is None:
-            return True
-        return (now() - (self.seg_start_wall or now())) >= self.seg_seconds
+        return self.fh is None or now() - (self.seg_start_wall or now()) >= self.seg_seconds
 
     def _remember_init(self, raw: bytes, ttype: int, data: bytes) -> None:
         if ttype == TAG_SCRIPT and self._valid_metadata(data):
             self._script_init = raw
         elif ttype == TAG_AUDIO and data[1] == 0:
             self._aac_init, self._aac_config = raw, data[2:]
+        else:
+            return
         self.init_tags = [t for t in (self._script_init, self._aac_init) if t is not None]
 
     @staticmethod
@@ -639,27 +633,71 @@ class FlvSegWriter:
     def _valid_aac_config(config: bytes) -> bool:
         if not 2 <= len(config) <= 64:
             return False
-        object_type = config[0] >> 3
-        frequency_index = ((config[0] & 7) << 1) | (config[1] >> 7)
-        channel_config = (config[1] >> 3) & 15
+        object_type, frequency_index, channel_config = aac_fields(config)
         # Reject reserved values; retain ordinary AAC LC, HE and other defined profiles.
-        if object_type not in (1, 2, 3, 4, 5, 6, 7, 17, 19, 20, 21, 22, 23, 29):
-            return False
-        if frequency_index in (13, 14) or channel_config > 7:
+        if channel_config > 7 or object_type not in (1, 2, 3, 4, 5, 6, 7, 17, 19, 20, 21, 22, 23, 29):
             return False
         if frequency_index == 15:
-            if len(config) < 5:
-                return False
             explicit_rate = (int.from_bytes(config[:5], "big") >> 7) & 0xFFFFFF
-            if not 1 <= explicit_rate <= 384000:
-                return False
+            return len(config) >= 5 and 1 <= explicit_rate <= 384000
+        return frequency_index <= 12
+
+    def _read_header(self):
+        if len(self.buf) < 9:
+            return
+        try:
+            offset = flv_offset(self.buf)
+        except ValueError as error:
+            self._invalid(str(error))
+        if len(self.buf) >= offset + 4:
+            if self.buf[offset:offset + 4] != b"\0\0\0\0":
+                self._invalid("invalid_first_previous_size")
+            del self.buf[:offset + 4]
+            self.header_seen = True
+
+    def _accept_audio(self, data):
+        """Validate before rotating. A repeated decoder configuration consumes no quota."""
+        if len(data) < 3 or data[0] >> 4 != 10 or data[1] not in (0, 1):
+            self._invalid("invalid_aac_tag")
+        if data[1] == 1:
+            if self._aac_config is None:
+                self._invalid("aac_config_missing")
+            return True
+        config = data[2:]
+        if not self._valid_aac_config(config):
+            self._invalid("invalid_aac_config")
+        if config == self._aac_config:
+            return False
+        if self._aac_config is not None:
+            self._close_seg()
+            self._aac_init = self._aac_config = None
+            self.init_tags = [self._script_init] if self._script_init else []
         return True
 
-    # -- 对外 --------------------------------------------------------
+    def _write_tag(self, raw, ttype, tagms):
+        data = raw[11:-4] if ttype != TAG_VIDEO else b""
+        if ttype == TAG_AUDIO and not self._accept_audio(data):
+            return False
+        # Replay old initialization before registering this tag, never twice.
+        if self._need_rotate():
+            self._rotate()
+            self.seg_start_tagms = tagms
+        self._remember_init(raw, ttype, data)
+        self.fh.write(raw)
+        self.seg_bytes += len(raw)
+        self.total_bytes += len(raw)
+        self._tags_in_seg += 1
+        if ttype == TAG_AUDIO and data[1] == 1:
+            self.last_valid_audio_at = self.connection_audio_at = now()
+            self.valid_audio_packets += 1
+            self.valid_audio_bytes += len(data) - 2
+            self.parser_error = None
+            self._publish(phase="recording")
+        return True
+
     def feed(self, chunk: bytes) -> None:
-        # Preserve the one-stream helper API, but all subsequent streams require
-        # explicit begin_connection(), including after an error or close.
-        if self.connection_id == 0:
+        """One implicit connection for compatibility. Errors and reconnects require begin_connection()."""
+        if not self.connection_id:
             self.begin_connection()
         if not self.connection_active:
             raise FlvParseError("connection_not_started")
@@ -667,77 +705,24 @@ class FlvSegWriter:
         if len(self.buf) > self.MAX_BUFFER_BYTES:
             self._invalid("buffer_limit")
         if not self.header_seen:
-            if len(self.buf) < 9:
+            self._read_header()
+            if not self.header_seen:
                 return
-            if self.buf[:3] != b"FLV" or self.buf[3] != 1 or self.buf[4] & ~5:
-                self._invalid("invalid_flv_header")
-            hdr_len = int.from_bytes(self.buf[5:9], "big")
-            if not 9 <= hdr_len <= 4096:
-                self._invalid("invalid_header_length")
-            if len(self.buf) < hdr_len + 4:
-                return
-            if self.buf[hdr_len:hdr_len + 4] != b"\0\0\0\0":
-                self._invalid("invalid_first_previous_size")
-            del self.buf[:hdr_len + 4]
-            self.header_seen = True
         while len(self.buf) >= 11:
-            ttype = self.buf[0]
-            if ttype not in (TAG_AUDIO, TAG_VIDEO, TAG_SCRIPT):
-                self._invalid("invalid_tag_type")
-            size = int.from_bytes(self.buf[1:4], "big")
-            if not 1 <= size <= self.MAX_TAG_BYTES[ttype]:
-                self._invalid("invalid_tag_size")
-            if self.buf[8:11] != b"\0\0\0":
-                self._invalid("invalid_stream_id")
-            tagms = int.from_bytes(self.buf[4:7], "big") | (self.buf[7] << 24)
-            total = 11 + size + 4
-            if len(self.buf) < total:
+            try:
+                ttype, size, tagms = flv_tag(self.buf, self.MAX_TAG_BYTES)
+            except ValueError as error:
+                self._invalid(str(error))
+            end = 11 + size
+            if len(self.buf) < end + 4:
                 break
-            if int.from_bytes(self.buf[total - 4:total], "big") != 11 + size:
+            if int.from_bytes(self.buf[end:end + 4], "big") != end:
                 self._invalid("invalid_previous_tag_size")
-            # Drop video only after validation, without copying its payload.
-            raw = bytes(self.buf[:total]) if ttype != TAG_VIDEO or self.keep_video else b""
-            data = raw[11:-4]
-            del self.buf[:total]
-            is_audio = False
-            if ttype == TAG_AUDIO:
-                if len(data) < 3 or data[0] >> 4 != 10 or data[1] not in (0, 1):
-                    self._invalid("invalid_aac_tag")
-                if data[1] == 0:
-                    config = data[2:]
-                    if not self._valid_aac_config(config):
-                        self._invalid("invalid_aac_config")
-                    if config == self._aac_config:
-                        # No need to append identical initialization, even when
-                        # timestamps differ. Rotation replays the cached one once.
-                        continue
-                    if self._aac_config is not None:
-                        # A configuration change starts a new independently decodable
-                        # segment; never replay the obsolete sequence header into it.
-                        self._close_seg()
-                        self._aac_init = self._aac_config = None
-                        self.init_tags = [self._script_init] if self._script_init else []
-                else:
-                    if self._aac_config is None:
-                        self._invalid("aac_config_missing")
-                    is_audio = True
-            if raw:
-                # 先决定是否换片（换片会重放 init_tags），再登记 init tag —— 顺序不能反，
-                # 否则首片会把本条 tag 既当 init 重放一遍、又被写一遍（重复 28 字节）。
-                if self._need_rotate():
-                    self._rotate()
-                    self.seg_start_tagms = tagms
-                self._remember_init(raw, ttype, data)
-                self.fh.write(raw)
-                self.seg_bytes += len(raw)
-                self.total_bytes += len(raw)
-                self._tags_in_seg += 1
-                if is_audio:
-                    self.last_valid_audio_at = self.connection_audio_at = now()
-                    self.valid_audio_packets += 1
-                    self.valid_audio_bytes += len(data) - 2
-                    self.parser_error = None
-                    self._publish(phase="recording")
+            # Validate the trailer even for discarded video. Keep a single copy of retained tags.
+            raw = bytes(memoryview(self.buf)[:end + 4]) if ttype != TAG_VIDEO or self.keep_video else None
+            del self.buf[:end + 4]
+            if raw and not self._write_tag(raw, ttype, tagms):
+                continue
             if self.total_bytes >= self.quota_bytes:
                 raise QuotaExceeded()
         self._publish()

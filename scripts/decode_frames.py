@@ -39,6 +39,7 @@ from typing import Any, Dict, List
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from protobuf.douyin import PushFrame, Response  # noqa: E402
+from report_utils import iter_jsonl
 from browser_tools import resolve_capture  # noqa: E402
 
 # 主链路已稳定解析的 method（其余都是「值得看一眼」的）
@@ -66,35 +67,21 @@ def main() -> int:
     path = _resolve(args.jsonl)
     methods: collections.Counter = collections.Counter()
     raw: Dict[str, List[Dict[str, Any]]] = {}
-    n_frames = n_msgs = n_bad = 0
+    n_frames = n_bad = 0
 
-    for line in path.read_text(encoding="utf-8").splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        f = json.loads(line)
+    for f in iter_jsonl(path, skip_errors=()):
         if f.get("opcode") != 2:          # 2 = binary；1 = text（心跳/ack 多为 text）
             continue
         n_frames += 1
         try:
-            pf = PushFrame().parse(base64.b64decode(f["payloadData"]))
-        except Exception:
-            n_bad += 1
-            continue
-        payload = pf.payload
-        if payload[:2] == b"\x1f\x8b":
-            try:
+            payload = PushFrame().parse(base64.b64decode(f["payloadData"])).payload
+            if payload.startswith(b"\x1f\x8b"):
                 payload = gzip.decompress(payload)
-            except Exception:
-                n_bad += 1
-                continue
-        try:
             resp = Response().parse(payload)
         except Exception:
             n_bad += 1
             continue
         for m in resp.messages_list:
-            n_msgs += 1
             methods[m.method] += 1
             if m.method in _MAIN_CHAIN:
                 continue
@@ -102,6 +89,7 @@ def main() -> int:
             if len(bucket) < args.max_raw:
                 bucket.append({"len": len(m.payload), "hex": m.payload.hex()})
 
+    n_msgs = sum(methods.values())
     out = {
         "file": str(path),
         "frames": n_frames,
@@ -119,7 +107,7 @@ def main() -> int:
         for name, cnt in methods.most_common():
             mark = "" if name in _MAIN_CHAIN else "  ★非主链路"
             print(f"  {cnt:>6}  {name}{mark}")
-        if raw:
+        if raw and args.max_raw > 0:
             print("非主链路 method 完整载荷已留：")
             for name, items in raw.items():
                 print(f"  · {name}（{len(items)} 条，首条 {items[0]['len']}B）")

@@ -46,17 +46,22 @@ INSTALL_PATHS = {
 CONTEXT_PATHS = ('root','config','data','roster','dist','python','profile')
 GATE_FILES = ('admission.lock','code.lease','maintenance.json','spawn-ledger.json')
 DOCTOR_TEMPLATE = 'app/baseline/installation-layout.example.json'
-DOCTOR_KEY_FILES = frozenset({
-    DOCTOR_TEMPLATE, 'entry/CustomerLauncher.exe', 'entry/CustomerLauncherW.exe',
-    'app/scripts/local_app.py', 'app/scripts/local_mcp.py', 'app/scripts/local_doctor.py',
-    'app/scripts/local_installation.py', 'app/web/dist/index.html',
-    'runtime/python/python.exe', 'runtime/python/pythonw.exe', 'runtime/python/python314.dll',
-    'runtime/python/python314.zip', 'runtime/python/python314._pth',
-    'runtime/python/Lib/site-packages/sitecustomize.py',
-    'runtime/node/node.exe', 'runtime/ffmpeg/ffmpeg.exe',
-    *(f'assets/models/faster-whisper-small/{name}' for name in
-      ('config.json', 'model.bin', 'tokenizer.json', 'vocabulary.txt')),
-})
+_DOCTOR_COMPONENTS = {
+    DOCTOR_TEMPLATE: 'installation_template',
+    'app/web/dist/index.html': 'board_dist',
+    'runtime/python/python.exe': 'python',
+    'runtime/python/pythonw.exe': 'pythonw',
+    'runtime/node/node.exe': 'node',
+    'runtime/ffmpeg/ffmpeg.exe': 'ffmpeg',
+    **dict.fromkeys(REQUIRED_COMPONENTS['entry'], 'launcher'),
+    **dict.fromkeys(('app/scripts/local_app.py', 'app/scripts/local_mcp.py', 'app/scripts/local_doctor.py',
+                     'app/scripts/local_installation.py'), 'application_code'),
+    **dict.fromkeys(('runtime/python/python314.dll', 'runtime/python/python314.zip', 'runtime/python/python314._pth',
+                     'runtime/python/Lib/site-packages/sitecustomize.py'), 'private_python_dependencies'),
+    **{f'assets/models/faster-whisper-small/{name}': 'model_files'
+       for name in ('config.json', 'model.bin', 'tokenizer.json', 'vocabulary.txt')},
+}
+DOCTOR_KEY_FILES = frozenset(_DOCTOR_COMPONENTS)
 
 
 class BundleError(ValueError):
@@ -137,16 +142,16 @@ def disjoint(*paths):
     with ExitStack() as guards:
         values = [_physical_path(absolute(path), guards) for path in paths]
         for left, right in combinations(values, 2):
-            aliases = (_prefix(left['parts'], right['parts']) or _prefix(right['parts'], left['parts'])
+            aliases = (_overlap(left['parts'], right['parts'])
                 or (left['exists'] and left['identity'] in right['ancestors'])
                 or (right['exists'] and right['identity'] in left['ancestors'])
-                or (left['identity'] == right['identity'] and
-                    (_prefix(left['missing'], right['missing']) or _prefix(right['missing'], left['missing']))))
+                or (left['identity'] == right['identity'] and _overlap(left['missing'], right['missing'])))
             require(not aliases, 'install_path_overlap')
 
 
-def _prefix(parent, child):
-    return len(parent) <= len(child) and child[:len(parent)] == parent
+def _overlap(left, right):
+    depth = min(len(left), len(right))
+    return left[:depth] == right[:depth]
 
 
 def _final_path(kernel, handle):
@@ -205,9 +210,8 @@ def _physical_path(path, guards):
     parts = path.parts[1:]
     missing = ()
     for index in range(len(parts) + 1):
-        record = {}
-        identity = guards.enter_context(guard_directory(current, _record=record))
-        ancestors.append((identity['volume_serial'], identity['file_id']))
+        record = guards.enter_context(_guard_file_record(current, directory=True))
+        ancestors.append(record['identity'])
         if index == len(parts):
             break
         current /= parts[index]
@@ -301,17 +305,28 @@ def parse(raw):
         raise BundleError('bundle_json_invalid') from exc
 
 
+@contextmanager
+def _checked_streams(path, before, open_output=nullcontext, sync=False, changed='bundle_input_changed'):
+    initial = signature(before)
+    with Path(path).open('rb') as incoming, open_output() as outgoing:
+        require(signature(os.fstat(incoming.fileno())) == initial, 'bundle_input_changed')
+        yield incoming, outgoing
+        require(signature(os.fstat(incoming.fileno())) == initial, 'bundle_input_changed')
+        if sync:
+            outgoing.flush()
+            os.fsync(outgoing.fileno())
+    require(signature(no_link(path)) == initial, changed)
+
+
 def read_bytes(path, limit=MAX_MANIFEST):
     path = absolute(path)
     with guard_path(path.parent):
-        before = no_link(path)
-        require(before.st_size <= limit, 'bundle_file_too_large')
-        with path.open('rb') as stream:
-            require(signature(os.fstat(stream.fileno())) == signature(before), 'bundle_input_changed')
+        info = no_link(path)
+        require(info.st_size <= limit, 'bundle_file_too_large')
+        with _checked_streams(path, info) as (stream, _):
             raw = stream.read(limit + 1)
-            require(len(raw) <= limit and signature(os.fstat(stream.fileno())) == signature(before), 'bundle_input_changed')
-        require(signature(no_link(path)) == signature(before), 'bundle_input_changed')
-        return raw
+            require(len(raw) <= limit, 'bundle_input_changed')
+            return raw
 
 
 def read_json(path, limit=MAX_MANIFEST):
@@ -370,7 +385,7 @@ def inventory(manifest):
     rows, directories = manifest.get('files'), manifest.get('directories')
     require(isinstance(rows, list) and 0 < len(rows) <= MAX_FILES and isinstance(directories, list)
         and len(directories) <= MAX_DIRS, 'bundle_capacity')
-    files, dirs, aliases, total = {}, set(), set(), 0
+    files, dirs, aliases = {}, set(), set()
     for name, row in file_rows(rows, aliases):
         component = row['component']
         require(isinstance(component, str) and component in COMPONENTS, 'bundle_manifest_invalid')
@@ -381,8 +396,7 @@ def inventory(manifest):
         if name.startswith('payload/app/'):
             program_path(name.removeprefix('payload/app/'))
         files[name] = row
-        total += row['bytes']
-    require(total <= MAX_TOTAL, 'bundle_capacity')
+    require(sum(row['bytes'] for row in files.values()) <= MAX_TOTAL, 'bundle_capacity')
     for name in directories:
         relative(name)
         if name.startswith('payload/app/'):
@@ -431,24 +445,18 @@ def stream_file(path, before, row=None, *, open_output=nullcontext, sync=False):
     """Hash one pinned input, optionally copying it to a new file or ZIP member."""
     digest, count = hashlib.sha256(), 0
     limit = before.st_size if row is None else row['bytes']
-    with Path(path).open('rb') as incoming, open_output() as outgoing:
-        require(signature(os.fstat(incoming.fileno())) == signature(before), 'bundle_input_changed')
+    changed = 'bundle_input_changed' if row is None else 'bundle_integrity_mismatch'
+    with _checked_streams(path, before, open_output, sync, changed) as (incoming, outgoing):
         while chunk := incoming.read(BLOCK):
             count += len(chunk)
             require(count <= limit, 'bundle_input_changed')
             if outgoing is not None:
                 outgoing.write(chunk)
             digest.update(chunk)
-        require(signature(os.fstat(incoming.fileno())) == signature(before), 'bundle_input_changed')
-        if sync:
-            outgoing.flush()
-            os.fsync(outgoing.fileno())
-    unchanged = signature(no_link(path)) == signature(before)
-    if row is None:
-        require(unchanged, 'bundle_input_changed')
-    else:
-        require(unchanged and count == limit and digest.hexdigest() == row['sha256'], 'bundle_integrity_mismatch')
-    return {'bytes': count, 'sha256': digest.hexdigest()}
+    actual = digest.hexdigest()
+    if row is not None:
+        require(count == limit and actual == row['sha256'], 'bundle_integrity_mismatch')
+    return {'bytes': count, 'sha256': actual}
 
 
 def check_file(path, row, *, deep):
@@ -602,17 +610,8 @@ def manager_inventory(cache, owner, *, deep):
 def _doctor_component_missing(name, *, manifest=False):
     # Only this fixed key set can produce a public component diagnosis.
     require(name in DOCTOR_KEY_FILES, 'installation_unconfirmed')
-    component = {
-        DOCTOR_TEMPLATE:'installation_template', 'app/web/dist/index.html':'board_dist',
-        'runtime/python/python.exe':'python', 'runtime/python/pythonw.exe':'pythonw',
-        'runtime/node/node.exe':'node', 'runtime/ffmpeg/ffmpeg.exe':'ffmpeg',
-    }.get(name)
-    if component is None:
-        component = ('model_files' if name.startswith('assets/models/') else
-            'launcher' if name.startswith('entry/') else
-            'application_code' if name.startswith('app/scripts/') else 'private_python_dependencies')
     error = BundleError('installation_component_manifest_missing' if manifest else 'installation_component_missing')
-    error.doctor_component = component
+    error.doctor_component = _DOCTOR_COMPONENTS[name]
     return error
 
 
@@ -662,7 +661,7 @@ def _inspect_install(target, deep=False, *, doctor_quick=False):
             if doctor_quick:
                 missing = DOCTOR_KEY_FILES - expected_files.keys()
                 if missing:
-                    raise _doctor_component_missing(sorted(missing)[0], manifest=True)
+                    raise _doctor_component_missing(min(missing), manifest=True)
                 for name in sorted(DOCTOR_KEY_FILES - {DOCTOR_TEMPLATE}):
                     try:
                         check_file(target/name, expected_files[name], deep=False)

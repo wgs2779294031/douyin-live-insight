@@ -201,6 +201,8 @@ class _Run:
         self.progresses.append(copy.deepcopy(fields))
         if self.fail_checkpoint and fields.get("dispatch_settled") and self.dispatches:
             raise OSError("synthetic-private-checkpoint-error")
+        if fields.get("dispatch_settled") is None:
+            fields.pop("dispatch_settled", None)
         self._record.update(copy.deepcopy(fields))
     def finish(self, state, *, reason="", **fields):
         self.finishes.append((state, reason))
@@ -403,6 +405,82 @@ def test_managed_double_finish_failure_retries_only_the_receipt(tmp_path, worker
     assert len(worker_env.calls) == len(run.dispatches) == 2
     assert result == {"task_id": run.record["task_id"], "state": "unknown", "status": "unknown",
                       "reason": "task_state_unavailable"}
+
+
+def test_only_durable_windows_clear_pending_dispatches(tmp_path, worker_env, monkeypatch):
+    _mk_data(tmp_path, n_windows=5)
+    run = _Run(worker_env.path)
+    save = run.progress
+
+    def checkpoint(**fields):
+        if fields["dispatch_settled"] and fields["counts"]["calls"] == 2:
+            raise OSError("synthetic second checkpoint failure")
+        save(**fields)
+
+    monkeypatch.setattr(run, "progress", checkpoint)
+    result = pb.execute_task(run, tmp_path, str(worker_env.path))
+    assert result["state"] == "unknown" and result["reason"] == "task_state_unavailable"
+    assert not result["dispatch_settled"]
+    assert result["output_ref"]["rows"] == len(worker_env.calls) == 2
+    assert [(row["counts"]["calls"], row["dispatch_settled"]) for row in run.progresses] == [
+        (0, None), (0, None), (1, True), (1, None)]
+
+
+@pytest.mark.parametrize("skip", [False, True])
+def test_owner_exit_only_leaves_unsettled_dispatch_unknown(tmp_path, worker_env, monkeypatch, skip):
+    import backfill_tasks as tasks
+    _mk_data(tmp_path, n_windows=2)
+    store = tasks.TaskStore(worker_env.path, tmp_path)
+    _, run = store.reserve_inline(TAG, DATE, parameters={"min_danmaku": 100 if skip else 1})
+    observer = tasks.TaskStore(worker_env.path, tmp_path, identity_reader=lambda pid: {"state": "dead"})
+    save = run.progress
+    observations = []
+
+    def observe_exit():
+        # Reconcile a fresh copy of the durable record without interrupting the live test worker.
+        manifest = tasks.read_manifest(store._path(run.task_id))
+        observer._reconcile(manifest)
+        row = manifest["runs"][0]
+        observations.append((row["counts"]["windows_seen"], row["dispatch_count"], row["status"]))
+
+    def checkpoint(**fields):
+        if fields["counts"]["ok"]:
+            observe_exit()  # Output appended, receipt not yet committed.
+        save(**fields)
+        observe_exit()
+
+    monkeypatch.setattr(run, "progress", checkpoint)
+    worker_env.hook = observe_exit
+    result = pb.execute_task(run, tmp_path, str(worker_env.path))
+    assert result["state"] == "succeeded" and result["counts"]["skipped"] == int(skip)
+    expected = [(0, 0, "interrupted"), (1, 0, "interrupted")]
+    if not skip:
+        expected += [(1, 1, "unknown"), (1, 1, "unknown"), (1, 1, "interrupted")]
+    assert observations == expected
+    assert len(worker_env.calls) == int(not skip)
+
+
+def test_historical_receipt_is_identical_on_finish_recovery_and_reuse(tmp_path, worker_env):
+    from backfill_tasks import TaskStore
+    store = TaskStore(worker_env.path, tmp_path)
+    _, run = store.reserve_inline(TAG, DATE, request_id="synthetic-old-run")
+    snapshot = {"event_count": 4, "records": 0, "invalid_count": 2, "ref": "synthetic-source",
+                "start_ts": 10, "end_ts": 20, "internal": "private-synthetic"}
+    receipt = run.finish("done", input_snapshot=snapshot, output_ref="synthetic-result",
+                         processed={"current_window_ts": 10, "processed_ts_end": 10}, processed_ts_end=20)
+    response, other = store.reserve_inline(TAG, DATE, force=True, request_id="synthetic-old-run")
+    assert other is None and response["reused"] and not response["started"]
+    assert response["task"] == response["status"] == receipt == store.status(task_id=run.task_id)
+    assert receipt["input"] == {"event_count": 0, "invalid_count": 2, "ref": "synthetic-source",
+                               "start_ts": 10, "end_ts": 20, "bytes": None, "captured_at": None, "sha256": None}
+    assert receipt["output"] == {"ref": "synthetic-result", "task_id": run.task_id, "append": True,
+                                "rows": 0, "byte_start": None, "byte_end": None}
+    assert receipt["processed"] == {"current_window_ts": 10, "processed_ts_end": 20}
+    assert receipt["current_window_ts"] is None and receipt["processed_ts_end"] == 20
+    assert {"lease", "config_path", "credential_fingerprint", "owner"}.isdisjoint(receipt)
+    assert store.status(tag=TAG, date=DATE, request_id="synthetic-unmapped")["state"] == "not_requested"
+    assert store.status(tag=TAG, date=DATE) == store.status(task_id=run.task_id, request_id="synthetic-unmapped") == receipt
+    assert not worker_env.calls
 
 
 def test_standard_cli_uses_store_reuse_and_explicit_force_new_run(tmp_path, worker_env, capsys):

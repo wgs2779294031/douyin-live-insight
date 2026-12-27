@@ -24,10 +24,11 @@ from file_lock import atomic_bytes, file_lock
 from llm_client import (PROVIDER_REQUIRED, _token_count, application_control, canonical_llm_source,
                         customer_block_reason, provider_settings, valid_epoch as _valid_epoch)
 from scripts.process_info import process_identity, process_parent_pid, windows_identity
-from scripts.record_io import finite, identity_valid
+from scripts.record_io import finite, identity_valid, valid_hex
 
 SCHEMA = 1
 _UNCHANGED = object()
+_WINDOW_TIMES = ("current_window_ts", "processed_ts_end")
 _MAX_MANIFEST_BYTES = 8 * 1024 * 1024
 LAUNCH_ENV = "DOUYIN_BACKFILL_LAUNCH_TOKEN"
 DEFAULT_PARAMETERS = {"every": 120, "min_danmaku": 1, "max_calls": 40}
@@ -63,6 +64,10 @@ def _same_identity(left, right):
 
 def _valid_identity(value):
     return value is None or identity_valid(value)
+
+
+def _valid_counts(counts):
+    return isinstance(counts, dict) and all(_token_count(value) is not None for value in counts.values())
 
 
 def valid_day(value):
@@ -191,8 +196,7 @@ class TaskStore:
                 if (self._path(task_id) != path or task_id in ids
                         or run.get("status") not in ACTIVE | TERMINAL
                         or not isinstance(lease, dict)
-                        or not isinstance(run["counts"], dict)
-                        or any(_token_count(item) is None for item in run["counts"].values())
+                        or not _valid_counts(run["counts"])
                         or not _valid_epoch(run.get("control_epoch"))
                         or any(type(run[key]) is not bool for key in ("may_have_sent", "dispatch_settled"))
                         or _token_count(run["dispatch_count"]) is None
@@ -205,7 +209,7 @@ class TaskStore:
                         or self._resource(run["tag"], run.get("data_date"))[2] != path.stem
                         or run.get("input") is not None and not isinstance(run["input"], dict)
                         or run.get("output") is not None and not isinstance(run["output"], (dict, str))
-                        or run.get("credential_fingerprint") is not None and not re.fullmatch(r"[0-9a-f]{64}", run["credential_fingerprint"])
+                        or run.get("credential_fingerprint") is not None and not valid_hex(run["credential_fingerprint"])
                         or _parameters(run.get("parameters")) != run.get("parameters")):
                     raise ValueError
                 ids.add(task_id)
@@ -272,6 +276,10 @@ class TaskStore:
             return "dead"  # This PID belongs to a different process.
         return actual["state"]
 
+    def _revoke_start(self, run, reason):
+        run["lease"].update(revoked=True, released=True)
+        run.update(status="unknown", reason=reason, finished_at=self._now())
+
     def _reconcile(self, manifest):
         changed = False
         for run in manifest["runs"]:
@@ -282,8 +290,7 @@ class TaskStore:
             if not lease["ack"]:
                 if state != "dead" and self._now() <= lease["deadline"]:
                     continue
-                lease.update(revoked=True, released=True)
-                run.update(status="unknown", reason="startup_ack_timeout", finished_at=self._now())
+                self._revoke_start(run, "startup_ack_timeout")
             elif state == "unknown":
                 # Keep a transient lookup failure open for an in-flight result.
                 if retry and run.get("finished_at") is None:
@@ -300,47 +307,46 @@ class TaskStore:
 
     def _public(self, run, tag=None):
         state = self._owner_state(run)
+        tag = tag or run["tag"]
         counts = dict.fromkeys(("windows_total", "ok", "fail", "skipped", "unknown"), 0)
         counts.update(run["counts"])
         counts.update(windows=counts.get("windows_seen", counts.get("windows", 0)),
                       generate_calls=counts.get("calls", 0))
-        raw_input, raw_output = run.get("input"), run.get("output")
         processed = _clone(run.get("processed")) if isinstance(run.get("processed"), dict) else {}
-        for name in ("current_window_ts", "processed_ts_end"):
-            if name in run:
-                processed[name] = _clone(run[name])
-        input_ref = None if raw_input is None else {
-            "event_count": raw_input.get("records", raw_input.get("event_count", 0)),
-            "invalid_count": raw_input.get("invalid_records", raw_input.get("invalid_count", 0)),
-            "start_ts": raw_input.get("ts_min", raw_input.get("start_ts")),
-            "end_ts": raw_input.get("ts_max", raw_input.get("end_ts")),
-            "captured_at": raw_input.get("captured_at"), "sha256": raw_input.get("sha256"),
-            "bytes": raw_input.get("bytes"), "ref": raw_input.get("input_ref", raw_input.get("ref"))}
-        if isinstance(raw_output, str):
-            raw_output = {"path": raw_output}
-        output_ref = None if raw_output is None else {
-            "ref": raw_output.get("path", raw_output.get("ref")), "task_id": run["task_id"],
-            "rows": raw_output.get("rows", 0), "byte_start": raw_output.get("byte_start"),
-            "byte_end": raw_output.get("byte_end"), "append": True}
-        return {"task_id": run["task_id"], "type": "portrait_backfill", "tag": tag or run["tag"],
-                "room_tag": tag or run["tag"], "purpose": "review",
-                "data_date": run["data_date"], "state": run["status"], "status": run["status"],
-                "parameters": _clone(run["parameters"]), "counts": counts,
-                "input": input_ref, "output": output_ref,
-                "submitted_at": run.get("submitted_at"), "started_at": run.get("started_at"),
-                "finished_at": run.get("finished_at"), "reason": run.get("reason", ""),
-                "processed": processed, "may_have_sent": bool(run.get("may_have_sent")),
-                "current_window_ts": run.get("current_window_ts"),
-                "processed_ts_end": run.get("processed_ts_end"),
-                "dispatch_count": run.get("dispatch_count", 0),
-                "can_redo": run["status"] not in ACTIVE and state == "dead",
-                "owner_active": True if state == "alive" else False if state == "dead" else None}
+        processed.update({key: _clone(run[key]) for key in _WINDOW_TIMES if key in run})
+        # Only project known receipt fields. Both historical and current snapshot names can occur.
+        source, output = run.get("input"), run.get("output")
+        if source is not None:
+            source = {
+                "event_count": source.get("records", source.get("event_count", 0)),
+                "invalid_count": source.get("invalid_records", source.get("invalid_count", 0)),
+                "start_ts": source.get("ts_min", source.get("start_ts")),
+                "end_ts": source.get("ts_max", source.get("end_ts")),
+                "ref": source.get("input_ref", source.get("ref")),
+                **{key: source.get(key) for key in ("captured_at", "sha256", "bytes")},
+            }
+        if isinstance(output, str):
+            output = {"path": output}
+        if output is not None:
+            output = {"ref": output.get("path", output.get("ref")), "task_id": run["task_id"],
+                      "rows": output.get("rows", 0), "byte_start": output.get("byte_start"),
+                      "byte_end": output.get("byte_end"), "append": True}
+        times = {key: run.get(key) for key in ("submitted_at", "started_at", "finished_at", *_WINDOW_TIMES)}
+        return dict(times, task_id=run["task_id"], type="portrait_backfill", tag=tag, room_tag=tag,
+                    purpose="review", data_date=run["data_date"], state=run["status"], status=run["status"],
+                    parameters=_clone(run["parameters"]), counts=counts, input=source, output=output,
+                    reason=run.get("reason", ""), processed=processed, may_have_sent=bool(run.get("may_have_sent")),
+                    dispatch_count=run.get("dispatch_count", 0), can_redo=run["status"] not in ACTIVE and state == "dead",
+                    owner_active={"alive": True, "dead": False}.get(state))
 
-    def _response(self, run, *, created=False, started=False, tag=None):
-        public = self._public(run, tag)
+    def _response(self, run, *, created=False, started=False, tag=None, legacy=None):
+        if legacy is None:
+            public = self._public(run, tag)
+            hint = "任务已登记；请按任务标识读取状态。" if created else "已复用已有任务，没有新增模型执行。"
+        else:
+            public, hint = legacy, "仅有历史记录，完整性未确认；没有执行模型。"
         return {"ok": True, "created": created, "started": started, "reused": not created,
-                "task_id": run["task_id"], "task": public, "status": public,
-                "hint": "任务已登记；请按任务标识读取状态。" if created else "已复用已有任务，没有新增模型执行。"}
+                "task_id": public["task_id"], "task": public, "status": public, "hint": hint}
 
     def _legacy(self, tag, date):
         output = self.data_dir / f"portrait_{tag}_{date}.jsonl"
@@ -366,6 +372,23 @@ class TaskStore:
                         output={"path": output.name} if nonempty else None,
                         can_redo=not owner_uncertain, owner_active=None if owner_uncertain else False)
 
+    def _new_run(self, tag, date, digest, parameters, identity, inline):
+        control = application_control(self.config_path, str(self.data_dir), purpose="review")
+        fingerprint = self._credentials()
+        reason = control["reason"] if not control["allowed"] else "" if fingerprint else "no_credentials"
+        token, now = secrets.token_urlsafe(32), self._now()
+        owner = identity if inline else None
+        lease = {"token": token, "launcher": identity, "candidate": owner, "expected": owner, "ack": inline,
+                 "revoked": bool(reason), "released": bool(reason), "deadline": now + 10}
+        return {"task_id": f"bf_{digest}_{uuid.uuid4().hex}", "tag": tag, "data_date": date,
+                "parameters": parameters, "status": "blocked" if reason else "running" if inline else "starting",
+                "reason": reason, "submitted_at": now, "started_at": now if inline and not reason else None,
+                "finished_at": now if reason else None, "config_path": self.config_path,
+                "control_epoch": list(control["epoch"]), "credential_fingerprint": fingerprint,
+                "counts": dict.fromkeys(("ok", "fail", "skipped", "windows", "calls"), 0),
+                "input": None, "output": None, "processed": 0, "may_have_sent": False,
+                "dispatch_count": 0, "dispatch_settled": True, "owner": owner, "lease": lease}
+
     def _reserve(self, tag, date, force, parameters, request_id, inline):
         tag, date, digest, resource = self._resource(tag, date)
         parameters = _parameters(parameters)
@@ -381,44 +404,25 @@ class TaskStore:
             if manifest is None:
                 legacy = self._legacy(tag, date)
                 if legacy and (not force or legacy["owner_active"] is None):
-                    return {"ok": True, "created": False, "started": False, "reused": True,
-                            "task_id": None, "task": legacy, "status": legacy,
-                            "hint": "仅有历史记录，完整性未确认；没有执行模型。"}, None
+                    return self._response(None, legacy=legacy), None
                 manifest = {"schema": SCHEMA, "kind": "portrait_backfill",
                             "resource": dict(resource, digest=digest), "runs": [], "requests": {}}
             self._reconcile(manifest)
-            mapped = manifest["requests"].get(request_id)
-            if mapped:
-                run = self._find_run(manifest, mapped)
-            else:
+            run = self._find_run(manifest, request_id=request_id)
+            if run is None:
                 runs = manifest["runs"]
                 run = next((row for row in reversed(runs)
                             if row["status"] in ACTIVE or self._owner_state(row) != "dead"),
                            runs[-1] if runs and not force else None)
-            if run is not None:
-                manifest["requests"][request_id] = run["task_id"]
-                self._write(path, manifest)
-                return self._response(run, tag=tag), None
-            control = application_control(self.config_path, str(self.data_dir), purpose="review")
-            fingerprint = self._credentials()
-            reason = control["reason"] if not control["allowed"] else "" if fingerprint else "no_credentials"
-            token, now = secrets.token_urlsafe(32), self._now()
-            owner = identity if inline else None
-            run = {"task_id": f"bf_{digest}_{uuid.uuid4().hex}", "tag": tag, "data_date": date,
-                   "parameters": parameters, "status": "blocked" if reason else "running" if inline else "starting",
-                   "reason": reason, "submitted_at": now, "started_at": now if inline and not reason else None,
-                   "finished_at": now if reason else None, "config_path": self.config_path,
-                   "control_epoch": list(control["epoch"]), "credential_fingerprint": fingerprint,
-                   "counts": {"ok": 0, "fail": 0, "skipped": 0, "windows": 0, "calls": 0},
-                   "input": None, "output": None, "processed": 0, "may_have_sent": False,
-                   "dispatch_count": 0, "dispatch_settled": True,
-                   "owner": owner,
-                   "lease": {"token": token, "launcher": identity, "candidate": owner, "expected": owner, "ack": inline,
-                             "revoked": bool(reason), "released": bool(reason), "deadline": now + 10}}
-            manifest["runs"].append(run)
+            created = run is None
+            if created:
+                run = self._new_run(tag, date, digest, parameters, identity, inline)
+                manifest["runs"].append(run)
             manifest["requests"][request_id] = run["task_id"]
             self._write(path, manifest)
-            return self._response(run, created=True, started=inline and not reason), (TaskRun(self, run, token) if not reason else None)
+            admitted = created and not run["reason"]
+            response = self._response(run, created=created, started=inline and admitted, tag=tag)
+            return response, TaskRun(self, run, run["lease"]["token"]) if admitted else None
 
     def reserve_inline(self, tag, date, force=False, parameters=None, request_id=None):
         if request_id is None:
@@ -426,9 +430,16 @@ class TaskStore:
         return self._reserve(tag, date, force, parameters, request_id, True)
 
     @staticmethod
-    def _find_run(manifest, task_id):
-        for row in manifest["runs"] if manifest is not None else ():
-            if row["task_id"] == task_id:
+    def _find_run(manifest, task_id=None, *, request_id=None):
+        """Only an unmapped request can be reserved. A missing explicit task is an error."""
+        if manifest is None:
+            raise TaskNotFound()
+        if not task_id and request_id:
+            task_id = manifest["requests"].get(request_id)
+            if task_id is None:
+                return None
+        for row in reversed(manifest["runs"]):
+            if not task_id or row["task_id"] == task_id:
                 return row
         raise TaskNotFound()
 
@@ -458,16 +469,9 @@ class TaskStore:
                 return self._legacy(selected_tag, date) or self._not_requested(selected_tag, date)
             if self._reconcile(manifest):
                 self._write(path, manifest)
-            wanted = task_id or manifest["requests"].get(request_id)
-            if wanted:
-                run = self._find_run(manifest, wanted)
-            elif request_id:
-                return self._not_requested(selected_tag or manifest["runs"][-1]["tag"],
-                                           manifest["resource"]["data_date"])
-            elif manifest["runs"]:
-                run = manifest["runs"][-1]
-            else:
-                raise TaskNotFound()
+            run = self._find_run(manifest, task_id, request_id=request_id)
+            if run is None:
+                return self._not_requested(selected_tag, manifest["resource"]["data_date"])
             return self._public(run, selected_tag)
 
     def _update(self, task_id, change):
@@ -521,8 +525,7 @@ class TaskStore:
     def _abort_start(self, task_id, token, reason):
         def abort(run):
             if run["lease"].get("token") == token and run["status"] == "starting":
-                run["lease"].update(revoked=True, released=True)
-                run.update(status="unknown", reason=reason, finished_at=self._now())
+                self._revoke_start(run, reason)
         return self._update(task_id, abort)
 
     def submit(self, tag, date, force=False, request_id=None, parameters=None):
@@ -648,15 +651,13 @@ class TaskRun:
     def _fields(self, run, counts=None, input_snapshot=None, output_ref=None,
                 dispatch_settled=None, processed=None, **values):
         if counts is not None:
-            if not isinstance(counts, dict) or any(_token_count(value) is None for value in counts.values()):
+            if not _valid_counts(counts):
                 raise TaskError("invalid_progress", "任务计数无效。")
             run["counts"].update(counts)
         for key, value in (("input", input_snapshot), ("output", output_ref), ("processed", processed)):
             if value is not None:
                 run[key] = _clone(value)
-        for name in ("current_window_ts", "processed_ts_end"):
-            if name in values:
-                run[name] = _clone(values[name])
+        run.update({key: _clone(values[key]) for key in _WINDOW_TIMES if key in values})
         if dispatch_settled is not None:
             if type(dispatch_settled) is not bool:
                 raise TaskError("invalid_progress", "任务进度无效。")

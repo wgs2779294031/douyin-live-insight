@@ -18,7 +18,7 @@ import requests
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from config import load_config  # noqa: E402
-from scripts.scan_feed import iter_rooms  # noqa: E402
+from scripts.scan_feed import iter_rooms, scan_output  # noqa: E402
 from browser_tools import resolve_capture  # noqa: E402
 
 LUCKYBOX_URL = "https://live.douyin.com/webcast/luckybox/box/list/"
@@ -51,6 +51,22 @@ def query_luckybox(room_id: str, user_agent: str, timeout: int = 8) -> Dict[str,
                      timeout=timeout)
     r.raise_for_status()
     return r.json()
+
+
+def by_popularity(room):
+    return -(room.get("user_count") or 0)
+
+
+def report_hits(hits, path, heading="命中福袋房："):
+    """完整消费扫描结果后，按首次命中顺序展示房间和昵称。"""
+    names = dict.fromkeys((row["web_rid"], row["nick"]) for row in hits)
+    print(f"\n已写 {path}")
+    if not names:
+        return False
+    print(heading)
+    for web_rid, nick in names:
+        print(f"  · {web_rid} {nick}")
+    return True
 
 
 def scan_hits(rooms, rounds, interval, cfg, path, *, query, pooled):
@@ -107,15 +123,9 @@ def main() -> int:
         return 1
     print(f"待扫房间 {len(rooms)} 个，轮数 {args.rounds}，间隔 {args.interval}s")
 
-    out_path = args.out or f"data/luckybox_scan_{time.strftime('%Y-%m-%d')}.jsonl"
+    out_path = scan_output(args.out, "luckybox_scan")
     hits = scan_hits(rooms, args.rounds, args.interval, cfg, out_path, query=query_luckybox, pooled=False)
-    hits_total = dict.fromkeys((row["web_rid"], row["nick"]) for row in hits)
-    print(f"\n已写 {out_path}")
-    if hits_total:
-        print("命中福袋房：")
-        for web_rid, nick in hits_total:
-            print(f"  · {web_rid} {nick}")
-    else:
+    if not report_hits(hits, out_path):
         print("本轮未捕获到在发福袋的房间（福袋是脉冲式的，需多轮/挑对时段）")
     return 0
 

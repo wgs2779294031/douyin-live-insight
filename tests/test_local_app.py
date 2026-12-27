@@ -223,6 +223,31 @@ def test_asr_clock_rechecked_after_board_probe(monkeypatch, after, valid):
     assert value["asr"]["counts"]["pending"] == (3 if valid else None)
 
 
+@pytest.mark.parametrize("after", [510.0, 510.01, 499.9])
+@pytest.mark.parametrize("error", ["", "board_unavailable"])
+def test_board_probe_cannot_renew_expired_status(monkeypatch, after, error):
+    context = {"data": "unused", "instance_id": "synthetic"}
+    disk = {"verified": True, "stale": False, "low_space": True, "free_bytes": 8}
+    storage = {"verified": True, "stale": False, "disk": disk}
+    receipt = {"instance_id": "synthetic", "context": context, "owner": {"pid": 42},
+               "board_ready": True, "updated_at": 500, "ok": True, "state": "running",
+               "roles": {"record:toy": {"state": "running", "running": True}},
+               "asr": {"storage": storage, "verified": True, "stale": False}}
+    now = iter([509.9, after])
+    monkeypatch.setattr(app, "read_json", lambda _: receipt)
+    monkeypatch.setattr(app, "process_fact", lambda _: "alive")
+    monkeypatch.setattr(app, "_verify_board", lambda *_: error)
+    monkeypatch.setattr(app, "time", SimpleNamespace(time=lambda: next(now)))
+    value = app.status(context)
+    valid = after == 510
+    assert value["state"] == (error or ("running" if valid else "stale_instance"))
+    assert value["ok"] is (valid and not error)
+    assert value["roles"]["record:toy"]["running"] is valid
+    for item in (value["asr"], storage, disk):
+        assert item["verified"] is valid and item["stale"] is not valid
+    assert disk["free_bytes"] == 8 and disk["low_space"] is (True if valid else None)
+
+
 def test_spawn_exceptions_back_off_and_fuse_until_explicit_recover(tmp_path):
     context = make_context(tmp_path)
     calls, clock = [], [0.0]
@@ -242,6 +267,41 @@ def test_spawn_exceptions_back_off_and_fuse_until_explicit_recover(tmp_path):
     assert manager.recover()
     manager.tick(roster)
     assert len(calls) == 4
+
+
+@pytest.mark.parametrize("restart_succeeds", [False, True])
+def test_exit_then_spawn_failures_share_one_restart_budget(tmp_path, restart_succeeds):
+    clock, calls = [0], []
+
+    def launch(*args, **kwargs):
+        calls.append(clock[0])
+        if len(calls) == 1 or restart_succeeds and len(calls) == 3:
+            return SimpleNamespace(active_count=lambda: 0, close=lambda: True)
+        raise OSError("synthetic failure")
+
+    manager = role_only_manager(make_context(tmp_path), spawn=launch, now=lambda: clock[0], command_builder=lambda *_: ["toy"])
+    roster = {"anchors": [{"tag": "synthetic", "enabled": True, "record": True}]}
+    for stamp in (0, 1, 2, 3, 5, 7, 8, 20, 100):
+        clock[0] = stamp
+        manager.tick(roster)
+    assert calls == [0, 3, 7]
+    assert manager.snapshot()["roles"]["record:synthetic"]["failures"] == 3
+    assert manager.recover()
+    manager.tick(roster)
+    assert calls == [0, 3, 7, 100]
+
+
+def test_delayed_intentional_stop_does_not_charge_a_failure(tmp_path):
+    active = [1]
+    job = SimpleNamespace(active_count=lambda: active[0], close=lambda: True)
+    manager = role_only_manager(make_context(tmp_path), spawn=lambda *a, **kw: job, command_builder=lambda *_: ["toy"])
+    entry = {"tag": "synthetic", "enabled": True, "watch": True}
+    assert manager.start_role("watch", entry)["ok"]
+    assert manager.stop_role("watch", entry["tag"])["state"] == "stopping"
+    active[0] = 0  # The Job drained between stop_role and the next ownership check.
+    manager._tick_role(manager.roles["watch:synthetic"])
+    assert manager.snapshot()["roles"]["watch:synthetic"]["failures"] == 0
+    assert manager.start_role("watch", entry)["ok"]
 
 
 def test_individual_user_stop_survives_reconcile_recover_and_app_restart(tmp_path):

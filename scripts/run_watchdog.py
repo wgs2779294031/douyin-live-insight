@@ -41,6 +41,7 @@ from file_lock import FileLock, atomic_json  # noqa: E402
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import notify  # noqa: E402  告警推送（缺凭据/失败时静默）
+from scripts.record_io import observed_by
 from watch_records import read_object, rotate_log, watchdog_log
 from scripts.local_context import (activate_customer_environment, browser_owner_valid,
     customer_stop_requested, load_customer_context, publish_role_ready, validate_role_tag)
@@ -506,39 +507,45 @@ BROWSER_ALERT_THRESHOLD = 3       # 窗口内第 N 次掉线才喊人
 
 
 def _alert_browser_drop(env: Dict[str, str], tag: str = "") -> bool:
-    """跨进程共享窗口计数，达到阈值且冷却期结束才告警并清零。文件并发可能重复计数。"""
-    now = time.time()
-    st = read_object(_BROWSER_ALERT_FILE)
-    window_start = float(st.get("window_start") or 0)
-    if now - window_start > BROWSER_ALERT_WINDOW:
-        window_start, count = now, 0
-    else:
-        count = int(st.get("count") or 0)
-    count += 1
-
-    last_alert = float(st.get("last_alert") or 0)
-    # 失败也限频，避免各路轮流重发。last_alert 只记录已确认送达的时间。
-    last_attempt = float(st.get("last_attempt") or last_alert)
-    delivered = False
-    if count >= BROWSER_ALERT_THRESHOLD and now - last_attempt > BROWSER_ALERT_WINDOW:
-        bname = "Edge" if browser_name(env) == "edge" else "Chrome"
+    """在共用锁内预留告警窗口。发送期间释放锁，回执只更新自己的时间。"""
+    path = _BROWSER_ALERT_FILE
+    try:
+        with FileLock(path, timeout=1):
+            now = time.time()
+            st = read_object(path)
+            start, count = st.get("window_start"), st.get("count")
+            if not observed_by(start, now) or now - start > BROWSER_ALERT_WINDOW:
+                start, count = now, 0
+            count = count + 1 if type(count) is int and 0 <= count < 2 ** 31 else 1
+            last = st.get("last_alert")
+            attempt = st.get("last_attempt")
+            last = last if observed_by(last, now) else 0
+            attempt = max(last, attempt) if observed_by(attempt, now) else last
+            due = count >= BROWSER_ALERT_THRESHOLD and now - attempt > BROWSER_ALERT_WINDOW
+            atomic_json(path, dict(window_start=now if due else start, count=0 if due else count,
+                                   last_alert=last, last_attempt=now if due else attempt, ts=now, tag=tag))
+    except (OSError, ValueError, RecursionError):
+        log("浏览器掉线计数暂不可用，继续看护")
+        return False
+    if not due:
+        return False
+    bname = "Edge" if browser_name(env) == "edge" else "Chrome"
+    try:
         delivered = _notify(
             "[竞品监控][需人工查看] 浏览器 %d 分钟内掉线 %d 次，看门狗每次都自动重拉，"
             "但这个频率不正常（%s）。常见原因：内存吃紧被系统结束、标签页泄漏。"
             % (round(BROWSER_ALERT_WINDOW / 60), count, bname),
             key="browser-restart", cooldown=BROWSER_ALERT_WINDOW)
-        window_start, count, last_attempt = now, 0, now
-        if delivered:
-            last_alert = now
-        else:
-            log("浏览器反复掉线，告警未确认送达")
-
-    with suppress(OSError):
-        _BROWSER_ALERT_FILE.write_text(
-            json.dumps({"window_start": window_start, "count": count,
-                        "last_alert": last_alert, "last_attempt": last_attempt, "ts": now, "tag": tag}),
-            encoding="utf-8")
-    return bool(delivered)
+    except Exception:
+        delivered = False
+    if not delivered:
+        log("浏览器反复掉线，告警未确认送达")
+        return False
+    with suppress(OSError, ValueError, RecursionError), FileLock(path, timeout=1):
+        current = read_object(path)
+        if current.get("last_attempt") == now:
+            atomic_json(path, dict(current, last_alert=now))
+    return True
 
 
 _BACKOFF = object()

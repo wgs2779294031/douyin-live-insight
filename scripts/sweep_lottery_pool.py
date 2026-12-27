@@ -8,10 +8,7 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
-import subprocess
-_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-
+import subprocess  # 保留调用方替换 subprocess.run 的入口
 import sys
 import time
 from pathlib import Path
@@ -21,11 +18,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))   # 便于 import scan_luckybox
 
 from config import load_config  # noqa: E402
-from scan_luckybox import parse_feed_capture, query_luckybox, scan_hits  # noqa: E402
-from browser_tools import captures_dir, cdp_script, node_binary  # noqa: E402
+from scan_luckybox import by_popularity, parse_feed_capture, query_luckybox, report_hits, scan_hits  # noqa: E402
+from browser_tools import capture_feed, capture_path, cdp_env, cdp_script, node_binary  # noqa: E402
+from scripts.scan_feed import scan_output  # noqa: E402
 
 _REPO = Path(__file__).resolve().parents[1]
-_HOME = "https://live.douyin.com/"
 
 
 def _node_bin() -> str:
@@ -33,28 +30,15 @@ def _node_bin() -> str:
 
 
 def _cdp_env() -> Dict[str, str]:
-    env = dict(os.environ, CDP_PORT=os.environ.get("CDP_PORT", "9222"))
-    env["CDP_TARGET_URL"] = "live.douyin.com"
-    env["MSYS_NO_PATHCONV"] = "1"
-    return env
+    return dict(cdp_env(), MSYS_NO_PATHCONV="1")
 
 
 def fetch_feed_once(tag: str, wait_ms: int = 12000) -> List[Dict[str, Any]]:
     """回首页 + 抓一次 feed，返回房间清单。失败返回空列表。"""
-    caps_dir = captures_dir()
-    caps_dir.mkdir(parents=True, exist_ok=True)
-    out = caps_dir / f"feed-pool-{tag}.json"
+    out = capture_path(f"feed-pool-{tag}.json")
     env = _cdp_env()
     try:
-        # ⚠️ 必须先回首页：feed 只由直播首页触发
-        subprocess.run([_node_bin(), str(cdp_script()), "goto", _HOME],
-                       cwd=str(_REPO), env=env, capture_output=True,
-                       text=True, encoding="utf-8", errors="replace", timeout=60, creationflags=_NO_WINDOW)
-        subprocess.run([_node_bin(), str(cdp_script()), "net", "/webcast/feed/", str(out),
-                        str(wait_ms), "reload"],
-                       cwd=str(_REPO), env=env, capture_output=True,
-                       text=True, encoding="utf-8", errors="replace",
-                       timeout=wait_ms / 1000 + 90, creationflags=_NO_WINDOW)
+        capture_feed(out, env, wait_ms, wait_ms / 1000 + 90, node=_node_bin, bridge=cdp_script)
     except Exception as e:
         print(f"  [攒池] feed 抓取异常: {e}", flush=True)
         return []
@@ -78,7 +62,7 @@ def build_pool(reloads: int) -> List[Dict[str, Any]]:
         print(f"  [攒池 {i+1}/{reloads}] 本轮 {len(rooms)} 房，新增 {new}，池共 {len(pool)}", flush=True)
         if not rooms:
             print("    ⚠️ 本轮没抓到 feed（浏览器不在首页/未登录？）", flush=True)
-    return sorted(pool.values(), key=lambda r: -(r.get("user_count") or 0))
+    return sorted(pool.values(), key=by_popularity)
 
 
 def sweep(rooms: List[Dict[str, Any]], passes: int, interval: float,
@@ -100,8 +84,7 @@ def main() -> int:
     args = ap.parse_args()
 
     cfg = load_config(args.config)
-    date = time.strftime("%Y-%m-%d")
-    out_path = Path(args.out or f"data/sweep_lottery_{date}.jsonl")
+    out_path = Path(scan_output(args.out, "sweep_lottery"))
 
     print(f"=== 阶段 1：攒池（{args.reloads} 次 feed 抓取）===", flush=True)
     rooms = build_pool(args.reloads)
@@ -115,15 +98,10 @@ def main() -> int:
     print(f"\n=== 阶段 2：扫池（{args.passes} 轮）===", flush=True)
     hits = sweep(rooms, args.passes, args.interval, cfg, out_path)
 
-    print(f"\n已写 {out_path}")
-    if not hits:
+    if not report_hits(hits, out_path, f"命中 {len(hits)} 条。命中房："):
         print(f"未命中在发福袋的房间（池 {len(rooms)} 房 × {args.passes} 轮）。"
               f"福袋脉冲式，可加大 --reloads / --passes 或换时段。")
         return 0
-
-    print(f"命中 {len(hits)} 条。命中房：")
-    for h in dict.fromkeys((x["web_rid"], x["nick"]) for x in hits):
-        print(f"  · {h[0]} {h[1]}")
 
     if args.capture_on_hit:
         first = hits[0]

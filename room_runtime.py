@@ -45,7 +45,7 @@ from analyzer import run_analyzer
 from config import RoomConfig
 from feishu_sink import FeishuSink, run_feishu_worker
 from file_lock import atomic_json
-from llm_client import application_control, customer_block_reason, _provider_fields
+from llm_client import application_control, control_block_reason, customer_block_reason, _provider_fields
 from llm_service import DailyJsonlWriter, SharedState, run_llm_worker
 from sources import build_adapter
 from sources.base import offer_record
@@ -341,7 +341,7 @@ class RoomRuntime:
         control = self._llm_control()
         live = self._automatic_live()
         with self._llm_lock:
-            if (self._stopped or not control["allowed"] or control["epoch"] != self._llm_epoch
+            if (self._stopped or control_block_reason(control, self._llm_epoch)
                     or not live["ready"] or live["generation"] != self._llm_live_generation
                     or self._llm_stop_event is None or self._llm_stop_event.is_set()
                     or self._llm_thread is None or not self._llm_thread.is_alive()):
@@ -388,6 +388,26 @@ class RoomRuntime:
                     "generation": self._llm_generation,
                     "worker_alive": bool(self._llm_thread and self._llm_thread.is_alive())}
 
+    def _worker_barrier(self, control, live, alive, ready, config_error):
+        """First blocking condition, in the same order for startup and retirement."""
+        if not (self._started and not self._stopped and self.is_alive() and not self._collection_done):
+            if self._stopped:
+                return "stopped", "collection_stopped"
+            return "waiting_collector", "collection_stopped" if alive else "collector_not_running"
+        if not alive and (config_error or control["reason"] == "control_unavailable"):
+            return "error", "configuration_unavailable"
+        if not control["allowed"]:
+            return "waiting_permission", control["reason"]
+        if not ready:
+            return "no_key", "configuration_unavailable" if config_error else "no_credentials"
+        if not live["ready"]:
+            return "waiting_live", live["reason"]
+        if alive and live["generation"] != self._llm_live_generation:
+            return "stopping", "live_generation_changed"
+        if alive and control["epoch"] != self._llm_epoch:
+            return "stopping", "control_epoch_changed"
+        return None, None
+
     def reconcile_llm(self) -> None:
         """Called by the existing main loop; never wait for a retiring worker here."""
         from llm_service import load_llm_config, load_products
@@ -401,28 +421,10 @@ class RoomRuntime:
             fresh, ready, config_error = None, False, True
         with self._llm_lock:
             alive = bool(self._llm_thread and self._llm_thread.is_alive())
-            collecting = self._started and not self._stopped and self.is_alive() and not self._collection_done
-            # A retiring generation owns its queue until it exits. Never start a replacement here.
+            state, reason = self._worker_barrier(control, live, alive, ready, config_error)
+            # A retiring generation owns its queue until it exits.
             if not alive:
                 self._llm_thread = self._llm_queue = self._llm_stop_event = None
-            if not collecting:
-                state = "stopped" if self._stopped else "waiting_collector"
-                reason = "collection_stopped" if alive or self._stopped else "collector_not_running"
-            elif not alive and (config_error or control["reason"] == "control_unavailable"):
-                state, reason = "error", "configuration_unavailable"
-            elif not control["allowed"]:
-                state, reason = "waiting_permission", control["reason"]
-            elif not ready:
-                state, reason = "no_key", "configuration_unavailable" if config_error else "no_credentials"
-            elif not live["ready"]:
-                state, reason = "waiting_live", live["reason"]
-            elif alive and live["generation"] != self._llm_live_generation:
-                state, reason = "stopping", "live_generation_changed"
-            elif alive and control["epoch"] != self._llm_epoch:
-                state, reason = "stopping", "control_epoch_changed"
-            else:
-                state = reason = None
-
             if alive:
                 if reason:
                     self._stop_llm_locked(reason)

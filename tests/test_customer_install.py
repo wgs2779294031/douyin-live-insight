@@ -226,6 +226,48 @@ def test_forbidden_manifest_paths(name):
         cb.relative(name)
 
 
+def test_vendor_inventory_and_sealed_bundle_use_different_limits():
+    from scripts import build_customer_payload as payload, prepare_customer_assets as assets
+    deep = 'a/' * 32 + 'file.txt'
+    long = 'a/' * 1023 + 'xx'
+    item = {'path': long, 'bytes': 0, 'sha256': '0' * 64, 'source': 'fixture'}
+    assert payload.inventory({'files': [item]}) == ({long: item}, set())
+    assert str(assets.relative(deep)) == deep
+    with pytest.raises(ValueError, match='invalid_relative_path'):
+        payload.relative(long + 'a')
+    with pytest.raises(assets.PreparationError, match='invalid_relative_path'):
+        assets.relative(long)
+    with pytest.raises(cb.BundleError, match='bundle_path_invalid'):
+        cb.relative(deep)
+    with pytest.raises(cb.BundleError, match='bundle_payload_invalid'):
+        list(cb.file_rows([dict(item, path='app/fixture')], set(), payload=True))
+
+
+@pytest.mark.parametrize('verified', [False, True])
+def test_copy_rechecks_source_identity_after_destination_closed(tmp_path, monkeypatch, verified):
+    from types import SimpleNamespace
+    source, target = tmp_path/'source', tmp_path/'copy'
+    source.write_bytes(b'synthetic input')
+    before = cb.no_link(source)
+    expected = row(source, 'source') if verified else None
+    destination = []
+
+    def open_output():
+        destination.append(target.open('xb'))
+        return destination[-1]
+
+    def changed_identity(path):
+        assert path == source and destination[0].closed
+        return SimpleNamespace(st_dev=before.st_dev, st_ino=before.st_ino, st_size=before.st_size,
+                               st_mtime_ns=before.st_mtime_ns + 1, st_nlink=before.st_nlink)
+
+    monkeypatch.setattr(cb, 'no_link', changed_identity)
+    code = 'bundle_integrity_mismatch' if verified else 'bundle_input_changed'
+    with pytest.raises(cb.BundleError, match=code):
+        cb.stream_file(source, before, expected, open_output=open_output, sync=True)
+    assert target.read_bytes() == source.read_bytes()
+
+
 def test_manifest_case_alias_and_real_hardlink_refused(toy):
     manifest = cb.read_json(toy['bundle']/'bundle.manifest.json')
     first = dict(manifest['files'][0])

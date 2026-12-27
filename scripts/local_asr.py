@@ -17,8 +17,8 @@ from scripts.record_io import finite as _number, has_schema, json_bytes, observe
 from scripts import audio_segments as audio
 from scripts import asr_protocol as lifecycle_protocol
 from scripts.asr_protocol import identity_valid
-from scripts.audio_storage import (CLEANUP_REASONS, CLEANUP_STATES, LOW_SPACE_BYTES as _LOW_SPACE_BYTES, STATUS_COUNTS as _COUNTS,
-                                   STORAGE_COUNTS as _STORAGE_COUNTS, disk_sizes, segment_label, unsigned as _unsigned)
+from scripts.audio_storage import (CLEANUP_REASONS, CLEANUP_STATES, LOW_SPACE_BYTES as _LOW_SPACE_BYTES,
+                                   cleanup_fields, recent_window, segment_label, storage_view, unsigned as _unsigned)
 
 _WORKER_STATES = {"starting", "identity_unknown", "idle", "scanning", "busy", "processing", "backoff", "dependency_error", "stopping", "storage_error"}
 _PHASES = {"idle", "scan", "scanning", "checking", "waiting", "writer_busy", "loading_model", "model_loading",
@@ -78,39 +78,33 @@ def _parallel_summary(raw):
 
 
 def _storage_summary(raw, wall):
+    def stamp(value):
+        return _stamp(value, wall, future=0)
+
     raw = raw if has_schema(raw) else {}
-    scan, disk = _object(raw.get("scan")), _object(raw.get("disk"))
-    counts = {key: _unsigned(raw.get(key), 1000000000) for key in _STORAGE_COUNTS}
-    audio_bytes = _unsigned(raw.get("audio_bytes"))
-    checked = _unsigned(scan.get("checked"), 1000000000)
-    snapshot_at, updated = _stamp(raw.get("snapshot_at"), wall, future=0), _stamp(scan.get("updated_at"), wall, future=0)
-    started, complete = _stamp(scan.get("started_at"), wall, future=0), _stamp(scan.get("last_complete_at"), wall, future=0)
-    if started is not None and updated is not None and started > updated:
-        started = None
-    if complete is not None and updated is not None and complete > updated:
-        complete = None
-    free, total = disk_sizes(disk.get("free_bytes"), disk.get("total_bytes"))
-    error = _enum(disk.get("error"), _DISK_ERRORS, "disk_unavailable")
-    sampled = _stamp(disk.get("sampled_at"), wall, future=0)
-    if free is None:
+    source_disk = _object(raw.get("disk"))
+    result = storage_view(raw, _object(raw.get("scan")), source_disk, stamp)
+    scan, disk = result["scan"], result["disk"]
+    updated = scan["updated_at"]
+    for key in ("started_at", "last_complete_at"):
+        if updated is not None and scan[key] is not None and scan[key] > updated:
+            scan[key] = None
+    if (updated is None or updated != result["snapshot_at"] or scan["started_at"] is None
+            or scan["limited"] or scan["checked"] is None):
+        scan["partial"] = True
+    error = _enum(source_disk.get("error"), _DISK_ERRORS, "disk_unavailable")
+    if disk["free_bytes"] is None:
         error = error or "disk_sample_invalid"
+    elif disk["sampled_at"] is not None and not error:
+        disk["low_space"] = disk["free_bytes"] < _LOW_SPACE_BYTES
+    disk.update(error=error, verified=False, stale=True)
     last = raw.get("last_cleanup")
-    safe_last = None
+    result["last_cleanup"] = None
     if (isinstance(last, dict) and _enum(last.get("state"), CLEANUP_STATES, None) is not None
-            and _stamp(last.get("at"), wall, future=0) is not None):
-        safe_last = {"at": last["at"], **segment_label(last, truncate=True),
-            "state": last["state"], "reason": _enum(last.get("reason"), _CLEANUP_REASONS, "cleanup_unconfirmed")}
-    return {"schema": 1, "verified": False, "stale": True, "snapshot_at": snapshot_at,
-        "audio_bytes": audio_bytes, **counts,
-        "scan": {"partial": scan.get("partial") is not False or snapshot_at is None or updated != snapshot_at
-                            or started is None or scan.get("limited") is True or checked is None
-                            or any(value is None for value in counts.values()) or audio_bytes is None,
-                 "limited": scan.get("limited") is True, "checked": checked,
-                 "started_at": started, "updated_at": updated, "last_complete_at": complete,
-                 "approximate": True, "counts_scope": "scan_round"},
-        "disk": {"free_bytes": free, "total_bytes": total, "threshold_bytes": _LOW_SPACE_BYTES,
-                 "low_space": free < _LOW_SPACE_BYTES if free is not None and sampled is not None and not error else None,
-                 "sampled_at": sampled, "error": error, "verified": False, "stale": True}, "last_cleanup": safe_last}
+            and stamp(last.get("at")) is not None):
+        result["last_cleanup"] = {"at": last["at"], **segment_label(last, truncate=True),
+                                  **cleanup_fields(last, _CLEANUP_REASONS)}
+    return result
 
 
 def _summary_current(current):
@@ -124,11 +118,7 @@ def _summary(raw, wall, *, include_storage=True):
     raw = _object(raw)
     counts, scan, current = (_object(raw.get(key)) for key in ("counts", "scan", "current"))
     result = {"state": _enum(raw.get("state"), _WORKER_STATES, "snapshot_unconfirmed"),
-        "counts": {key: _unsigned(counts.get(key), 1000000000) for key in _COUNTS},
-        "scan": {"partial": scan.get("partial") is not False, "limited": scan.get("limited") is True,
-                 "checked": _unsigned(scan.get("checked"), 1000000000) or 0,
-                 "last_complete_at": _stamp(scan.get("last_complete_at"), wall),
-                 "counts_scope": "recent_window", "sample_limit": 256},
+        **recent_window(counts, scan, _stamp(scan.get("last_complete_at"), wall), missing_checked=0),
         "current": _summary_current(current), "error": _enum(raw.get("error"), _ERRORS, "worker_error"),
         "parallel": _parallel_summary(raw.get("parallel")),
         "next_condition": _enum(raw.get("next_condition"), _CONDITIONS, "periodic_scan"),

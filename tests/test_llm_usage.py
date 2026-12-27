@@ -241,6 +241,42 @@ def test_probe_tracks_usage_but_remains_excluded_from_original_budget(tmp_path, 
     assert router._budget.check() and router._budget.last_total == 0
 
 
+@pytest.mark.parametrize("probe", [False, True])
+@pytest.mark.parametrize("durable", [False, True])
+def test_send_rechecks_credentials_and_budget_around_durable_marker(tmp_path, sdk, monkeypatch, probe, durable):
+    events = []
+    marker = (lambda **_: events.append("marker")) if durable else None
+    router, _, _ = routed(tmp_path, [], on_dispatch=marker)
+    client = router.active_client
+    read, check = client._read_credentials, router._budget.check
+
+    def credentials():
+        events.append("credentials")
+        return read()
+
+    def budget():
+        events.append("budget")
+        return check()
+
+    def issued():
+        events.append("sdk")
+        return response()
+
+    monkeypatch.setattr(client, "_read_credentials", credentials)
+    monkeypatch.setattr(router._budget, "check", budget)
+    sdk.outcomes.append(issued)
+    if probe:
+        assert router._selected_call(router._selection(), probe=True)
+    else:
+        assert router.chat("system", "synthetic")
+    fence = ["credentials", "credentials"] if probe else ["credentials", "budget", "credentials"]
+    expected = [] if probe else ["budget"]
+    expected.extend(["credentials", *fence])  # Initial reload precedes the per-attempt checks.
+    if durable:
+        expected.extend(["marker", *fence])
+    assert events == [*expected, "sdk"]
+
+
 def test_attempt_dates_prices_and_identity_are_send_snapshots(tmp_path, sdk, monkeypatch):
     records = []
     router, _, _ = routed(tmp_path, records)
@@ -261,6 +297,38 @@ def test_attempt_dates_prices_and_identity_are_send_snapshots(tmp_path, sdk, mon
     assert [a["ts"] for a in row["sdk_attempt_usage"]] == [2000000000.0, 2000086400.0]
     assert [a["price_snapshot"]["version"] for a in row["sdk_attempt_usage"]] == ["one", "two"]
     assert row["last_response_at"] == 2000086400.0
+
+
+def test_overnight_snapshot_keeps_material_day_for_repeat_portrait_and_recommendation(tmp_path, sdk, monkeypatch):
+    import queue
+    import time
+    import storage
+
+    monkeypatch.chdir(tmp_path)  # The worker uses the default relative budget directory.
+    material = time.mktime((2026, 11, 14, 23, 59, 58, 0, 0, -1))
+    sent = time.mktime((2026, 11, 15, 0, 0, 3, 0, 0, -1))
+    clock = SimpleNamespace(time=lambda: sent, localtime=lambda ts=sent: time.localtime(ts),
+                            strftime=lambda fmt, stamp=time.localtime(sent): time.strftime(fmt, stamp))
+    for target in (module, llm_service, storage):
+        monkeypatch.setattr(target, "time", clock)
+    cfg = llm_service.LLMConfig(enabled=True, providers={"primary": provider()},
+                                coldline_repeat_seconds=60, recommend_enabled=True, daily_token_budget=30)
+    sdk.outcomes.extend(response(content=text) for text in ('["line"]', '{}', '["reason"]'))
+    q = queue.Queue()
+    q.put({"kind": "snapshot", "snapshot": {"ts": material, "cold_window": {"is_cold": True, "count": 1}}})
+    q.put(None)
+    llm_service.run_llm_worker(q, cfg, room_tag="synthetic", products=[{"name": "sample"}])
+
+    assert [call["temperature"] for call in sdk.calls] == [0.8, 0.3, 0.7]
+    data = tmp_path / "data"
+    rows = (data / "llm_metrics_2026-11-15.jsonl").read_text(encoding="utf-8").splitlines()
+    records = [json.loads(row) for row in rows]
+    assert len(records) == 3
+    for record in records:
+        assert record["data_date"] == "2026-11-14" and record["ledger_date"] == "2026-11-15"
+        assert record["ts"] == record["first_sent_at"] == record["sdk_attempt_usage"][0]["ts"] == sent
+    assert json.loads((data / "llm_budget_2026-11-15.json").read_text(encoding="utf-8"))["total"] == 30
+    assert not (data / "llm_budget_2026-11-14.json").exists()
 
 
 def test_price_io_precedes_final_guard_and_cannot_bypass_pause(tmp_path, sdk, monkeypatch):
@@ -346,3 +414,44 @@ def test_http_error_bad_usage_keeps_only_valid_component_unknown(tmp_path, sdk, 
     assert row["unknown_attempts"] == 1 and row["usage_coverage"] == "partial"
     assert len(sdk.calls) == row["sdk_attempts"] == 1
     assert router._budget.check() and router._budget.last_total == (0 if probe else 2)
+
+
+@pytest.mark.parametrize("probe", [False, True])
+def test_legacy_pre_send_hook_can_supply_a_final_veto(tmp_path, sdk, probe):
+    router, _, _ = routed(tmp_path, [])
+    client = router.active_client
+    events = []
+
+    def deny():
+        events.append("deny")
+        raise module._DispatchCancelled("control_paused")
+
+    def guard():
+        events.append("prepare")
+        guard._control_check = deny
+
+    with pytest.raises(module._DispatchCancelled, match="control_paused") as veto:
+        if probe:
+            client.probe(_before_send=guard)
+        else:
+            client.chat("system", "synthetic", _before_send=guard)
+    assert not veto.value.issued
+    assert events == ["prepare", "deny"]
+    assert not sdk.calls
+
+
+def test_marker_spanning_a_pause_cannot_authorize_the_old_request(tmp_path, sdk):
+    markers = []
+
+    def marker(**kwargs):
+        markers.append(kwargs)
+        for state in (False, True):
+            (data / "llm_runtime.json").write_text(
+                json.dumps({"enabled": state, "pause_generation": 1}), encoding="utf-8")
+        return True
+
+    records = []
+    router, _, data = routed(tmp_path, records, on_dispatch=marker)
+    assert router.chat("system", "synthetic") is None
+    assert len(markers) == 1
+    assert not sdk.calls and records[-1]["sdk_attempts"] == 0

@@ -37,6 +37,8 @@ ATTEMPT_LIMIT = 3
 BUSY_INTERVAL = 2.0
 _DEFERRED = object()
 _RETRY_FIELDS = {"pending": "attempts", "retryable": "attempts", "projection_pending": "projection_attempts"}
+_CLEANUP_BINDING = ("source_id", "generation", "result_sha256")
+_BUDGET_DEFAULTS = {"attempts": 0, "lifetime": 0, "wait_seconds": 0, "next_at": 0, "last_error": ""}
 _SAFE = set("complete projection_pending result_missing attempt_pending attempt_failed attempt_missing "
     "attempt_invalid attempt_lineage_mismatch result_generation_missing predecessors_invalid source_missing "
     "source_changed source_unconfirmed invalid_closure invalid_segment invalid_segment_name linked_path "
@@ -184,13 +186,11 @@ class SweepEngine:
         return hashlib.sha256(raw).hexdigest()
 
     def _empty_model(self, lifetime=0):
-        return {"attempts": 0, "lifetime": lifetime, "wait_seconds": 0, "next_at": 0,
-                "last_error": "", "signature": self._signature()}
+        return dict(_BUDGET_DEFAULTS, lifetime=lifetime, signature=self._signature())
 
     @staticmethod
     def _empty_record(source_token, lifetime=0):
-        return {"attempts": 0, "projection_attempts": 0, "lifetime": lifetime,
-                "wait_seconds": 0, "next_at": 0, "last_error": "", "source_token": source_token}
+        return dict(_BUDGET_DEFAULTS, lifetime=lifetime, source_token=source_token, projection_attempts=0)
 
     def _load_state(self):
         try:
@@ -258,15 +258,14 @@ class SweepEngine:
         return min(entry["wait_seconds"], max(0.0, entry["next_at"] - self.wall()))
 
     def _cleanup_key(self, status):
-        fields = (status.get("source_id"), status.get("generation"), status.get("result_sha256"))
+        fields = [status.get(field) for field in _CLEANUP_BINDING]
         if not all(valid_hex(value, width) for value, width in zip(fields, (64, 32, 64))):
             return None
         raw = json.dumps([self.scope, *fields], sort_keys=True, separators=(",", ":")).encode("utf-8")
         return hashlib.sha256(raw).hexdigest()
 
     def _validate_cleanup(self, entry):
-        if (not isinstance(entry, dict) or set(entry) != {"source_id", "generation", "result_sha256",
-                "attempts", "lifetime", "wait_seconds", "next_at", "last_error"}
+        if (not isinstance(entry, dict) or set(entry) != {*_CLEANUP_BINDING, *_BUDGET_DEFAULTS}
                 or (key := self._cleanup_key(entry)) is None or not self._valid_budget(entry, _CLEANUP_REASONS)):
             raise ValueError("cleanup state unavailable")
         return key
@@ -345,21 +344,19 @@ class SweepEngine:
     def _classify(self, folder, name, status):
         """Return the work to admit and the matching reason, with duration only for audio work."""
         reason = _reason(status.get("reason"))
-        if status["current_result"]:
-            if status.get("audio_cleaned") is True:
-                if status.get("history_usable") is True:
-                    return "complete", "complete", None
-                if (not status["projection_ready"] and status.get("cleanup_state") in {"pending", "deleted"}
-                        and not status.get("cleanup_reason")):
-                    return "projection_pending", "projection_pending", None
-            if status["reusable"]:
-                return ("complete" if status["projection_ready"] else "projection_pending"), reason, None
+        if results.cleaned_history(status):
+            return "complete", "complete", None
+        if (status["current_result"] and status.get("audio_cleaned") is True and not status["projection_ready"]
+                and status.get("cleanup_state") in {"pending", "deleted"} and not status.get("cleanup_reason")):
+            return "projection_pending", "projection_pending", None
+        if status["current_result"] and status["reusable"]:
+            return ("complete" if status["projection_ready"] else "projection_pending"), reason, None
         if reason not in {"result_missing", "attempt_pending", "attempt_failed"}:
             return "blocked", reason, None
         try:
             closed = audio.verify_closed(self.data, folder, name)
             intent = results._attempt(self.data, folder, name)
-            if closed["size"] < 4096:
+            if closed["size"] < results.MIN_AUDIO_BYTES:
                 return "blocked", "too_small", None
             seconds = closed["end_ts"] - closed["start_ts"]
             duration = round(seconds, 2) if _finite(seconds, 86400) and seconds > 0 else None
@@ -509,16 +506,22 @@ class SweepEngine:
             cleanup_attempts=record["attempts"] if record else 0,
             cleanup_exhausted=bool(record and record["attempts"] >= self.attempt_limit))
 
-    def _wait(self, key, record, reason, *, field="attempts", cleanup=False):
-        """The same bounded delay applies to model loads, audio, projections and cleanup."""
-        delay = self.delays[min(max(record[field] - 1, 0), len(self.delays) - 1)]
-        record.update(last_error=reason, wait_seconds=delay, next_at=self.wall() + delay)
-        due = self.now() + delay
-        if record is self._model:
-            self._model_due = due
-        else:
-            deadlines = self._cleanup_due if cleanup else self._due
-            deadlines[key] = due
+    def _checkpoint(self, key, record, reason=None, *, charge=False, field="attempts", cleanup=False, delay=None):
+        """Persist a reservation, cooldown, or both in one write. Settling never charges twice."""
+        if charge:
+            record[field] += 1
+            if field == "attempts":
+                record["lifetime"] += 1
+        if reason is not None:
+            if delay is None:
+                delay = self.delays[min(max(record[field] - 1, 0), len(self.delays) - 1)]
+            record.update(last_error=reason, wait_seconds=delay, next_at=self.wall() + delay)
+            due = self.now() + delay
+            if record is self._model:
+                self._model_due = due
+            else:
+                deadlines = self._cleanup_due if cleanup else self._due
+                deadlines[key] = due
         self._save_state()
 
     def _record(self, key, source_token):
@@ -533,17 +536,16 @@ class SweepEngine:
     @staticmethod
     def _confirmed_deleted(entry):
         status = entry["status"]
-        return (status.get("current_result") is True and status.get("audio_cleaned") is True
-                and status.get("history_usable") is True and status.get("cleanup_state") == "deleted")
+        return results.cleaned_history(status) and status.get("cleanup_state") == "deleted"
 
     @staticmethod
     def _needs_cleanup(entry):
         status = entry["status"]
-        return (entry["category"] == "complete" and status.get("current_result") is True
-                and status.get("projection_ready") is True
-                and (status.get("cleanup_eligible") is True
-                     or status.get("audio_cleaned") is True and status.get("history_usable") is True
-                     and status.get("cleanup_state") == "pending" and not status.get("cleanup_reason")))
+        if (entry["category"] != "complete" or status.get("current_result") is not True
+                or status.get("projection_ready") is not True):
+            return False
+        return status.get("cleanup_eligible") is True or (
+            results.cleaned_history(status) and status.get("cleanup_state") == "pending" and not status.get("cleanup_reason"))
 
     def _cleanup_plan(self, entry):
         """Use only this probe's binding. The writer repeats the decision after a fresh probe."""
@@ -582,41 +584,32 @@ class SweepEngine:
         plan = self._cleanup_plan(entry)
         if plan is None:
             return entry
-        key, record, deleted = plan
+        key, previous, deleted = plan
         if deleted:
             self._restore_cleanup_reservation(key)
             return entry
-        if record is None and len(self._cleanup_entries) >= self.retry_limit:
+        if previous is None and len(self._cleanup_entries) >= self.retry_limit:
             self._record_cleanup_outcome(folder, name, {"state": "kept", "reason": "cleanup_capacity",
                                                        "deleted": False, "deleted_now": False})
             return entry
-        previous, deadline = record, self._cleanup_due.get(key, 0.0)
-        if record is None:
-            record = {field: entry["status"][field] for field in ("source_id", "generation", "result_sha256")}
-            record.update(attempts=0, lifetime=0)
+        deadline = self._cleanup_due.get(key, 0.0)
+        # Keep the original untouched for an exact refund on stop or writer contention.
+        if previous is None:
+            binding = {field: entry["status"][field] for field in _CLEANUP_BINDING}
+            record = dict(_BUDGET_DEFAULTS, **binding)
+        else:
+            record = dict(previous)
         self._stage(folder, name, "cleaning", record["attempts"] + 1)
         if self._stop():
             return entry
-        # Copy on acceptance. A busy or cancelled primitive can refund the
-        # exact original record, even if another budget has been persisted.
-        record = dict(record, attempts=record["attempts"] + 1, lifetime=record["lifetime"] + 1)
         self._cleanup_entries[key] = record
-        self._wait(key, record, "cleanup_unconfirmed", cleanup=True)
-        if self._stop():
+        self._checkpoint(key, record, "cleanup_unconfirmed", charge=True, cleanup=True)
+        outcome = None if self._stop() else self._run_cleanup(folder, name)
+        if outcome is None or outcome["state"] == "busy":
+            # Only these two paths guarantee zero accepted operation.
             self._restore_cleanup_reservation(key, previous, deadline)
-            return entry
-        try:
-            from scripts import audio_cleanup
-            raw = audio_cleanup.cleanup_segment(self.data, folder, name)
-        except Exception as error:
-            raw = {"state": "pending", "reason": getattr(error, "reason", "cleanup_unconfirmed")}
-        if not isinstance(raw, dict):
-            raw = {}
-        outcome = dict(cleanup_fields(raw, _CLEANUP_REASONS),
-                       deleted=raw.get("deleted") is True, deleted_now=raw.get("deleted_now") is True)
-        if outcome["state"] == "busy":
-            # The primitive's busy result guarantees zero accepted operation.
-            self._restore_cleanup_reservation(key, previous, deadline)
+            if outcome is None:
+                return entry
             self._busy_until = self.now() + BUSY_INTERVAL
         else:
             _, entry = self._probe(folder, name, fresh=True)
@@ -625,14 +618,25 @@ class SweepEngine:
             else:
                 if outcome["state"] == "deleted":
                     outcome.update(state="pending", reason="cleanup_commit_unconfirmed")
-                self._wait(key, record, outcome["reason"], cleanup=True)
+                self._checkpoint(key, record, outcome["reason"], cleanup=True)
         self._last_progress = self.wall()
         self._record_cleanup_outcome(folder, name, outcome)
         return entry
 
+    def _run_cleanup(self, folder, name):
+        try:
+            from scripts import audio_cleanup
+            raw = audio_cleanup.cleanup_segment(self.data, folder, name)
+        except Exception as error:
+            raw = {"state": "pending", "reason": getattr(error, "reason", "cleanup_unconfirmed")}
+        if not isinstance(raw, dict):
+            raw = {}
+        return dict(cleanup_fields(raw, _CLEANUP_REASONS),
+                    deleted=raw.get("deleted") is True, deleted_now=raw.get("deleted_now") is True)
+
     @contextmanager
     def _writer_errors(self, *, cleanup=False):
-        """Writer contention never consumes a retry or permits a second writer."""
+        """Enter before writer acquisition so a busy writer skips the entire body."""
         try:
             yield
         except results.WriterBusy:
@@ -670,10 +674,8 @@ class SweepEngine:
         signature = self._signature()
         if signature != self._model["signature"]:
             delay = min(max(self._model_due - self.now(), BUSY_INTERVAL), max(self.delays))
-            self._model = dict(self._empty_model(self._model["lifetime"]), signature=signature,
-                               wait_seconds=delay, next_at=self.wall() + delay, last_error="model_unavailable")
-            self._model_due = self.now() + delay
-            self._save_state()
+            self._model = dict(self._empty_model(self._model["lifetime"]), signature=signature)
+            self._checkpoint(None, self._model, "model_unavailable", delay=delay)
         if self._model["attempts"] >= self.attempt_limit or self.now() < self._model_due:
             self._state, self._error = "dependency_error", "model_unavailable"
             return False
@@ -682,15 +684,13 @@ class SweepEngine:
             return False
         # Persist the reservation before entering native code. A handled
         # failure resets the cooldown but does not charge a second load.
-        self._model["attempts"] += 1
-        self._model["lifetime"] += 1
-        self._wait(None, self._model, "model_unavailable")
+        self._checkpoint(None, self._model, "model_unavailable", charge=True)
         if self._stop():
             return False
         try:
             self.prepare_model()
         except Exception:
-            self._wait(None, self._model, "model_unavailable")
+            self._checkpoint(None, self._model, "model_unavailable")
             self._state, self._error = "dependency_error", "model_unavailable"
             return False
         self._model = self._empty_model(self._model["lifetime"])
@@ -729,29 +729,22 @@ class SweepEngine:
         self._stage(folder, name, "projection" if projection else "recognizing", record[field] + 1)
         if self._stop():
             return
-        if not projection:
-            try:
-                prepared = results.prepare_segment(self.data, folder, name)
-            except (OSError, ValueError) as error:
-                # No inference was admitted. Keep the wait in the bounded probe
-                # cache so an unwritable intent cannot consume a retry slot.
-                entry["prepare_until"] = self.now() + self.delays[0]
-                self._work_error(error, fallback="attempt_failed")
-                return
+        try:
+            prepared = None if projection else results.prepare_segment(self.data, folder, name)
+        except (OSError, ValueError) as error:
+            # An unwritable intent must not consume a retry slot.
+            entry["prepare_until"] = self.now() + self.delays[0]
+            self._work_error(error, fallback="attempt_failed")
+            return
         if self._entries.get(key) is not record:
             self._entries[key] = record
             self._due.pop(key, None)
-        if projection:
-            record[field] += 1
-            self._save_state()
-            self._settle(key, entry, record, None)
-            return
-        if prepared["state"] != "prepared":
+        decode = not projection and prepared["state"] == "prepared"
+        if decode or projection:
+            self._checkpoint(key, record, charge=True, field=field)
+        if not decode:
             self._settle(key, entry, record, prepared)
             return
-        record["attempts"] += 1
-        record["lifetime"] += 1
-        self._save_state()
         # Watch a few recently active folders, including during this batch.
         # A directory timestamp can only wake the normal verified scan.
         if self.capacity:
@@ -764,17 +757,16 @@ class SweepEngine:
 
     def _settle(self, key, entry, record, outcome):
         folder, name = entry["folder"], entry["name"]
-        if outcome is not None and outcome["state"] not in {"completed", "reused"}:
-            self._wait(key, record, _reason(outcome.get("reason"), "asr_failed"))
+        if outcome is not None and outcome["state"] not in results.ACCEPTED_STATES:
+            self._checkpoint(key, record, _reason(outcome.get("reason"), "asr_failed"))
         else:
             try:
                 if not results.rebuild_projection(self.data, folder)["projection_ready"]:
                     raise results.ResultError("projection_failed")
             except (OSError, ValueError) as error:
-                if outcome is not None:
-                    record["projection_attempts"] += 1
                 reason = _reason(getattr(error, "reason", None), "projection_failed")
-                self._wait(key, record, reason, field="projection_attempts")
+                # Standalone projection was charged at admission. An inline repair was not.
+                self._checkpoint(key, record, reason, field="projection_attempts", charge=outcome is not None)
         # A stop drains accepted work, but does not authorize the next deletion.
         _, latest = self._probe(folder, name, fresh=True)
         if latest["category"] == "complete":
@@ -827,10 +819,7 @@ class SweepEngine:
                 for task, (key, entry, record, prepared) in self._run_queue(deque(entries), pool):
                     try:
                         self._require_scope()
-                        try:
-                            recognized = task.result()
-                        except Exception as error:
-                            recognized = error
+                        recognized = results.capture_recognition(task.result)
                         outcome = results.finish_segment(self.data, entry["folder"], entry["name"],
                                                          prepared, recognized, self.model_name)
                         if outcome["state"] == "completed":

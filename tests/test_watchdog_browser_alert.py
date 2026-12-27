@@ -113,3 +113,58 @@ def test_failed_delivery_keeps_cooldown_without_a_success_receipt(tmp_path, monk
         assert rw._alert_browser_drop({}, "synthetic") is False
     assert len(calls) == 1
     assert not _state(tmp_path)["last_alert"]
+
+
+def test_malformed_fields_cannot_poison_the_next_window(tmp_path, monkeypatch):
+    sent = []
+    _setup(tmp_path, monkeypatch, sent)
+    now = time.time()
+    path = tmp_path / "alert.json"
+    for broken in ({"window_start": [], "count": 5}, {"count": "bad"},
+                   {"count": -7}, {"last_alert": {"time": now}},
+                   {"last_attempt": float("inf")}, {"last_attempt": now + 3600}):
+        path.write_text(json.dumps({"window_start": now, **broken}), encoding="utf-8")
+        assert not rw._alert_browser_drop({})
+        assert _state(tmp_path)["count"] == 1
+        for _ in range(rw.BROWSER_ALERT_THRESHOLD - 1):
+            rw._alert_browser_drop({})
+        assert len(sent) == 1
+        sent.clear()
+
+
+def test_overlapping_drops_preserve_reservation_and_later_counts(tmp_path, monkeypatch):
+    """另一进程在等待回执时不该重复推送，其新增事件也不能被旧回执覆盖。"""
+    from concurrent.futures import ThreadPoolExecutor
+    calls = []
+    _setup(tmp_path, monkeypatch, calls)
+
+    def notify(text, **kw):
+        calls.append(text)
+        if len(calls) == 1:
+            with ThreadPoolExecutor(1) as pool:
+                assert not pool.submit(rw._alert_browser_drop, {}, "later").result(timeout=4)
+        return True
+
+    monkeypatch.setattr(rw.notify, "send_text", notify)
+    for _ in range(rw.BROWSER_ALERT_THRESHOLD - 1):
+        assert not rw._alert_browser_drop({}, "first")
+    assert rw._alert_browser_drop({}, "first")
+    assert len(calls) == 1
+    state = _state(tmp_path)
+    assert (state["count"], state["tag"]) == (1, "later")
+    assert state["last_alert"] == state["last_attempt"] > 0
+
+
+def test_cooldown_does_not_depend_on_a_working_sink(tmp_path, monkeypatch):
+    calls = []
+    _setup(tmp_path, monkeypatch, calls)
+
+    def unavailable(text, **kw):
+        calls.append(text)
+        raise OSError("unavailable")
+
+    monkeypatch.setattr(rw.notify, "send_text", unavailable)
+    for _ in range(2 * rw.BROWSER_ALERT_THRESHOLD):
+        assert not rw._alert_browser_drop({})
+    assert len(calls) == 1
+    assert not _state(tmp_path)["last_alert"]

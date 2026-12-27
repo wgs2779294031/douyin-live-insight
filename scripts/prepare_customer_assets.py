@@ -41,25 +41,32 @@ def integer(value, low, high):
     return type(value) is int and low <= value <= high
 
 
+def _digest(value):
+    return isinstance(value, str) and re.fullmatch('[0-9a-f]{64}', value)
+
+
 def relative(value):
-    require(isinstance(value, str) and 0 < len(value) <= 1024, 'invalid_relative_path')
+    return _relative(value, 1024, require)
+
+
+def _relative(value, limit, check):
+    check(isinstance(value, str) and 0 < len(value) <= limit, 'invalid_relative_path')
     parts = value.split('/')
-    require(all(p and p not in ('.', '..') and len(p) <= 255 and
-                not p.endswith((' ', '.')) and
-                p.split('.')[0].upper() not in RESERVED and
-                not re.search(r'[<>:"\\|?*\x00-\x1f]', p) for p in parts),
-            'invalid_relative_path')
+    check(all(p and p not in ('.', '..') and len(p) <= 255 and not p.endswith((' ', '.'))
+              and p.split('.')[0].upper() not in RESERVED and not re.search(r'[<>:"\\|?*\x00-\x1f]', p)
+              for p in parts), 'invalid_relative_path')
     return PurePosixPath(value)
 
 
 def no_link(path, *, directory=False):
+    return _no_link(path, directory, require, 'not_directory' if directory else 'not_single_regular_file')
+
+
+def _no_link(path, directory, check, kind_error):
     info = path.lstat()
-    require(not stat.S_ISLNK(info.st_mode) and
-            not (getattr(info, 'st_file_attributes', 0) & 0x400), 'linked_path')
-    if directory:
-        require(stat.S_ISDIR(info.st_mode), 'not_directory')
-    else:
-        require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1, 'not_single_regular_file')
+    check(not stat.S_ISLNK(info.st_mode) and not getattr(info, 'st_file_attributes', 0) & 0x400, 'linked_path')
+    check(stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode) and info.st_nlink == 1,
+          kind_error)
     return info
 
 
@@ -75,8 +82,12 @@ def signature(info):
 
 
 def unique_pairs(pairs):
+    return _unique(pairs, require)
+
+
+def _unique(pairs, check):
     result = dict(pairs)
-    require(len(result) == len(pairs), 'duplicate_json_key')
+    check(len(result) == len(pairs), 'duplicate_json_key')
     return result
 
 
@@ -107,7 +118,7 @@ def load_lock(path):
         relative(item['cache_path'])
         claim(cache_paths, item['cache_path'], 'duplicate_cache_path')
         require(integer(item['bytes'], 1, 512 * BLOCK), 'invalid_input_size')
-        require(isinstance(item['sha256'], str) and re.fullmatch(r'[0-9a-f]{64}', item['sha256']), 'invalid_input_digest')
+        require(_digest(item['sha256']), 'invalid_input_digest')
         # Provenance only: no URL is ever requested by this program.
         from urllib.parse import urlsplit
         require(isinstance(item['url'], str), 'invalid_public_source_url')
@@ -120,22 +131,26 @@ def load_lock(path):
             valid_url = False
         require(valid_url, 'invalid_public_source_url')
     used = set()
+
+    def resolve_input(key, error):
+        require(isinstance(key, str) and key in inputs, error)
+        used.add(key)
+        return inputs[key]
+
     for kind, cap, count in (('node', 100 * BLOCK, 20000), ('ffmpeg', 256 * BLOCK, 10000)):
         item = lock[kind]
         exact(item, ('input', 'version', 'zip_prefix', 'max_entries', 'max_uncompressed_bytes'))
-        require(isinstance(item['input'], str) and item['input'] in inputs, 'unknown_archive_input')
-        require(inputs[item['input']]['bytes'] <= cap, 'archive_input_too_large')
+        archive = resolve_input(item['input'], 'unknown_archive_input')
+        require(archive['bytes'] <= cap, 'archive_input_too_large')
         require(isinstance(item['version'], str) and re.fullmatch(r'[A-Za-z0-9_.+-]{1,100}', item['version']), 'invalid_version')
         require(len(relative(item['zip_prefix']).parts) == 1, 'invalid_zip_prefix')
         require(integer(item['max_entries'], 1, count) and
                 integer(item['max_uncompressed_bytes'], 1, 1024 * BLOCK), 'invalid_archive_cap')
-        used.add(item['input'])
     exact(lock['model'], ('revision', 'files'))
     require(isinstance(lock['model']['revision'], str) and re.fullmatch(r'[0-9a-f]{40}', lock['model']['revision']), 'invalid_model_revision')
     require(isinstance(lock['model']['files'], dict) and set(lock['model']['files']) == MODEL_NAMES, 'invalid_model_files')
-    for name, key in lock['model']['files'].items():
-        require(isinstance(key, str) and key in inputs, 'unknown_model_input')
-        used.add(key)
+    for key in lock['model']['files'].values():
+        resolve_input(key, 'unknown_model_input')
     require(len(used) == 6, 'duplicate_asset_input')
     require(isinstance(lock['notices'], list) and 1 <= len(lock['notices']) <= 32, 'invalid_notices')
     targets = set()
@@ -143,16 +158,13 @@ def load_lock(path):
         exact(item, ('source', 'target', 'bytes', 'sha256'))
         relative(item['target'])
         claim(targets, item['target'], 'duplicate_notice_target')
-        require(integer(item['bytes'], 1, 16 * BLOCK) and isinstance(item['sha256'], str) and
-                re.fullmatch(r'[0-9a-f]{64}', item['sha256']), 'invalid_notice_identity')
+        require(integer(item['bytes'], 1, 16 * BLOCK) and _digest(item['sha256']), 'invalid_notice_identity')
         source = item['source']
         require(isinstance(source, dict), 'invalid_notice_source')
         if set(source) == {'input'}:
-            require(isinstance(source['input'], str) and source['input'] in inputs and inputs[source['input']]['bytes'] <= 16 * BLOCK,
-                    'unknown_notice_input')
-            require((item['bytes'], item['sha256']) ==
-                    (inputs[source['input']]['bytes'], inputs[source['input']]['sha256']), 'notice_input_conflict')
-            used.add(source['input'])
+            notice = resolve_input(source['input'], 'unknown_notice_input')
+            require(notice['bytes'] <= 16 * BLOCK, 'unknown_notice_input')
+            require((item['bytes'], item['sha256']) == (notice['bytes'], notice['sha256']), 'notice_input_conflict')
         else:
             exact(source, ('archive', 'path'))
             require(source['archive'] in ('node', 'ffmpeg'), 'unknown_notice_archive')
@@ -164,7 +176,7 @@ def load_lock(path):
 class CachedInput:
     def __init__(self, root, item, stack):
         self.item = item
-        self.path = root.joinpath(*relative(item['cache_path']).parts)
+        self.path = root / relative(item['cache_path'])
         directory_chain(self.path.parent)
         before = no_link(self.path)
         require(before.st_size == item['bytes'], 'input_size_mismatch')
@@ -197,17 +209,32 @@ def encoded(value):
     return (json.dumps(value, ensure_ascii=False, sort_keys=True, indent=2) + '\n').encode('utf-8')
 
 
+def _absent(path, error):
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return
+    raise error
+
+
+def _copy_blocks(source, out, limit, overflow):
+    """Refuse a whole oversized block before writing any part of it."""
+    digest, count = hashlib.sha256(), 0
+    while block := source.read(BLOCK):
+        count += len(block)
+        if count > limit:
+            raise overflow
+        out.write(block)
+        digest.update(block)
+    return count, digest.hexdigest()
+
+
 def prepare(lock_path, cache_dir, output):
     lock, lock_digest = load_lock(Path(lock_path))
     cache = directory_chain(Path(cache_dir))
     output = Path(os.path.abspath(output))
     directory_chain(output.parent)
-    try:
-        output.lstat()
-    except FileNotFoundError:
-        pass
-    else:
-        raise PreparationError('output_already_exists')
+    _absent(output, PreparationError('output_already_exists'))
     manifest = {}
     roots = ('node', 'ffmpeg', 'model', 'notices')
     directories = set(roots)
@@ -229,15 +256,9 @@ def prepare(lock_path, cache_dir, output):
         parent = make_directory(path.parent.as_posix()) if len(path.parts) > 1 else output
         no_link(parent, directory=True)
         dest = parent / path.name
-        digest, count = hashlib.sha256(), 0
         with dest.open('xb') as out:
-            while block := source.read(BLOCK):
-                count += len(block)
-                require(count <= size, 'output_size_exceeded')
-                out.write(block)
-                digest.update(block)
+            count, value = _copy_blocks(source, out, size, PreparationError('output_size_exceeded'))
         require(count == size, 'output_size_mismatch')
-        value = digest.hexdigest()
         require(expected is None or value == expected, 'output_digest_mismatch')
         no_link(dest)
         manifest[name.casefold()] = {'path': name, 'bytes': count, 'sha256': value}
@@ -252,10 +273,11 @@ def prepare(lock_path, cache_dir, output):
         with zipfile.ZipFile(io.BytesIO(raw)) as archive:
             entries = archive.infolist()
             require(len(entries) <= spec['max_entries'], 'archive_entry_cap')
-            total, planned, planned_directories = 0, [], set()
-            member_names, file_targets, directory_targets = set(), set(), set()
+            total, planned = 0, {}
+            member_names, planned_directories, directory_targets = set(), set(), set()
             for entry in entries:
-                raw_name = entry.filename[:-1] if entry.is_dir() else entry.filename
+                is_dir = entry.is_dir()
+                raw_name = entry.filename[:-1] if is_dir else entry.filename
                 parts = relative(raw_name).parts
                 require(parts[0] == spec['zip_prefix'], 'unexpected_zip_prefix')
                 claim(member_names, raw_name, 'duplicate_archive_member')
@@ -266,31 +288,29 @@ def prepare(lock_path, cache_dir, output):
                 require(total <= spec['max_uncompressed_bytes'], 'archive_size_cap')
                 tail = parts[1:]
                 if not tail:
-                    require(entry.is_dir(), 'invalid_archive_root')
+                    require(is_dir, 'invalid_archive_root')
                     continue
                 # Full Node root; FFmpeg bin files move to its root, other contents retain layout.
                 if kind == 'ffmpeg' and tail[0] == 'bin':
                     if len(tail) == 1:
-                        require(entry.is_dir(), 'invalid_ffmpeg_bin')
+                        require(is_dir, 'invalid_ffmpeg_bin')
                         continue
-                    require(len(tail) == 2 and not entry.is_dir(), 'nested_ffmpeg_bin')
+                    require(len(tail) == 2 and not is_dir, 'nested_ffmpeg_bin')
                     tail = tail[1:]
                 name = '/'.join((kind, *tail))
                 folded = name.casefold()
                 parents = {parent.as_posix() for parent in PurePosixPath(folded).parents}
-                if entry.is_dir():
+                if is_dir:
                     parents.add(folded)
-                require(parents.isdisjoint(file_targets), 'file_directory_conflict')
-                directory_targets.update(parents)
-                if entry.is_dir():
                     planned_directories.add(name)
-                    continue
-                require(folded not in file_targets and folded not in directory_targets, 'output_alias_conflict')
-                file_targets.add(folded)
-                planned.append((entry, name))
+                require(all(parent not in planned for parent in parents), 'file_directory_conflict')
+                directory_targets.update(parents)
+                if not is_dir:
+                    require(folded not in planned and folded not in directory_targets, 'output_alias_conflict')
+                    planned[folded] = entry, name
             for name in sorted(planned_directories):
                 make_directory(name)
-            for entry, name in planned:
+            for entry, name in planned.values():
                 with archive.open(entry) as stream:
                     write_stream(name, stream, entry.file_size)
         cached.stable()
@@ -317,7 +337,7 @@ def prepare(lock_path, cache_dir, output):
                 known = manifest.get(name.casefold())
                 require(known is not None and (known['bytes'], known['sha256']) ==
                         (notice['bytes'], notice['sha256']), 'archive_notice_conflict')
-                path = output.joinpath(*relative(name).parts)
+                path = output / relative(name)
                 no_link(path)
                 raw = path.read_bytes()
             require(len(raw) == notice['bytes'], 'notice_size_mismatch')

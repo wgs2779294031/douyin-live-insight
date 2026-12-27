@@ -505,6 +505,18 @@ def test_invalid_receipt_cannot_mask_missing_valid_audio(tmp_path, monkeypatch, 
     assert am.recording_health(entry, now=stamp)["state"] == "stalled"
 
 
+@pytest.mark.parametrize("scope", [{"session_id": "old-session"}, {"web_rid": "old-room"}])
+@pytest.mark.parametrize("identity", [{"schema": True}, {"schema": 1.0}, {"pid": 123.0}])
+def test_ambiguous_current_worker_cannot_borrow_any_new_fragment(tmp_path, monkeypatch, scope, identity):
+    stamp, entry = _recording_setup(tmp_path, monkeypatch)
+    _recorder_state(tmp_path, stamp, since=stamp-300)
+    _fragment(tmp_path, stamp-10, _silent_flv())
+    _progress(tmp_path, stamp, monkeypatch, **scope, **identity)
+    assert am.recording_health(entry, now=stamp)["state"] == "stalled"
+    (tmp_path / "stream_X.progress.json").unlink()  # A legacy recorder has no receipt.
+    assert am.recording_health(entry, now=stamp)["state"] == "ok"
+
+
 def test_new_broadcast_has_grace_but_no_audio_eventually_stalls(tmp_path, monkeypatch):
     stamp, entry = _recording_setup(tmp_path, monkeypatch)
     _recorder_state(tmp_path, stamp, since=stamp-20)
@@ -722,3 +734,20 @@ def test_writer_progress_is_consumed_by_real_recording_health(tmp_path, monkeypa
     status = am.recording_health(entry, now=stamp+181)
     assert status["state"] == "stalled" and status["reason"] == "invalid_audio"
     writer.close()
+
+
+@pytest.mark.parametrize("ts", [1793800001, "NaN", "Infinity", 10 ** 500])
+def test_future_or_unbounded_watch_cannot_prove_current_recording(tmp_path, monkeypatch, ts):
+    stamp, entry = _recording_setup(tmp_path, monkeypatch)
+    _recorder_state(tmp_path, stamp)
+    _progress(tmp_path, stamp, monkeypatch)
+    assert am.recording_health(entry, now=stamp, watch=live(ts=str(stamp)))["state"] == "ok"
+    assert am.recording_health(entry, now=stamp, watch=live(ts=ts)) == {"state": "unknown", "age_sec": None}
+
+
+@pytest.mark.parametrize("changes", [{"schema": True}, {"schema": 1.0}, {"pid": 123.0}])
+def test_ambiguous_progress_identity_cannot_prove_audio(tmp_path, monkeypatch, changes):
+    stamp, entry = _recording_setup(tmp_path, monkeypatch)
+    _recorder_state(tmp_path, stamp)
+    _progress(tmp_path, stamp, monkeypatch, **changes)
+    assert am.recording_health(entry, now=stamp)["state"] == "stalled"

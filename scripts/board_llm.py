@@ -40,7 +40,7 @@ from scripts.record_io import finite
 from llm_client import (
     DISPLAY_FIELDS, GATE_FILENAME, PROVIDER_NAME as _PROVIDER_NAME, TOKEN_FIELDS,
     _configured_secrets as _provider_secrets, _token_count as _nonnegative_int, application_control,
-    budget_path, canonical_llm_source, has_controls as _has_controls,
+    budget_path, canonical_llm_source, control_block_reason, has_controls as _has_controls,
     invalidate_gate_cache, matches_secret as _matches_secret, pause_generation,
     provider_metadata, read_bounded_json, runtime_gate, source_secret_set, valid_epoch,
 )
@@ -760,9 +760,10 @@ def test_provider_connection(config_path, data_dir, body, *, application_guard=N
     def check_control():
         if application_guard is not None and application_guard() is not True:
             raise _TestControlPaused("application_stopping")
-        current = application_control(config_path, data_dir)
-        if not current["allowed"] or current["epoch"] != control["epoch"]:
-            raise _TestControlPaused(current["reason"] if not current["allowed"] else "global_paused")
+        reason = control_block_reason(application_control(config_path, data_dir), control["epoch"],
+                                      changed="global_paused")
+        if reason:
+            raise _TestControlPaused(reason)
     state = {"check_control": check_control}
 
     def run():
