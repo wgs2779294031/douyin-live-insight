@@ -29,7 +29,6 @@ from contextlib import suppress
 import glob
 import json
 import logging
-import math
 import mimetypes
 import os
 import re
@@ -55,6 +54,7 @@ import board_llm                                # noqa: E402
 import board_review as review                   # noqa: E402
 import llm_pricing                              # noqa: E402
 from backfill_tasks import TaskStore, TaskError  # noqa: E402
+from record_io import observed_by  # noqa: E402
 from watch_anchor_live import classify_env_failure, is_confirmed_offline  # noqa: E402
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -175,7 +175,7 @@ class TagState:
         if w is None:
             return "missing"
         ts = w.get("ts")
-        if type(ts) not in (int, float) or not math.isfinite(ts) or ts <= 0 or ts > now_ts:
+        if not observed_by(ts, now_ts):
             return "error"
         if now_ts - ts > 300:
             return "stale"

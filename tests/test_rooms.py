@@ -1,6 +1,6 @@
 """多房间（v3.1）离线测试：配置解析 / 房间级开关 / 落盘分文件 / 运行时隔离。
 
-全部用例零网络、零真实采集：适配器用替身，规则层用真实的 run_analyzer
+全部用例零网络、零真实采集：适配器用替身，端到端用例的规则层用真实的 run_analyzer
 （这样才能验证「各房间指标不互相污染」这个多房间的核心约束）。
 """
 
@@ -12,6 +12,7 @@ import queue
 import sys
 import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -628,3 +629,84 @@ class TestRuntimeLifecycle:
         assert isinstance(rt.adapter_error, RuntimeError)
         assert "握手失败" in str(rt.adapter_error)
         rt.stop()
+
+
+@pytest.mark.parametrize("failure,exit_code", [(RuntimeError, 1), (KeyboardInterrupt, 0)])
+@pytest.mark.parametrize("customer", [False, True])
+def test_partial_room_start_cleanup(tmp_path, monkeypatch, failure, exit_code, customer):
+    from scripts import local_installation
+    monkeypatch.delenv("DY_CUSTOMER_CONTEXT", raising=False)
+    monkeypatch.setattr(local_installation, "bootstrap_installed", lambda: None)
+    import main
+
+    path = _write_cfg(tmp_path, {"rooms": ["101", "102", "103"]})
+    context = {"config": path, "data": str(tmp_path)} if customer else None
+    if customer:
+        monkeypatch.setenv("DY_CUSTOMER_CONTEXT", str(tmp_path / "synthetic-context.json"))
+        monkeypatch.setattr(RoomRuntime, "_customer_stopping", lambda self: False)
+    monkeypatch.setattr(main, "CUSTOMER", context)
+    monkeypatch.setattr(main, "customer_stop_requested", lambda *a, **kw: False)
+    monkeypatch.setattr(main, "setup_logging", lambda: None)
+    monkeypatch.setattr(sys, "argv", ["main.py", "--config", path])
+    monkeypatch.setattr(main, "load_config", lambda *a, **kw: Config(output_dir=str(tmp_path)))
+    monkeypatch.setattr(main, "load_llm_config", lambda _: LLMConfig())
+    monkeypatch.setattr(main, "load_feishu_config", lambda _: FeishuSinkConfig())
+    monkeypatch.setattr(room_runtime, "_process_created_at", lambda: 1)
+    runtimes, events, drained = [], [], []
+    monkeypatch.setattr(main, "time", SimpleNamespace(sleep=lambda delay: events.append(delay)))
+
+    class TrackedRoom(RoomRuntime):
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            runtimes.append(self)
+            events.append(("build", self.tag))
+
+        def stop(self):
+            events.append(("stop", self.tag))
+            super().stop()
+
+        def wait_customer_cleanup(self):
+            events.append(("wait", self.tag))
+            super().wait_customer_cleanup()
+
+        def msg_count(self):
+            events.append(("count", self.tag))
+            return super().msg_count()
+
+    def analyze(inbox, *args, **kwargs):
+        try:
+            if inbox.get(timeout=10) is None:
+                drained.append(inbox)
+        except queue.Empty:
+            return
+
+    def adapter(storage, inbox):
+        events.append(("adapter", storage.room))
+        if storage.room == "102":
+            raise failure("synthetic second room")
+        return _FakeAdapter([], storage, inbox)
+
+    monkeypatch.setattr(main, "RoomRuntime", TrackedRoom)
+    monkeypatch.setattr(room_runtime, "run_analyzer", analyze)
+    _install_fake_adapter(monkeypatch, adapter)
+    try:
+        assert main.main() == exit_code
+        first, second, third = runtimes
+        assert drained == [second.record_queue, first.record_queue]
+        assert all(not rt._analyzer_thread.is_alive() for rt in (first, second))
+        assert not first.is_alive() and third._analyzer_thread is None
+        expected = [
+            ("build", "101"), ("build", "102"), ("build", "103"),
+            ("adapter", "101"), main.STAGGER_SECONDS, ("adapter", "102"),
+            ("stop", "102"), ("stop", "101"),
+        ]
+        if customer:
+            expected.extend([("wait", "102"), ("wait", "101")])
+        assert events == expected + [("count", "101")]
+    finally:
+        # 即使旧入口漏掉第二间，测试也要回收已启动的线程。
+        for rt in reversed(runtimes):
+            if rt._started:
+                if not rt._stopped:
+                    RoomRuntime.stop(rt)
+                RoomRuntime.wait_customer_cleanup(rt)

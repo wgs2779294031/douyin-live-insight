@@ -9,11 +9,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import json
-import math
 from pathlib import Path
 import time
 
 from config import sanitize_label
+from scripts.record_io import finite as _number, observed_by
 from scripts.watch_records import committed_rows
 
 STARTUP_GRACE_SECONDS = 300.0
@@ -28,13 +28,8 @@ BUSINESS_TYPES = {
 }
 
 
-def _number(value):
-    return type(value) in (int, float) and math.isfinite(value)
-
-
 def fresh_timestamp(value, now, max_age=EVIDENCE_MAX_AGE_SECONDS):
-    return (_number(value) and _number(now) and 0 < value <= now
-            and now - value <= max_age)
+    return _number(now) and observed_by(value, now) and now - value <= max_age
 
 
 def safe_tag(tag):

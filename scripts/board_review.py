@@ -127,11 +127,6 @@ def review_tag(data_dir: str, date: str, tag: str) -> dict:
     # 弹幕
     counts = dict(Counter(r.get("type") or "" for r in danmu_rows))
 
-    def latest(rows):
-        return [{"ts": r.get("ts"), "type": r.get("type", ""),
-                 "uname": r.get("uname", ""), "text": r.get("text", "")}
-                for r in rows]
-
     # 互动流单独给一份（只 danmaku/gift）。为什么后端就要切：一场 4000+ 事件里
     # 95% 是「进入直播间/点赞」，直接对最后 N 条做前端筛选会筛出一条不剩
     # （2026-10-25 老大反馈"满屏进入了直播间"就是复盘页这个 feed）。
@@ -140,19 +135,10 @@ def review_tag(data_dir: str, date: str, tag: str) -> dict:
     # 在线
     online_series, peak_online, total_pv = _online_series(stats_rows)
 
-    # 画像
-    latest_portrait = None
-    portrait_series = []
-    if portrait_rows:
-        last = portrait_rows[-1]
-        latest_portrait = {"ts": last.get("ts"), "room_id": last.get("room_id", ""),
-                           "portrait": last.get("portrait", {}) or {}}
-        for r in portrait_rows[-PORTRAIT_SERIES_N:]:
-            p = r.get("portrait", {}) or {}
-            portrait_series.append({"ts": r.get("ts"),
-                                    "portrait_ts": p.get("portrait_ts"),
-                                    "sentiment": p.get("sentiment", {}) or {},
-                                    "interest_topics": p.get("interest_topics", []) or []})
+    # 复盘页把最新记录中的空画像统一为 {}，实时看板保留原值。
+    portrait = dash.portrait_history(portrait_rows, PORTRAIT_SERIES_N)
+    if portrait["latest"] is not None and not portrait["latest"]["portrait"]:
+        portrait["latest"]["portrait"] = {}
 
     # 冷场：有 room_id 就严格过滤，没有就全给（并标记 how）
     # 含 cold_continue（冷场持续中的补词，2026-10-25 新增）：只取 cold_start 会把
@@ -216,8 +202,8 @@ def review_tag(data_dir: str, date: str, tag: str) -> dict:
             "danmaku_count": counts.get("danmaku", 0),
             "counts": counts,
             "permin": _permin_from_danmu(danmu_rows),
-            "latest": latest(danmu_rows[-LATEST_N:]),
-            "latest_interactive": latest(interactive),
+            "latest": dash.public_danmu(danmu_rows[-LATEST_N:]),
+            "latest_interactive": dash.public_danmu(interactive),
         },
         "stats": {
             "online_series": online_series,
@@ -225,7 +211,7 @@ def review_tag(data_dir: str, date: str, tag: str) -> dict:
             "total_pv": total_pv,
             "points": len(stats_rows),
         },
-        "portrait": {"latest": latest_portrait, "series": portrait_series},
+        "portrait": portrait,
         "coldline": {
             "events": cold_events,                       # 台词事件（LLM 层）
             "filter": cold_filter,

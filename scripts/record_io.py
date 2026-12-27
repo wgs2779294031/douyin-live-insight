@@ -32,6 +32,11 @@ def finite(value):
         return False
 
 
+def observed_by(value, now):
+    """A timestamp from a completed observation, before applying caller-specific freshness limits."""
+    return finite(value) and 0 < value <= now
+
+
 def identity_valid(value):
     """Validate a recorded process claim. The caller still verifies the live owner."""
     return (isinstance(value, dict) and value.get("state") == "alive"

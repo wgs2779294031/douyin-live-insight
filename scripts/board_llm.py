@@ -23,7 +23,6 @@ from __future__ import annotations
 
 import json
 import copy
-import math
 import http.client
 import ipaddress
 import os
@@ -45,6 +44,7 @@ _ROOT = _project_root()
 if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 from file_lock import atomic_json, file_lock
+from scripts.record_io import finite
 from llm_client import GATE_FILENAME, application_control, pause_generation, remember_llm_secrets
 
 
@@ -490,7 +490,7 @@ def automatic_status(data_dir, config_path, tag, *, is_live=None, identity_reade
         now = time.time()
         pid, created, observed = record.get("pid"), record.get("process_created_at"), record.get("observed_at")
         if (type(pid) is not int or pid <= 0 or record.get("room_tag") != tag
-                or any(type(n) not in (int, float) or not math.isfinite(n) for n in (created, observed))
+                or not finite(created) or not finite(observed)
                 or not created <= observed <= now + 1 or now - observed > 10
                 or any(type(record.get(key)) is not bool for key in ("worker_alive", "collector_alive", "live_ready"))
                 or any(type(record.get(key)) is not int or record[key] < 0

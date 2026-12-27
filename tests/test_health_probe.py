@@ -60,6 +60,81 @@ def test_watch_tail_includes_append_after_seek(tmp_path, monkeypatch, reader):
     assert result == {"probe": [], "recorder": last, "manager": last, "review": "456"}[reader]
 
 
+def test_bad_watch_time_is_a_gap(tmp_path, monkeypatch):
+    monkeypatch.setattr(hp, "DATA", tmp_path)
+    path = tmp_path / "watch_A.jsonl"
+    path.write_text('{"ts":98}\n' + json.dumps({"ts": 10**400}) + "\n", encoding="utf-8")
+    report = hp._watch_report("A", 100)
+    assert (report["probe"], report["rounds"], report["ts"]) == ("unreadable", 0, None)
+
+
+def test_bad_watch_time_does_not_confirm_a_live_room():
+    from assist_board_server import TagState
+
+    state = TagState("A")
+    state.watch_last = {"ts": 10**400, "is_live": True, "web_rid": "1"}
+    assert state._probe_state(100) == "error"
+    assert not state.live_status(100)[0]
+
+
+def test_bad_business_time_does_not_mask_a_valid_row(tmp_path):
+    from scripts.monitoring_alerts import latest_business_timestamp
+    import time
+
+    now = 1_700_000_000
+    date = time.strftime("%Y-%m-%d", time.localtime(now))
+    rows = ({"ts": ts, "type": "danmaku"} for ts in (now - 1, now + 1, 10**400))
+    path = tmp_path / f"danmu_douyin_A_{date}.jsonl"
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    assert latest_business_timestamp(tmp_path, "A", now) == now - 1
+
+
+def test_bad_progress_time_is_not_recording_evidence(tmp_path, monkeypatch):
+    monkeypatch.setattr(hp.mgr, "DATA", tmp_path)
+    monkeypatch.setattr(hp.mgr, "process_create_time", lambda pid: 80)
+    path = tmp_path / "stream_A.progress.json"
+    receipt = dict(schema=1, pid=42, process_created_at=80, updated_at=90,
+                   valid_audio_packets=5, last_valid_audio_at=-(10**400))
+    path.write_text(json.dumps(receipt), encoding="utf-8")
+    assert hp.mgr._record_audio_progress("A", {"pid": 42}, {}, 100) is None
+
+
+def test_bad_creation_time_never_stops_recorder(tmp_path, monkeypatch):
+    import stream_recorder
+
+    monkeypatch.setattr(stream_recorder, "DATA", tmp_path)
+    path = tmp_path / "stream_A.stop.json"
+    request = dict(schema=1, action="stop", pid=os.getpid(), process_created_at=10**400)
+    path.write_text(json.dumps(request), encoding="utf-8")
+    assert stream_recorder.stop_requested("A", 80) is False
+
+
+def test_bad_worker_time_rejects_receipt_before_process_lookup(tmp_path, monkeypatch):
+    import board_llm
+    import llm_client
+
+    monkeypatch.setattr(llm_client, "runtime_gate", lambda *a, **kw: {})
+    monkeypatch.setattr(board_llm, "application_control", lambda *a, **kw: dict(allowed=False, reason="test"))
+    lookup = Mock(return_value=80)
+    path = tmp_path / "llm_worker_A.json"
+    receipt = dict(pid=42, room_tag="A", process_created_at=80, observed_at=10**400)
+    path.write_text(json.dumps(receipt), encoding="utf-8")
+    state = board_llm.automatic_status(tmp_path, None, "A", identity_reader=lookup)["worker_state"]
+    assert state["reason"] == "unverified_worker" and not state["worker_alive"]
+    lookup.assert_not_called()
+
+
+def test_strict_backfill_isolates_bad_time_but_preserves_legacy_reader(tmp_path):
+    from portrait_backfill import _read_records, _snapshot_input
+
+    valid, damaged = {"ts": 80}, {"ts": 10**400}
+    path = tmp_path / "danmu_douyin_A_2024-02-29.jsonl"
+    path.write_text(json.dumps(damaged) + "\n" + json.dumps(valid), encoding="utf-8")
+    assert _read_records(path) == [valid, damaged]
+    rows, info = _snapshot_input(tmp_path, "A", "2024-02-29")
+    assert rows == [valid] and info["invalid_records"] == 1
+
+
 def test_committed_watch_readers_keep_their_eof_policies():
     from scripts import monitoring_alerts
 

@@ -130,7 +130,7 @@
     {
       "path": "baseline/customer-program-files.json",
       "bytes": 28627,
-      "sha256": "5672ec85b86687f4ee83327f7318df000f24bf3afa08a7316f1edd4cc0220da4",
+      "sha256": "fbfb3061d2966a7e26d4ffd579b65c1f9033c0a4a1ea3c5f77053a1f3c0e6fce",
       "origin": "public_document_or_packaging_or_regenerated_manifest"
     },
     {
@@ -618,8 +618,8 @@
     },
     {
       "path": "main.py",
-      "bytes": 14070,
-      "sha256": "2d836d8ef494892ce2b432a95c3ef87707201a68a96670e075b49181833ba800",
+      "bytes": 14143,
+      "sha256": "13af64fe0adc15eedc9996826be6d69b70226e92d118c7f5fb63260813fa78b1",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "5dd059381db1bcc7781e4c97f0c258adbda41e7b1017d5b37c88e42b6a6340af",
@@ -798,8 +798,8 @@
     },
     {
       "path": "scripts/anchor_manager.py",
-      "bytes": 32419,
-      "sha256": "b45ca4455f28f5f050396dd838ede360842c62a9889afe99bce471c5ae7c3be5",
+      "bytes": 32403,
+      "sha256": "800d6be84d7512013c6893cc98053b21fd74e2bfb28c9bebe82ee0a9fc47eac3",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "ac282823ca26a5464da17312eba94893f720fce841ced70d6b87306ca0d4feac",
@@ -858,8 +858,8 @@
     },
     {
       "path": "scripts/assist_board_server.py",
-      "bytes": 61613,
-      "sha256": "8b9fab32f0f0f53890b5fdb1744b34940154f1c07d639f1a086569f1277c8b98",
+      "bytes": 61597,
+      "sha256": "2729241f194446735bc9357a1a6bee36f3efc4b0c4708516ef697fc24b2b44d3",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "08419f615ce34d1e2d058540eae14396379c792e239f572edce061d04fc3a99c",
@@ -939,8 +939,8 @@
     },
     {
       "path": "scripts/board_llm.py",
-      "bytes": 44894,
-      "sha256": "cafa09eb1c0562e9fa9eab0b7a5a1231e6ce7545a008f9d256741caa41748e6d",
+      "bytes": 44877,
+      "sha256": "b0fb66f7dd44086e638defb75bf7352dc858124af2c6c791dab9f20079f60145",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "1665e64d0baee6f3b79c13ca6e0e9b425f3af2682835503ffc0c156372f56c59",
@@ -948,8 +948,8 @@
     },
     {
       "path": "scripts/board_review.py",
-      "bytes": 11776,
-      "sha256": "79999b2996d015ded8251ae83c6b82ab0a391de8add8af1cb4effa2d20db14c1",
+      "bytes": 11171,
+      "sha256": "2feb941057d9de0450695ea9b4bc09f696f289d6d099b4f5fb7e0edc6ed406b1",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "7e8225496c15473a1db7cfafdc779bf0697f323f0690ea209332efaba3815a20",
@@ -1125,8 +1125,8 @@
     },
     {
       "path": "scripts/dashboard.py",
-      "bytes": 15244,
-      "sha256": "1f4473786829907c25a8edf5f8ec2405e86f08cc9d994d99e52451918969c260",
+      "bytes": 15402,
+      "sha256": "108867c3fabdf7777d7a14f812bf2de0e72508534c840944de11f51535c2198d",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "51957d91681adaea08da565d7a2d036b21651d44ea2a188be13b44082d9209ec",
@@ -1197,8 +1197,8 @@
     },
     {
       "path": "scripts/health_probe.py",
-      "bytes": 24123,
-      "sha256": "1b7000cc8050af350f8e9d71d468995bc04590132806e0ef4d5dda359eb1ccb2",
+      "bytes": 24058,
+      "sha256": "9ed93056ad4e55043412b16f4ecf64552c2be2058fa17f298e83bb53ac7c16bf",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "1c35e5cb9d08f48f8196f81f3072951cd1478c359ac9ff9609013d66c895f86e",
@@ -1438,8 +1438,8 @@
     {
       "path": "scripts/monitoring_alerts.py",
       "origin": "public_beta2_notification_feature",
-      "bytes": 11616,
-      "sha256": "49d84c6de67709a98154dd58b7ade88c8462881fd9a781142aa7e5f485bb2f4b"
+      "bytes": 11553,
+      "sha256": "7f3c5da10461939b04103e48ed2d7f10f51eb8057c8cfb730240fae22f4dc2f3"
     },
     {
       "path": "scripts/notification_settings.py",
@@ -1479,8 +1479,8 @@
     },
     {
       "path": "scripts/portrait_backfill.py",
-      "bytes": 22672,
-      "sha256": "e924038babc2dc43df1d2661f225d044be1a64dbab6710e5b0d27a32c7ffc116",
+      "bytes": 22675,
+      "sha256": "4a778e1cc166ea1fdb6c52f2cb5c1fba8fc6666f534d566e89667da24bf9feb0",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "39fa0c439586e4c0215d7cdc46a991d71f3ff389b2e1b9155faa8b72f621a132",
@@ -1549,8 +1549,8 @@
     {
       "path": "scripts/record_io.py",
       "origin": "public_refactor",
-      "bytes": 3988,
-      "sha256": "c8898ddf4b12278e6e4d2a7a7f6b23c2c2f76653cd4ea5c01663c55e980205e8"
+      "bytes": 4167,
+      "sha256": "27cb95d84244cb1c97c9e5192462bd7063469b2402205d0df7789230112a412e"
     },
     {
       "path": "scripts/run_watchdog.py",
@@ -1635,8 +1635,8 @@
     },
     {
       "path": "scripts/stream_recorder.py",
-      "bytes": 58278,
-      "sha256": "6037190507283acef36a0c01b98068f3e3c3acce862e911a693a334fd9784c3d",
+      "bytes": 58246,
+      "sha256": "03c811dd24a3f7eb353aed638d8163538ec03304613267b5157a72c20e98586e",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "480d837208ae1fe430b04e1eaaa85758f5a46a828d31e7563be4707baedbdd2e",
@@ -2217,8 +2217,8 @@
     },
     {
       "path": "tests/test_health_probe.py",
-      "bytes": 24127,
-      "sha256": "b1fad5d85809d581c86210a60019c3b118b38ac4621e73535b4655fb5c1bbe41",
+      "bytes": 27505,
+      "sha256": "702037ba64a5e7c7ab8418d017ba9d7d0e016f0400f302c6693209e7841411d9",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "cd9d6b07b8bc719b7ec8ad810a7ec3cf311f6359cb5a617ccb352f287bc11a23",
@@ -2652,12 +2652,12 @@
     },
     {
       "path": "tests/test_rooms.py",
-      "bytes": 26894,
-      "sha256": "ad2316b163452c2fe0257bc4af98ca217e7d3d373e61c6a38c87be3870ecb00a",
+      "bytes": 30512,
+      "sha256": "48d4f09d2a4da43e0837170f23397bf59e22485bf57153513e4fc0e304263d84",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "ad2316b163452c2fe0257bc4af98ca217e7d3d373e61c6a38c87be3870ecb00a",
-      "modification_status": "unchanged"
+      "modification_status": "modified_for_public_refactor"
     },
     {
       "path": "tests/test_runtime_existing_state.py",

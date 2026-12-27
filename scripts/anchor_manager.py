@@ -22,7 +22,6 @@ from __future__ import annotations
 import json
 from collections import Counter
 from contextlib import suppress
-import math
 import os
 import subprocess
 import sys
@@ -32,9 +31,11 @@ from pathlib import Path
 
 if __package__:
     from .process_info import pid_alive, process_create_time
+    from .record_io import observed_by as _valid_progress_time
     from .watch_records import recent_rows
 else:
     from process_info import pid_alive, process_create_time
+    from record_io import observed_by as _valid_progress_time
     from watch_records import recent_rows
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -236,10 +237,6 @@ def _watch_session_start(tag: str, session_id: str, stamp: float,
     if earliest is not None and (boundary or stamp - earliest > RECORD_START_GRACE_SEC):
         return earliest
     return None
-
-
-def _valid_progress_time(value, stamp):
-    return type(value) in (int, float) and math.isfinite(value) and 0 < value <= stamp
 
 
 def _record_audio_progress(tag, instance, watch, stamp):

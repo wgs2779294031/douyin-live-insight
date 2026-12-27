@@ -260,20 +260,13 @@ def main() -> int:
     # ------------------------------------------------------------------ 装配
     # 落盘文件名是否带房间标识：单房间（legacy）不带，保持与 v3.0 完全一致，
     # 历史数据与既有脚本可无缝续用；多房间必须带，否则各房间会插花写同一文件。
-    runtimes: List[RoomRuntime] = []
-    for i, room in enumerate(rooms):
-        runtimes.append(RoomRuntime(
-            room=room,
-            cfg=cfg,
-            analyzer_cfg=analyzer_cfg,
-            llm_cfg=llm_cfg,
-            feishu_cfg=feishu_cfg,
-            anchor_cfg=anchor_cfg,
-            source_name=source_name,
-            platform=platform,
-            index=i,
-            name_in_file=multi,
-        ))
+    runtimes = [
+        RoomRuntime(room=room, cfg=cfg, index=i, name_in_file=multi,
+                    source_name=source_name, platform=platform,
+                    analyzer_cfg=analyzer_cfg, llm_cfg=llm_cfg,
+                    feishu_cfg=feishu_cfg, anchor_cfg=anchor_cfg)
+        for i, room in enumerate(rooms)
+    ]
 
     logger.info(
         "启动弹幕采集 source=%s platform=%s 模式=%s 房间数=%d output_dir=%s 心跳间隔=%ss",
@@ -284,11 +277,13 @@ def main() -> int:
         logger.info("  · %s", rt.room.describe())
 
     # ------------------------------------------------------------------ 运行
-    started: List[RoomRuntime] = []
+    attempted = started = 0
     try:
         for i, rt in enumerate(runtimes):
             if CUSTOMER and customer_stop_requested(CUSTOMER, allow_parent=True):
                 raise KeyboardInterrupt
+            # start() 可能在启动部分线程后失败或被中断。收尾包含当前房间，统计只计成功的房间。
+            attempted = i + 1
             try:
                 rt.start()
             except Exception as e:
@@ -296,31 +291,31 @@ def main() -> int:
                 # → 立刻停掉已启动的房间并整体退出。**不静默跳过这个房间**：
                 # 「配了但没生效」比直接报错难查得多。
                 logger.error("[房间 %s] 启动失败：%s", rt.tag, e)
-                logger.error("已中止启动，正在收尾已运行的其他房间...")
-                for done in reversed(started):
-                    done.stop()
+                logger.error("已中止启动，正在收尾已启动或部分启动的房间...")
                 return 1
-            started.append(rt)
-            if i + 1 < len(runtimes):
+            started = attempted
+            if attempted < len(runtimes):
                 time.sleep(STAGGER_SECONDS)
-        if len(started) > 1:
+        if started > 1:
             logger.info("全部 %d 个房间已启动（错峰 %.1fs），按 Ctrl+C 退出",
-                        len(started), STAGGER_SECONDS)
-        _wait_until_done(started)
+                        started, STAGGER_SECONDS)
+        _wait_until_done(runtimes)
     except KeyboardInterrupt:
         logger.info("收到 Ctrl+C，准备优雅退出...")
     finally:
         # 逆序停止：先起的后停，保证日志顺序可读
-        for rt in reversed(started):
+        cleanup = runtimes[:attempted]
+        for rt in reversed(cleanup):
             rt.stop()
         if CUSTOMER:
-            for rt in reversed(started):
+            for rt in reversed(cleanup):
                 rt.wait_customer_cleanup()
-        total = sum(rt.msg_count() for rt in started)
-        if len(started) > 1:
-            logger.info("已退出，%d 个房间共落盘消息 %s 条，明细：", len(started), total)
-            for rt in started:
-                logger.info("  · [%s] %s 条", rt.tag, rt.msg_count())
+        counts = [(rt.tag, rt.msg_count()) for rt in runtimes[:started]]
+        total = sum(count for _, count in counts)
+        if started > 1:
+            logger.info("已退出，%d 个房间共落盘消息 %s 条，明细：", started, total)
+            for tag, count in counts:
+                logger.info("  · [%s] %s 条", tag, count)
         else:
             logger.info("已退出，本次共落盘消息 %s 条", total)
 

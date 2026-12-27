@@ -41,7 +41,6 @@ from __future__ import annotations
 import argparse
 from contextlib import suppress
 import json
-import math
 import os
 import shutil
 import signal
@@ -63,6 +62,7 @@ bootstrap_entry()
 from watch_anchor_live import classify_env_failure, is_confirmed_offline, resolve_node as _resolve_node
 from file_lock import FileLock, atomic_json, file_lock
 from scripts.process_info import pid_alive, process_create_time as _process_created_at
+from scripts.record_io import finite
 from scripts.watch_records import recent_rows
 from scripts import audio_segments
 from scripts.local_context import (activate_customer_environment, browser_owner_valid, customer_stop_requested,
@@ -435,8 +435,7 @@ def stop_requested(tag: str, process_created_at: Optional[float]) -> bool:
         created = request.get("process_created_at")
         return (request.get("schema") == 1 and request.get("action") == "stop"
                 and type(request.get("pid")) is int and request["pid"] == os.getpid()
-                and type(created) in (int, float) and math.isfinite(created)
-                and abs(created - process_created_at) < 0.000001)
+                and finite(created) and abs(created - process_created_at) < 0.000001)
     except (OSError, ValueError, TypeError, AttributeError):
         return False
 

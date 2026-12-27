@@ -130,6 +130,13 @@ def merge_capabilities(platforms):
     return merged
 
 
+def public_danmu(rows):
+    """只返回公开字段，排序和截尾由各看板决定。"""
+    return [{"ts": r.get("ts"), "type": r.get("type", ""),
+             "uname": r.get("uname", ""), "text": r.get("text", "")}
+            for r in rows]
+
+
 def build_danmu(data_dir, date):
     """合并抖音/B站弹幕文件（如有），按 ts 升序；输出时不带 user_id。
 
@@ -150,17 +157,13 @@ def build_danmu(data_dir, date):
         "total": len(merged),
         "counts": dict(Counter(r.get("type") or "" for r in merged)),
         "platforms": dict(platforms),
-        "latest": [{"ts": r.get("ts"), "type": r.get("type", ""),
-                    "uname": r.get("uname", ""), "text": r.get("text", "")}
-                   for r in merged[-50:]],
+        "latest": public_danmu(merged[-50:]),
     }, metas
 
 
-def build_portrait(data_dir, date):
-    path = os.path.join(data_dir, PORTRAIT_FILE.format(date=date))
-    rows = read_jsonl(path) or []
+def portrait_history(rows, limit):
     if not rows:
-        return {"latest": None, "series": []}, file_meta(path)
+        return {"latest": None, "series": []}
 
     def point(row):
         portrait = row.get("portrait") or {}
@@ -170,7 +173,12 @@ def build_portrait(data_dir, date):
 
     last = rows[-1]
     latest = {"ts": last.get("ts"), "room_id": last.get("room_id", ""), "portrait": last.get("portrait", {})}
-    return {"latest": latest, "series": [point(row) for row in rows[-30:]]}, file_meta(path)
+    return {"latest": latest, "series": [point(row) for row in rows[-limit:]]}
+
+
+def build_portrait(data_dir, date):
+    path = os.path.join(data_dir, PORTRAIT_FILE.format(date=date))
+    return portrait_history(read_jsonl(path) or [], 30), file_meta(path)
 
 
 def build_coldline(data_dir, date):

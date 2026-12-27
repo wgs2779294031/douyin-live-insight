@@ -25,7 +25,6 @@ board_watchdog 的看板看护）都依赖「自己还活着」。2026-10-22 16:
 from __future__ import annotations
 
 from contextlib import suppress
-import math
 import subprocess
 import sys
 import time
@@ -37,6 +36,7 @@ import anchor_manager as mgr          # noqa: E402
 import anchor_roster as roster_mod    # noqa: E402
 import notify                          # noqa: E402
 from board_alert import read_alert_state, write_alert_json as _save_json, _fmt_age  # noqa: E402
+from record_io import observed_by as _usable_ts  # noqa: E402
 from watch_records import committed_rows, recent_rows  # noqa: E402
 from watch_anchor_live import classify_env_failure, is_confirmed_offline  # noqa: E402
 
@@ -101,10 +101,6 @@ def _last_json_line(path: Path, tail_bytes: int = 8192):
 
 def _tail_records(path, limit):
     yield from committed_rows(path, limit, barriers=True)
-
-
-def _usable_ts(value, now):
-    return type(value) in (int, float) and math.isfinite(value) and 0 < value <= now
 
 
 PRIMARY_CODES = {"profile_blocked_or_empty", "profile_unconfirmed", "profile_request_failed"}

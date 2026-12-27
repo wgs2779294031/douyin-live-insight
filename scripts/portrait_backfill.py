@@ -27,7 +27,6 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import math
 import os
 import sys
 import time
@@ -44,6 +43,7 @@ sys.path.insert(0, str(REPO_ROOT / "scripts"))
 import analyzer as az  # noqa: E402
 from backfill_tasks import DEFAULT_PARAMETERS  # noqa: E402
 from file_lock import file_lock  # noqa: E402
+from scripts.record_io import finite  # noqa: E402
 from llm_service import (  # noqa: E402
     DailyJsonlWriter, LLMConfig, PortraitService, load_llm_config,
 )
@@ -67,7 +67,7 @@ def _parse_records(text, *, legacy=False):
             invalid += 1
             continue
         ts = record.get("ts") if isinstance(record, dict) else None
-        valid = isinstance(ts, (int, float)) if legacy else type(ts) in (int, float) and math.isfinite(ts)
+        valid = isinstance(ts, (int, float)) if legacy else finite(ts)
         if valid:
             records.append(record)
         else:
