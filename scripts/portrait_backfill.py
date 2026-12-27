@@ -1,21 +1,10 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
-"""事后批量画像：重放落盘弹幕 → 规则快照 → LLM 画像 → portrait jsonl。
+"""重放冻结的弹幕文件，通过实时分析器和无主播卡的 PortraitService 生成画像。
 
-用途：事后按需对指定主播标签/日期的已有弹幕生成画像。
-  与实时版**同构**：同一 DanmuAnalyzer.get_snapshot() 快照、同一
-  PortraitService（含匿名化/normalize）；新任务行带
-  {"ts","task_id","room_tag","purpose","portrait"}，兼容原有画像读取。
-
-要点：
-- 走 LLMRouter并沿用既有token账本、门禁和metrics，不据此推断金额；
-- 每 --every 秒一个画像点；冷场窗口弹幕数 < --min-danmaku 的点跳过
-  （对齐实时版空窗熔断 portrait_min_danmaku）；
-- --max-calls限制每个任务的generate调用数，不代表HTTP尝试数或金额；
-- 标准CLI/API通过TaskStore按物理tag/日期互斥，普通请求复用耐久任务结果；
-- 输入一次读取冻结SHA/范围；--force新建独立run并追加归属行，保留旧输出；
-- 旧纯内存backfill_tag helper仅供兼容测试，不是标准接单/成功判定入口；
-- 无人设路径（竞品号无 anchor profile，与实时无人设 prompt 逐字符一致）。
+标准 CLI/API 由 TaskStore 互斥和记账，保留模型门禁、预算与 metrics。
+--max-calls 限制 generate 次数，--force 新建任务并追加归属行，不覆盖历史。
+backfill_tag 仅保留旧式调用兼容，不负责耐久任务的成功判定。
 
 用法：
   python scripts/portrait_backfill.py --tag synthetic --date 2026-10-12
@@ -34,6 +23,7 @@ import uuid
 from collections import deque
 from datetime import date as CalendarDate
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Dict, List
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -58,14 +48,12 @@ def _parse_records(text, *, legacy=False):
     records, invalid = [], 0
     parse_errors = json.JSONDecodeError if legacy else (ValueError, TypeError)
     for line in text.splitlines():
-        stripped = line.strip()
-        if not stripped:
+        if not line.strip():
             continue
         try:
-            record = json.loads(stripped if legacy else line)
+            record = json.loads(line.strip() if legacy else line)
         except parse_errors:
-            invalid += 1
-            continue
+            record = None
         ts = record.get("ts") if isinstance(record, dict) else None
         valid = isinstance(ts, (int, float)) if legacy else finite(ts)
         if valid:
@@ -102,19 +90,25 @@ def _window_ends(analyzer, records, every):
         except Exception:
             continue  # 单条坏记录不影响整体重放
         ts = record["ts"]
-        if last_snapshot is None:
-            last_snapshot = ts  # 首点只记起点，对齐实时「首窗不推」
-            continue
-        if ts - last_snapshot < every:
-            continue
-        last_snapshot = ts
-        yield ts
+        if last_snapshot is not None:
+            if ts - last_snapshot < every:
+                continue
+            yield ts
+        last_snapshot = ts  # 对齐实时「首窗不推」
 
 
-def _replay_windows(records, every):
+def _replay_windows(records, every, *, minimum=None, maximum=None):
+    """冻结完整时间范围。过冷和超出调用上限的窗口只记录时间，不持有完整快照。"""
     analyzer = az.DanmuAnalyzer(az.AnalyzerConfig())
+    eligible = 0
     for ts in _window_ends(analyzer, records, every):
-        yield ts, analyzer.get_snapshot()
+        snapshot = None
+        if maximum is None or eligible < maximum:
+            sample = analyzer.get_snapshot()
+            if minimum is None or _cold_count(sample) >= minimum:
+                snapshot = sample
+                eligible += 1
+        yield ts, snapshot
 
 
 def _dates_for_tag(data_dir, tag):
@@ -144,58 +138,45 @@ def backfill_tag(data_dir: Path, tag: str, date: str, svc: PortraitService,
                  min_danmaku: int = DEFAULT_MIN_DANMAKU,
                  max_calls: int = DEFAULT_MAX_CALLS,
                  force: bool = False) -> Dict[str, Any]:
-    """Legacy pure in-memory helper; standard entry points use execute_task.
-
-    :return: 汇总 {"status": skipped|done|no_danmu, "windows", "ok",
-                   "fail", "out_path"}
-    """
+    """兼容旧入口，返回状态、窗口数、成功失败计数和输出路径。"""
     out_path = data_dir / f"portrait_{tag}_{date}.jsonl"
+    result = {"status": "skipped", "windows": 0, "ok": 0, "fail": 0, "out_path": str(out_path)}
     if not force and out_path.exists() and out_path.stat().st_size > 0:
-        return {"status": "skipped", "windows": 0, "ok": 0, "fail": 0,
-                "out_path": str(out_path)}
+        return result
 
     records = _read_records(data_dir / f"danmu_douyin_{tag}_{date}.jsonl")
     if not records:
-        return {"status": "no_danmu", "windows": 0, "ok": 0, "fail": 0,
-                "out_path": str(out_path)}
+        result["status"] = "no_danmu"
+        return result
 
-    az_analyzer = az.DanmuAnalyzer(az.AnalyzerConfig())
-    calls = 0
-    ok = fail = windows = 0
-
-    # 逐点落盘 + 逐点打日志（2026-10-25）：
-    # 原实现把行攒在内存里、最后一次性写，跑 40 次调用要好几分钟，中途一看
-    # 日志是空的、文件也不存在，等于「点了按钮什么也看不到」；真挂了还全丢。
-    # 顺带把进度打出来，前端能拿日志末行当状态。
+    prefix = f"[{tag} {date}]"
+    # 逐点落盘并刷新日志，让前端能展示进度，中途退出也保留已完成的点。
     with open(out_path, "a", encoding="utf-8") as fout:
-        for ts in _window_ends(az_analyzer, records, every):
-            windows += 1
+        for ts, snap in _replay_windows(records, every, minimum=min_danmaku, maximum=max_calls):
+            result["windows"] += 1
+            calls = result["ok"] + result["fail"]
             if calls >= max_calls:
                 break
-            snap = az_analyzer.get_snapshot()
-            cw = int((snap.get("cold_window") or {}).get("count") or 0)
-            if cw < min_danmaku:
-                continue                   # 空窗熔断，对齐实时
+            if snap is None:
+                continue
             calls += 1
-            print(f"[{tag} {date}] 第 {calls}/{max_calls} 次调用中…", flush=True)
+            print(f"{prefix} 第 {calls}/{max_calls} 次调用中…", flush=True)
             portrait = svc.generate(snap, profile=None)
             if portrait is None:
-                fail += 1
-                print(f"[{tag} {date}] 第 {calls} 次失败", flush=True)
+                result["fail"] += 1
+                print(f"{prefix} 第 {calls} 次失败", flush=True)
                 continue
-            ok += 1
-            fout.write(json.dumps({
-                "ts": int(snap.get("ts") or ts),
-                "room_tag": tag,
-                "portrait": portrait,
-            }, ensure_ascii=False) + "\n")
+            result["ok"] += 1
+            row = {"ts": int(snap.get("ts") or ts), "room_tag": tag, "portrait": portrait}
+            fout.write(json.dumps(row, ensure_ascii=False) + "\n")
             fout.flush()
-            print(f"[{tag} {date}] 第 {ok} 个画像点已落盘（调用 {calls}/{max_calls}）",
-                  flush=True)
+            print(f"{prefix} 第 {result['ok']} 个画像点已落盘（调用 {calls}/{max_calls}）", flush=True)
+    result["status"] = "done"
+    return result
 
-    # 行已逐点写入（见上面的 with open）—— 这里不再重复写一遍
-    return {"status": "done", "windows": windows, "ok": ok, "fail": fail,
-            "out_path": str(out_path)}
+
+def _cold_count(snapshot):
+    return int((snapshot.get("cold_window") or {}).get("count") or 0)
 
 
 class _TaskAbort(RuntimeError):
@@ -249,35 +230,34 @@ def execute_task(run, data_dir: Path, config_path: str) -> Dict[str, Any]:
     record = dict(run.record)
     task_id, tag, date = record["task_id"], record["tag"], record["data_date"]
     parameters = record.get("parameters") or {}
-    counts = {"windows_total": 0, "windows_seen": 0, "calls": 0,
-              "ok": 0, "fail": 0, "skipped": 0, "unknown": 0}
+    counts = dict.fromkeys(("windows_total", "windows_seen", "calls", "ok", "fail", "skipped", "unknown"), 0)
     output_ref = {"path": f"portrait_{tag}_{date}.jsonl", "task_id": task_id,
                   "rows": 0, "byte_start": None, "byte_end": None}
     captured = None
     router = metrics_writer = None
-    context = {"reason": "", "pending": False, "sent": False,
-               "signature": None, "stages": []}
+    context = SimpleNamespace(reason="", pending=False, sent=False, signature=None)
+    stages = []
     state, reason = "failed", "execution_failed"
     processed = {}
 
     def stop_reason():
-        return (getattr(run, "stop_reason", "") or context["reason"]
+        return (getattr(run, "stop_reason", "") or context.reason
                 or getattr(router, "last_block_reason", "") or "task_blocked")
 
     def guarded():
-        if context["reason"]:
+        if context.reason:
             return False
         try:
             if not run.guard():
                 return False
-            if context["signature"] is not None:
+            if context.signature is not None:
                 fresh = load_llm_config(config_path)
-                if _credentials(fresh) != context["signature"]:
-                    context["reason"] = "credentials_changed"
+                if _credentials(fresh) != context.signature:
+                    context.reason = "credentials_changed"
                     return False
             return True
         except Exception:
-            context["reason"] = "task_state_unavailable"
+            context.reason = "task_state_unavailable"
             return False
 
     def fields():
@@ -288,42 +268,38 @@ def execute_task(run, data_dir: Path, config_path: str) -> Dict[str, Any]:
         try:
             run.progress(dispatch_settled=settled, **fields())
             if settled:
-                context["pending"] = False
+                context.pending = False
         except Exception:
-            context["reason"] = "task_state_unavailable"
+            context.reason = "task_state_unavailable"
             raise _TaskAbort("unknown", "task_state_unavailable") from None
 
     def dispatch(provider, model):
         if not guarded():
             raise RuntimeError("task_blocked")
         try:
-            stages = context["stages"]
-            if not stages or (stages[-1]["provider"], stages[-1]["model"]) != (provider, model):
-                stages.append({"provider": provider, "model": model, "observed": False})
-            context["pending"] = True  # A failed marker write can itself be uncertain.
+            # 同一供应商和模型的重试共用一个阶段。切换后不能替前一个阶段确认结果。
+            if not stages or stages[-1].target != (provider, model):
+                stages.append(SimpleNamespace(target=(provider, model), observed=False))
+            context.pending = True  # 发送标记写失败也可能处于不确定状态。
             if run.before_send(provider, model) is False:
                 raise RuntimeError("task_blocked")
-            context["sent"] = True
+            context.sent = True
         except Exception:
-            context["reason"] = getattr(run, "stop_reason", "") or "task_state_unavailable"
+            context.reason = getattr(run, "stop_reason", "") or "task_state_unavailable"
             raise RuntimeError("task_state_unavailable") from None
 
     def metrics(rec):
         error_type = str(rec.get("error_type") or "")
-        stages = context["stages"]
-        # SDK callbacks are synchronous: retries share this provider/model stage,
-        # and a later provider cannot settle an earlier provider's unknown result.
-        if (stages and (rec.get("provider"), rec.get("model"))
-                == (stages[-1]["provider"], stages[-1]["model"])
-                and not rec.get("probe") and (rec.get("success") is True
-                or error_type in ("empty_content", "credential_in_response")
-                or error_type.rsplit("_", 1)[-1] in ("400", "401", "403", "404", "422"))):
-            stages[-1]["observed"] = True
+        known = (rec.get("success") is True or error_type in ("empty_content", "credential_in_response")
+                 or error_type.rsplit("_", 1)[-1] in ("400", "401", "403", "404", "422"))
+        target = (rec.get("provider"), rec.get("model"))
+        if known and not rec.get("probe") and stages and stages[-1].target == target:
+            stages[-1].observed = True
         item = dict(rec, task_id=task_id, room_tag=tag, purpose="review", data_date=date)
         try:
             metrics_writer.write(item)
         except Exception:
-            context["reason"] = "task_state_unavailable"
+            context.reason = "task_state_unavailable"
             raise RuntimeError("task_state_unavailable") from None
 
     try:
@@ -337,10 +313,9 @@ def execute_task(run, data_dir: Path, config_path: str) -> Dict[str, Any]:
         if not guarded():
             raise _TaskAbort("blocked", stop_reason())
         cfg = load_llm_config(config_path)
-        context["signature"] = _credentials(cfg)
+        context.signature = _credentials(cfg)
         records, captured = _snapshot_input(Path(data_dir), tag, date)
-        # Freeze the full scope before dispatch, but release processed windows as we go.
-        windows = deque(_replay_windows(records, every))
+        windows = deque(_replay_windows(records, every, minimum=minimum, maximum=maximum))
         counts["windows_total"] = len(windows)
         progress()
         if not records:
@@ -355,29 +330,29 @@ def execute_task(run, data_dir: Path, config_path: str) -> Dict[str, Any]:
             raise _TaskAbort("blocked", "client_unavailable")
         svc = PortraitService(router, purpose="review")
         while windows:
-            ts, snapshot = windows.popleft()
             if not guarded():
-                raise _TaskAbort("unknown" if stop_reason() == "task_state_unavailable" else "blocked", stop_reason())
+                blocked = stop_reason()
+                raise _TaskAbort("unknown" if blocked == "task_state_unavailable" else "blocked", blocked)
             if counts["calls"] >= maximum:
                 state, reason = ("partial" if counts["ok"] else "failed"), "call_limit"
                 break
+            ts, snapshot = windows.popleft()
             counts["windows_seen"] += 1
             processed["current_window_ts"] = ts
-            if int((snapshot.get("cold_window") or {}).get("count") or 0) < minimum:
+            if snapshot is None:
                 counts["skipped"] += 1
                 processed["processed_ts_end"] = ts
                 progress()
                 continue
             progress()
             counts["calls"] += 1
-            context["stages"] = []
+            stages.clear()
             try:
                 portrait = svc.generate(snapshot, profile=None)
             except Exception:
                 portrait = None
-            allowed = guarded()
-            blocked = (stop_reason() if not allowed else getattr(router, "last_block_reason", ""))
-            unresolved = context["pending"] and any(not stage["observed"] for stage in context["stages"])
+            blocked = getattr(router, "last_block_reason", "") if guarded() else stop_reason()
+            unresolved = context.pending and any(not stage.observed for stage in stages)
             if portrait is not None:
                 try:
                     start, end = _append_task_output(output_path, {
@@ -399,19 +374,20 @@ def execute_task(run, data_dir: Path, config_path: str) -> Dict[str, Any]:
             if unresolved:
                 counts["unknown"] += 1
                 progress()
-                raise _TaskAbort("unknown", "task_state_unavailable" if context["reason"]
+                raise _TaskAbort("unknown", "task_state_unavailable" if context.reason
                                  == "task_state_unavailable" else "request_result_unknown")
-            progress(settled=context["reason"] != "task_state_unavailable"
-                     and blocked != "task_state_unavailable")
+            progress(settled="task_state_unavailable" not in (context.reason, blocked))
             if blocked:
                 raise _TaskAbort("blocked" if blocked in _BLOCK_REASONS else "unknown", blocked)
         else:
-            state = "partial" if counts["ok"] and counts["fail"] else "failed" if counts["fail"] else "succeeded"
-            reason = "completed_with_failures" if counts["fail"] else "no_eligible_windows" if not counts["calls"] else "completed"
+            state = "succeeded"
+            reason = "completed" if counts["calls"] else "no_eligible_windows"
+            if counts["fail"]:
+                state, reason = ("partial" if counts["ok"] else "failed"), "completed_with_failures"
     except _TaskAbort as error:
         state, reason = error.state, error.reason
     except Exception:
-        state, reason = ("unknown" if context["sent"] else "failed"), "execution_failed"
+        state, reason = ("unknown" if context.sent else "failed"), "execution_failed"
     finally:
         for resource in (metrics_writer, router):
             close = getattr(resource, "close", None)
@@ -420,7 +396,7 @@ def execute_task(run, data_dir: Path, config_path: str) -> Dict[str, Any]:
                     close()
                 except Exception:
                     state, reason = "unknown", "cleanup_failed"
-        for settled in (not context["pending"], False):
+        for settled in (not context.pending, False):
             try:
                 run.finish(state, reason=reason, dispatch_settled=settled, **fields())
                 break

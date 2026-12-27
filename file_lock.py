@@ -20,8 +20,11 @@ from typing import Iterator
 
 
 @contextmanager
-def _replacement(path, directory, mode, *, backup=False, cleanup_error=FileNotFoundError,
-                 check_target=None, **options):
+def atomic_stream(path, mode="wb", *, directory=None, backup=False, cleanup_error=FileNotFoundError,
+                  check_target=None, replace=None, **options):
+    """Flush and close before publication. A custom replace owns the final commit or raises."""
+    path = Path(path)
+    directory = path.parent if directory is None else directory
     fd, tmp = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=directory)
     try:
         with os.fdopen(fd, mode, **options) as stream:
@@ -33,7 +36,7 @@ def _replacement(path, directory, mode, *, backup=False, cleanup_error=FileNotFo
             shutil.copy2(str(path), str(path) + ".bak")
         if check_target is not None:
             check_target(path)
-        os.replace(tmp, path)
+        (replace or os.replace)(tmp, path)
     except BaseException:
         with suppress(cleanup_error):
             os.unlink(tmp)
@@ -42,16 +45,14 @@ def _replacement(path, directory, mode, *, backup=False, cleanup_error=FileNotFo
 
 def atomic_bytes(path, data, *, directory=None, check_target=None, cleanup_error=OSError):
     """Keep the caller's cleanup policy. Recheck a guarded target immediately before replacement."""
-    directory = path.parent if directory is None else directory
-    with _replacement(path, directory, "wb", cleanup_error=cleanup_error, check_target=check_target) as stream:
+    with atomic_stream(path, directory=directory, cleanup_error=cleanup_error, check_target=check_target) as stream:
         if stream.write(data) != len(data):
             raise OSError("Incomplete write")
 
 
 def atomic_text(path, *, newline=None, backup=False):
     """Publish UTF-8 only after a successful flush. Callers own locks and formatting."""
-    path = Path(path)
-    return _replacement(path, path.parent, "w", encoding="utf-8", newline=newline, backup=backup)
+    return atomic_stream(path, "w", encoding="utf-8", newline=newline, backup=backup)
 
 
 def atomic_json(path, value, *, indent=None, newline=False, backup=False):

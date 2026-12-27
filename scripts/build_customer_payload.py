@@ -162,12 +162,12 @@ def build(args):
             copied_dirs.add(current.relative_to(output).as_posix())
 
     def copy(source_root, name, target_name, row):
-        source = source_root.joinpath(*relative(name).parts)
+        source = source_root / relative(name)
         directory(source.parent)
-        parent_name = PurePosixPath(target_name).parent.as_posix()
-        if parent_name != '.':
-            make_dir(parent_name)
-        target = output.joinpath(*relative(target_name).parts)
+        parent = PurePosixPath(target_name).parent
+        if parent.parts:
+            make_dir(parent.as_posix())
+        target = output / relative(target_name)
         require(target_name.casefold() not in copied, 'duplicate_payload_target')
         before = signature(no_link(source))
         h, count = hashlib.sha256(), 0
@@ -183,15 +183,6 @@ def build(args):
                 'input_integrity_mismatch')
         copied[target_name.casefold()] = {'path': target_name, 'bytes': count, 'sha256': h.hexdigest()}
 
-    for name, row in sorted(program_files.items()):
-        program_path(name)
-        copy(ROOT, name, 'app/' + name, row)
-    for name in sorted(python_dirs):
-        make_dir('runtime/python/' + name)
-    for name, row in sorted(python_files.items()):
-        if name not in excludes:
-            copy(python_root, name, 'runtime/python/' + name, row)
-
     destinations = {'node': 'runtime/node', 'ffmpeg': 'runtime/ffmpeg',
                     'model': 'assets/models/faster-whisper-small', 'notices': 'notices'}
 
@@ -201,10 +192,18 @@ def build(args):
             return 'notices/assets-origin.json'
         require(parts[0] in destinations, 'unexpected_asset_component')
         return '/'.join((destinations[parts[0]], *parts[1:]))
-    for name in sorted(asset_dirs):
-        make_dir(asset_target(name))
-    for name, row in sorted(asset_files.items()):
-        copy(asset_root, name, asset_target(name), row)
+
+    # Only declared trees are projected. Empty directories survive each projection.
+    for root, files, directories, project, skip in (
+        (ROOT, program_files, (), lambda name: 'app/' + program_path(name), ()),
+        (python_root, python_files, python_dirs, lambda name: 'runtime/python/' + name, excludes),
+        (asset_root, asset_files, asset_dirs, asset_target, ()),
+    ):
+        for name in sorted(directories):
+            make_dir(project(name))
+        for name, row in sorted(files.items()):
+            if name not in skip:
+                copy(root, name, project(name), row)
     descriptor_name = 'baseline/installation-layout.example.json'
     copy(ROOT, descriptor_name, 'installation.json', program_files[descriptor_name])
     if str(ROOT) not in sys.path:
@@ -230,9 +229,8 @@ def build(args):
             name = path.relative_to(output).as_posix()
             copied[name.casefold()] = {'path': name, 'bytes': len(raw), 'sha256': hashlib.sha256(raw).hexdigest()}
     result = {'schema': 1, 'kind': 'customer_payload_sample', 'ready_to_export': False,
-              'program_lock_sha256': hashlib.sha256(Path(args.program_lock).read_bytes()).hexdigest(),
-              'python_manifest_sha256': hashlib.sha256(Path(args.python_manifest).read_bytes()).hexdigest(),
-              'assets_manifest_sha256': hashlib.sha256(Path(args.assets_manifest).read_bytes()).hexdigest(),
+              **{key + '_sha256': hashlib.sha256(Path(getattr(args, key)).read_bytes()).hexdigest()
+                 for key in ('program_lock', 'python_manifest', 'assets_manifest')},
               'sample_state': args.sample_state, 'directories': sorted(copied_dirs),
               'files': sorted(copied.values(), key=lambda row: row['path']),
               'excluded_generated_wrappers': sorted(excludes),

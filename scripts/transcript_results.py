@@ -16,16 +16,13 @@ from pathlib import Path
 import re
 import secrets
 import stat
-import tempfile
 import time
 
-from file_lock import FileLock
+from file_lock import FileLock, atomic_stream
 from scripts import audio_segments as audio, record_io
 from scripts.audio_segments import SEGMENT_FILE as _NAME
-from scripts.record_io import json_bytes as _bytes, sealed as _seal
+from scripts.record_io import json_bytes as _bytes, sealed as _seal, valid_hex
 
-_GENERATION = re.compile(r"[0-9a-f]{32}\Z")
-_DIGEST = re.compile(r"[0-9a-f]{64}\Z")
 _MAX_RESULT_BYTES = 16 * 1024 * 1024
 
 
@@ -61,16 +58,18 @@ def _locked(function):
     return wrapped
 
 
+def _valid_pair(entry):
+    return (isinstance(entry, dict) and valid_hex(entry.get("generation"), 32)
+            and valid_hex(entry.get("result_sha256")))
+
+
 def _supersedes(value):
     # Old candidate records have no cross-generation authority by default.
     entries = value.get("supersedes", [])
     _require(isinstance(entries, list) and len(entries) <= 3, "predecessors_invalid")
     pairs = set()
     for entry in entries:
-        if (not isinstance(entry, dict) or set(entry) != {"generation", "result_sha256"}
-                or not isinstance(entry["generation"], str) or not _GENERATION.fullmatch(entry["generation"])
-                or not isinstance(entry["result_sha256"], str) or not _DIGEST.fullmatch(entry["result_sha256"])):
-            raise ResultError("predecessors_invalid")
+        _require(_valid_pair(entry) and set(entry) == {"generation", "result_sha256"}, "predecessors_invalid")
         pairs.add((entry["generation"], entry["result_sha256"]))
     _require(len(pairs) == len(entries), "predecessors_invalid")
     return pairs
@@ -187,22 +186,29 @@ def _finite(value, *, positive=False):
     return record_io.finite(value) and (value > 0 if positive else value >= 0)
 
 
+def _utterance(origin, tag, segment, offset, duration, text, reason):
+    """One row contract for inference output and persisted transcript validation."""
+    _require(_finite(offset) and _finite(duration) and isinstance(text, str) and text.strip(), reason)
+    absolute = origin + offset
+    try:
+        stamp = datetime.fromtimestamp(absolute).strftime("%Y-%m-%d %H:%M:%S")
+    except (ValueError, OSError, OverflowError) as error:
+        raise ResultError(reason) from error
+    return {"ts": round(absolute, 3), "time": stamp, "text": text, "dur": duration,
+            "tag": tag, "seg": segment, "off": offset}
+
+
 def _make_rows(folder, name, closed, raw_rows):
     _, _, tag, _ = _paths(Path(folder).parent, folder, name)
     _require(isinstance(raw_rows, (list, tuple)), "rows_invalid")
+    origin, segment = float(closed["start_ts"]), Path(name).stem
     rows = []
-    segment = Path(name).stem
     for row in raw_rows:
-        _require(isinstance(row, dict) and isinstance(row.get("text"), str) and row["text"].strip(), "rows_invalid")
+        _require(isinstance(row, dict), "rows_invalid")
         start, end = row.get("start"), row.get("end")
         _require(_finite(start) and _finite(end) and end >= start, "rows_invalid")
-        absolute = float(closed["start_ts"]) + start
-        rows.append({"ts": round(absolute, 3), "time": datetime.fromtimestamp(absolute).strftime("%Y-%m-%d %H:%M:%S"),
-                     "text": row["text"], "dur": round(end - start, 2), "tag": tag,
-                     "seg": segment, "off": start})
-    # Stable sort preserves legitimate repeated utterances and equal offsets.
-    rows.sort(key=lambda row: row["off"])
-    return rows
+        rows.append(_utterance(origin, tag, segment, start, round(end - start, 2), row.get("text"), "rows_invalid"))
+    return sorted(rows, key=lambda row: row["off"])
 
 
 def _load_result(data, folder, name):
@@ -215,26 +221,17 @@ def _load_result(data, folder, name):
     closed = audio.verify_closed(data, folder, name, require_source=False)
     _, _, tag, _ = _paths(data, folder, name)
     rows = result.get("rows")
-    if (result.get("source") != closed or not _GENERATION.fullmatch(str(result.get("generation", "")))
+    if (result.get("source") != closed or not valid_hex(result.get("generation"), 32)
             or not isinstance(result.get("model"), str) or not result["model"]
             or not _finite(result.get("audio_seconds"), positive=True)
             or not _finite(result.get("committed_at")) or not isinstance(rows, list)
             or result.get("outcome") != ("speech" if rows else "no_speech")):
         raise ResultError("result_invalid")
-    segment, last_offset = path.stem, -1
+    origin, last_offset = float(closed["start_ts"]), -1
     for row in rows:
-        if (not isinstance(row, dict) or set(row) != {"ts", "time", "text", "dur", "tag", "seg", "off"}
-                or not _finite(row.get("off")) or not _finite(row.get("dur")) or not _finite(row.get("ts"))
-                or not isinstance(row.get("text"), str) or not row["text"].strip()
-                or row["tag"] != tag or row["seg"] != segment or row["off"] < last_offset):
-            raise ResultError("result_invalid")
-        absolute = float(closed["start_ts"]) + row["off"]
-        _require(row["ts"] == round(absolute, 3), "result_invalid")
-        try:
-            expected = datetime.fromtimestamp(absolute).strftime("%Y-%m-%d %H:%M:%S")
-        except OverflowError as error:
-            raise ResultError("result_invalid") from error
-        _require(row["time"] == expected, "result_invalid")
+        _require(isinstance(row, dict) and _finite(row.get("ts")), "result_invalid")
+        expected = _utterance(origin, tag, path.stem, row.get("off"), row.get("dur"), row.get("text"), "result_invalid")
+        _require(row == expected and row["off"] >= last_offset, "result_invalid")
         last_offset = row["off"]
     _supersedes(result)
     return result, hashlib.sha256(raw).hexdigest()
@@ -248,7 +245,7 @@ def _attempt(data, folder, name):
         return None
     closed = audio.verify_closed(data, folder, name, require_source=False)
     if (value.get("scope") != audio.data_scope(data) or value.get("source_id") != closed["source_id"]
-            or not _GENERATION.fullmatch(str(value.get("generation", "")))
+            or not valid_hex(value.get("generation"), 32)
             or value.get("state") not in {"pending", "failed"}):
         raise ResultError("attempt_invalid")
     _supersedes(value)
@@ -261,13 +258,9 @@ def _load_projection(data, folder, path):
     if (value.get("scope") != audio.data_scope(data) or value.get("speech") != speech.name
             or not isinstance(value.get("coverage"), dict) or type(value.get("rows")) is not int or value["rows"] < 0
             or type(value.get("size")) is not int or value["size"] < 0
-            or not _DIGEST.fullmatch(str(value.get("sha256", "")))):
+            or not valid_hex(value.get("sha256"))
+            or not all(valid_hex(key) and _valid_pair(pair) for key, pair in value["coverage"].items())):
         raise ResultError("projection_invalid")
-    for source_id, entry in value["coverage"].items():
-        if (not _DIGEST.fullmatch(source_id) or not isinstance(entry, dict)
-                or not _GENERATION.fullmatch(str(entry.get("generation", "")))
-                or not _DIGEST.fullmatch(str(entry.get("result_sha256", "")))):
-            raise ResultError("projection_invalid")
     return value
 
 
@@ -340,40 +333,43 @@ def empty_status(name, reason):
 
 def validate_success(data, folder, name):
     """Read-only facts; eligibility never performs audio deletion."""
+    return _read_transcript(data, folder, name)[0]
+
+
+def _read_transcript(data, folder, name):
+    """Return facts with the exact result bytes' digest. Contents are private to the reader."""
     status = empty_status(name, "result_missing")
+    result = digest = None
     try:
         result, digest = _load_result(data, folder, name)
         status.update(result_committed=True, generation=result["generation"],
                       source_id=result["source"]["source_id"], result_sha256=digest)
         projection_ready = _current_text_for_result(data, folder, name, result, digest)
         status["current_result"] = True
-        source_valid = True
         source_absent = False
         try:
             audio.verify_closed(data, folder, name)
+            status["reusable"] = True
         except (ValueError, OSError) as error:
-            source_valid = False
-            status["reason"] = getattr(error, "reason", "source_missing" if isinstance(error, FileNotFoundError) else "source_unconfirmed")
-            # Only an absent leaf in the still-valid data/day namespace can be
-            # explained by a cleanup intent. Links, access errors and replaced
-            # namespaces remain unconfirmed, regardless of a cleanup record.
-            checked_folder = audio.safe_folder(data, folder)
+            default = "source_missing" if isinstance(error, FileNotFoundError) else "source_unconfirmed"
+            status["reason"] = getattr(error, "reason", default)
+            # A cleanup operation can explain only an absent leaf below a still-valid folder.
+            source = audio.safe_folder(data, folder) / name
             try:
-                (checked_folder / name).lstat()
+                source.lstat()
             except FileNotFoundError:
                 source_absent = True
-        status["reusable"] = source_valid
+        source_valid = status["reusable"]
         status["projection_ready"] = projection_ready
         from scripts import audio_cleanup as cleanup
         try:
             operation = cleanup.read_operation(data, folder, name, result["source"], result["generation"], digest)
             status["cleanup_state"] = operation["state"] if operation is not None else "none"
-            if operation is not None:
-                if source_absent:
-                    status["audio_cleaned"] = True
-                elif not source_valid or operation["state"] == "deleted":
-                    status["cleanup_state"] = "conflict"
-                    status["cleanup_reason"] = "cleanup_source_changed" if not source_valid else "cleanup_source_present"
+            if operation and source_absent:
+                status["audio_cleaned"] = True
+            elif operation and (not source_valid or operation["state"] == "deleted"):
+                status["cleanup_state"] = "conflict"
+                status["cleanup_reason"] = "cleanup_source_present" if source_valid else "cleanup_source_changed"
         except (ValueError, OSError) as error:
             reason = getattr(error, "reason", "cleanup_invalid")
             status["cleanup_state"] = "conflict" if reason in {"cleanup_conflict", "cleanup_binding_conflict"} else "invalid"
@@ -389,7 +385,7 @@ def validate_success(data, folder, name):
         pass
     except (ValueError, OSError) as error:
         status["reason"] = getattr(error, "reason", "result_invalid")
-    return status
+    return status, result, digest
 
 
 @_locked
@@ -512,25 +508,9 @@ def rebuild_projection(data, folder):
     names = sorted(_result_names(result_dir), key=lambda name: int(name[4:-4]))
     if not names:
         return {"projection_ready": False, "reason": "result_missing", "rows": 0}
-    fd, name = tempfile.mkstemp(prefix=speech.name + ".", suffix=".tmp", dir=speech.parent)
-    temporary = Path(name)
     coverage, digest, size, row_count = {}, hashlib.sha256(), 0, 0
-    try:
-        with os.fdopen(fd, "wb") as stream:
-            for segment in names:
-                result, result_digest = _load_result(data, folder, segment)
-                source_id = result["source"]["source_id"]
-                coverage[source_id] = {"generation": result["generation"], "result_sha256": result_digest}
-                attempt = _attempt(data, folder, segment)
-                _check_lineage(result, result_digest, attempt, previous, require_current=False)
-                for row in result["rows"]:
-                    raw = _bytes(row) + b"\n"
-                    _require(stream.write(raw) == len(raw), "projection_unverified")
-                    digest.update(raw)
-                    size += len(raw)
-                    row_count += 1
-            stream.flush()
-            os.fsync(stream.fileno())
+
+    def publish(temporary, target):
         if any(not required.keys() <= coverage.keys() for required in previous):
             # A missing/corrupt fact cannot turn recovery into text deletion.
             raise ResultError("result_missing")
@@ -547,14 +527,26 @@ def rebuild_projection(data, folder):
         # This is projection provenance for recovery, never a segment success.
         _atomic(pending, value)
         _regular(speech, missing=True)
-        os.replace(temporary, speech)
+        os.replace(temporary, target)
         _atomic(receipt, value)
         _require(_matches_text(speech, value), "projection_unverified")
         with suppress(OSError):  # A verified receipt/current output already supersedes intent.
             pending.unlink()
-        return {"projection_ready": True, "reason": "complete", "rows": row_count}
-    finally:
-        temporary.unlink(missing_ok=True)
+
+    with atomic_stream(speech, replace=publish) as stream:
+        for segment in names:
+            result, result_digest = _load_result(data, folder, segment)
+            source_id = result["source"]["source_id"]
+            coverage[source_id] = {"generation": result["generation"], "result_sha256": result_digest}
+            attempt = _attempt(data, folder, segment)
+            _check_lineage(result, result_digest, attempt, previous, require_current=False)
+            for row in result["rows"]:
+                raw = _bytes(row) + b"\n"
+                _require(stream.write(raw) == len(raw), "projection_unverified")
+                digest.update(raw)
+                size += len(raw)
+                row_count += 1
+    return {"projection_ready": True, "reason": "complete", "rows": row_count}
 
 
 def directory_status(data, folder):

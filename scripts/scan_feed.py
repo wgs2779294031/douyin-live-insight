@@ -1,31 +1,8 @@
 #!/usr/bin/env python
-"""在播房间轮询筛选器：从 webcast/feed 里筛出「福袋进行中 / 连麦中」的房间。
+"""从直播推荐流筛选福袋、连麦线索，每轮每房一行写入 feed_scan_<date>.jsonl。
 
-为什么要它（2026-09-30 复查结论）
---------------------------------
-1. ``GET live.douyin.com/webcast/feed/`` **带 cookie 可免签名直接请求**（实测 200 /
-   290KB），不必再挂浏览器 —— 盯房可自动化；
-   ⚠️ 但**直连只回 ~6 房且没有 owner.web_rid**（浏览器侧才有 20 房 + web_rid），
-   所以它的定位是「**看状态**」而不是「**找房**」——要找房走 B2 抓包；
-   ⚠️ 更要紧的是：真机实测**各房 ``lottery_finish_time`` 恒为 0**（福袋是脉冲式，
-   且推荐池非全站）→ 想抓「正在发福袋的房间」应改用 ``scripts/scan_luckybox.py``
-   （luckybox 接口是权威状态源），本脚本只作辅助；
-2. feed 的**房间对象本身就带状态字段**，等于免费的房间级探测器：
-   - ``lottery_finish_time``（unix 秒）：> now 即**福袋进行中**，附 ``luckymoney_num``
-   - ``with_linkmic`` / ``linkmic_display_type`` / ``linker_detail`` / ``linker_map``
-     / ``linkmic_layout`` / ``live_type_linkmic``：**连麦 / PK 状态**
-   - ``user_count``：在线人数（选房依据）
-3. 「PK 是最典型的高能时刻触发器」—— 用它在开播池里蹲到 PK 房，再交给 WSS 探针抓
-   method（这才是「PK 到底推什么」的确认路径，理论枚举不作数）。
-
-用法
-----
-    # 单轮快照
-    python scripts/scan_feed.py --rounds 1
-    # 蹲 10 轮（每 30 秒一轮），只打命中行
-    python scripts/scan_feed.py --rounds 10 --interval 30 --only-hits
-
-输出：``data/feed_scan_<date>.jsonl``（每轮每房一行），命中行同时打到控制台。
+直连返回值可能缺少 web_rid，按内部房间号识别。推荐池有限，零值不代表全站状态。
+例如 python scripts/scan_feed.py --rounds 10 --interval 30 --only-hits
 """
 from __future__ import annotations
 
@@ -54,43 +31,38 @@ _BASE = {
 
 
 def fetch_feed(user_agent: str, cookie: str, timeout: int = 12) -> List[Dict[str, Any]]:
-    """请求 feed，返回房间字典列表（字段已摊平）。
-
-    ⚠️ 实测（2026-09-30）：**直连** feed 只回 ~6 个房间，且 ``owner.web_rid`` 为空
-    （浏览器侧抓包才有 web_rid 和 20 房）。所以这里**不要求 web_rid**，
-    以 ``room_id``（id_str，19 位内部房间号）为主键；要给探针用 web_rid 的话，
-    得走 B2 抓包那条路（``.browser_bridge/cdp.mjs net``）。
-    """
+    """返回直播推荐流，保留拿不到网页房间号的条目。"""
     r = requests.get(FEED_URL, params=_BASE,
                      headers={"User-Agent": user_agent, "cookie": cookie},
                      timeout=timeout)
     r.raise_for_status()
-    payload = r.json()
+    return list(iter_rooms(r.json(), captured=False))
+
+
+def iter_rooms(payload, *, captured):
+    """浏览器记录需要网页房间号。两种输入保留各自的字段名和顺序。"""
     data = payload.get("data")
-    items = data if isinstance(data, list) else (data or {}).get("data") or []
-    rooms: List[Dict[str, Any]] = []
-    for it in items:
-        room = it.get("data") or it
-        ow = room.get("owner") or {}
-        room_id = str(room.get("id_str") or "")
-        if not room_id:
+    items = data if isinstance(data, list) else (data or {}).get("data")
+    for item in items or ():
+        room = item.get("data") or item
+        owner = room.get("owner") or {}
+        if not room.get("id_str") or (captured and not owner.get("web_rid")):
             continue
-        rooms.append({
-            "web_rid": str(ow.get("web_rid") or ""),   # 直连时为空，别当主键
-            "room_id": room_id,
-            "nick": ow.get("nickname") or "",
-            "title": room.get("title") or "",
-            "user_count": room.get("user_count") or 0,
-            "lottery_finish_time": room.get("lottery_finish_time") or 0,
-            "luckymoney_num": room.get("luckymoney_num") or 0,
-            "with_linkmic": bool(room.get("with_linkmic")),
-            "linkmic_display_type": room.get("linkmic_display_type") or 0,
-            "linkmic_layout": room.get("linkmic_layout") or 0,
-            "linker_detail": room.get("linker_detail") or None,
-            "room_tag": room.get("room_tag") or None,
-            "content_tag": room.get("content_tag") or "",
-        })
-    return rooms
+        row = {"web_rid": str(owner.get("web_rid") or ""),
+               "id_str" if captured else "room_id": str(room["id_str"]),
+               "nick": owner.get("nickname") or "", "title": room.get("title") or "",
+               "user_count": room.get("user_count") or 0}
+        if not captured:
+            row.update(lottery_finish_time=room.get("lottery_finish_time") or 0,
+                       luckymoney_num=room.get("luckymoney_num") or 0)
+        row.update(with_linkmic=bool(room.get("with_linkmic")), linkmic_display_type=room.get("linkmic_display_type") or 0)
+        if captured:
+            row.update(linker_play_modes=(room.get("linker_detail") or {}).get("linker_play_modes") or [],
+                       linker_map=room.get("linker_map") or {})
+        else:
+            row.update(linkmic_layout=room.get("linkmic_layout") or 0, linker_detail=room.get("linker_detail") or None,
+                       room_tag=room.get("room_tag") or None, content_tag=room.get("content_tag") or "")
+        yield row
 
 
 def judge(room: Dict[str, Any], now: int) -> str:

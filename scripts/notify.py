@@ -133,14 +133,15 @@ def send_result(text, key=None, cooldown=600.0, config_path=None, *, permitted=l
         if not isinstance(text, str) or not text or len(text) > 12000:
             raise NotificationError("invalid_request")
         fingerprint = _fingerprint(saved)
-        if saved["transport"] == "webhook":
+        webhook = saved["transport"] == "webhook"
+        if webhook:
             url = validate_webhook(saved["webhook_url"])
             if not url:
                 raise NotificationError("not_configured")
-        elif not saved["legacy_app_available"]:
-            raise NotificationError("not_configured")
-        else:
+        elif saved["legacy_app_available"]:
             url = _official_app_base(saved["api_base"])
+        else:
+            raise NotificationError("not_configured")
         identity = (os.path.normcase(os.path.realpath(path)), fingerprint, str(key or text[:40]))
         now = time.monotonic()
         with _send_lock:
@@ -156,24 +157,24 @@ def send_result(text, key=None, cooldown=600.0, config_path=None, *, permitted=l
                 raise NotificationError("configuration_changed")
 
         check_permitted()
-        if saved["transport"] == "webhook":
-            value = {"msg_type": "text", "content": {"text": text}}
-            secret = saved["signing_secret"]
-            if secret:
+        # 先组装渠道专有的字段，再走同一套受限请求与响应校验。
+        token = None
+        content = {"text": text}
+        value = {"msg_type": "text", "content": content}
+        if webhook:
+            if secret := saved["signing_secret"]:
                 timestamp = str(int(time.time()))
-                value.update(timestamp=timestamp, sign=base64.b64encode(hmac.new(
-                    (timestamp + "\n" + secret).encode("utf-8"), b"", hashlib.sha256).digest()).decode("ascii"))
-            response = _response_json(_request(url, value))
-            accepted = _accepted(response, webhook=True)
+                signature = hmac.digest((timestamp + "\n" + secret).encode("utf-8"), b"", hashlib.sha256)
+                value.update(timestamp=timestamp, sign=base64.b64encode(signature).decode("ascii"))
         else:
             token = _get_token(saved["app_id"], saved["app_secret"], url)
-            check_permitted()
-            target, target_type = ((saved["alert_chat_id"], "chat_id") if saved["alert_chat_id"]
-                                   else (saved["alert_open_id"], "open_id"))
-            response = _response_json(_request(url + "/open-apis/im/v1/messages?receive_id_type=" + target_type,
-                {"receive_id": target, "msg_type": "text", "content": json.dumps({"text": text}, ensure_ascii=False)}, token))
-            accepted = _accepted(response)
-        if not accepted:
+            check_permitted()  # 获取令牌期间配置或运行状态可能已变
+            target_type = "chat_id" if saved["alert_chat_id"] else "open_id"
+            url += "/open-apis/im/v1/messages?receive_id_type=" + target_type
+            value = {"receive_id": saved["alert_" + target_type], "msg_type": "text",
+                     "content": json.dumps(content, ensure_ascii=False)}
+        response = _response_json(_request(url, value, token))
+        if not _accepted(response, webhook=webhook):
             raise NotificationError("remote_rejected")
         with _send_lock:
             _last_sent[identity] = time.monotonic()

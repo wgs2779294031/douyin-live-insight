@@ -11,7 +11,7 @@ import os
 import re
 import shutil
 import sys
-from contextlib import contextmanager, suppress
+from contextlib import suppress
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -104,6 +104,12 @@ def validate(entry: dict) -> list:
     return errs
 
 
+def _snapshot(roster, updated_at, anchors):
+    """读盘和落盘共用同一份字段选择和默认值。类型校验由读盘入口先做。"""
+    return {"version": int(roster.get("version") or 1), "updated_at": updated_at,
+            "anchors": [_normalize(a) for a in anchors]}
+
+
 def load(path=ROSTER_PATH) -> dict:
     """读名册。文件不存在或坏掉抛异常，由 ensure() 兜底。"""
     with open(str(path), "r", encoding="utf-8") as f:
@@ -114,12 +120,11 @@ def load(path=ROSTER_PATH) -> dict:
     if not isinstance(anchors, list):
         raise ValueError("名册 anchors 必须是列表")
     if os.environ.get("WB_REQUIRE_EXISTING_STATE") == "1" or not SEED:
-        if any(not isinstance(a, dict) or any(key in a and not isinstance(a[key], bool)
-                                              for key in _FLAG_DEFAULTS) for a in anchors):
-            raise ValueError("既有名册条目或开关类型错误，拒绝自动归一化")
-    out = {"version": int(data.get("version") or 1),
-           "updated_at": data.get("updated_at") or "",
-           "anchors": [_normalize(a) for a in anchors if isinstance(a, dict)]}
+        for anchor in anchors:
+            if not isinstance(anchor, dict) or any(
+                    key in anchor and not isinstance(anchor[key], bool) for key in _FLAG_DEFAULTS):
+                raise ValueError("既有名册条目或开关类型错误，拒绝自动归一化")
+    out = _snapshot(data, data.get("updated_at") or "", (a for a in anchors if isinstance(a, dict)))
     seen = set()
     for a in out["anchors"]:
         if a["tag"] in seen:
@@ -128,19 +133,13 @@ def load(path=ROSTER_PATH) -> dict:
     return out
 
 
-@contextmanager
 def transaction(path=None):
     """锁住读取到替换的整个事务；只锁 save 无法防止旧快照覆盖。"""
-    with file_lock(ROSTER_PATH if path is None else path):
-        yield
+    return file_lock(ROSTER_PATH if path is None else path)
 
 
 def _save_unlocked(roster: dict, path) -> None:
-    data = {
-        "version": int(roster.get("version") or 1),
-        "updated_at": datetime.now().isoformat(timespec="seconds"),
-        "anchors": [_normalize(a) for a in roster.get("anchors") or []],
-    }
+    data = _snapshot(roster, datetime.now().isoformat(timespec="seconds"), roster.get("anchors") or [])
     p = Path(str(path))
     with suppress(OSError):
         if p.exists():
@@ -164,31 +163,25 @@ def update(mutator, path=ROSTER_PATH):
 
 
 def ensure(path=ROSTER_PATH) -> tuple:
-    """保证名册存在。返回 (roster, 是否新建/回退)。
+    """返回 (名册, 是否重建)。强制既有状态时禁止写入，读取权限错误始终上抛。
 
-    客户默认无种子时只允许首次缺失创建空名册；既有坏文件直接报错。
-    显式提供迁移 SEED 时才沿原有回退分支，并在
-    返回值里标记，调用方负责告警。坏文件先改名保留（.broken-<时间戳>），
-    免得用户手工加的条目被种子静默覆盖后无处追溯。
-    非文件缺失的读盘错误直接上抛，不能把暂时无权读取当成损坏重建。
-    已迁移的运行环境设置 WB_REQUIRE_EXISTING_STATE=1：每次只读取既有名册，
-    包括预检之后的自愈/看板调用；任何缺失或损坏都上抛，不改名、不写种子。
+    默认仅可创建缺失的空名册。显式迁移 SEED 才能回退，并尝试保留损坏文件。
     """
     with transaction(path):
-        if os.environ.get("WB_REQUIRE_EXISTING_STATE") == "1":
-            return load(path), False
+        required = os.environ.get("WB_REQUIRE_EXISTING_STATE") == "1"
         try:
             return load(path), False
         except (FileNotFoundError, ValueError, TypeError):
+            if required:
+                raise
             p = Path(str(path))
             if not SEED and p.exists():
                 raise  # Never erase an existing customer roster by reseeding empty.
             with suppress(OSError):
                 if p.exists():
                     os.replace(str(p), str(p) + ".broken-" + datetime.now().strftime("%Y%m%d%H%M%S"))
-            roster = {"version": 1, "updated_at": "",
-                      "anchors": [_normalize(dict(a, llm=False, enabled=True, note="",
-                                                  added_at=_today())) for a in SEED]}
+            seed = (dict(a, llm=False, enabled=True, note="", added_at=_today()) for a in SEED)
+            roster = _snapshot({}, "", seed)
             _save_unlocked(roster, path)
             return roster, True
 
@@ -223,17 +216,20 @@ def remove(roster: dict, tag: str) -> dict:
     return target
 
 
+def _selected(roster, kind, only_enabled=True):
+    for anchor in roster["anchors"]:
+        if anchor.get(kind) and (anchor.get("enabled") or not only_enabled):
+            yield anchor
+
+
 def watch_tags(roster: dict, only_enabled: bool = True) -> list:
-    return [a["tag"] for a in roster["anchors"]
-            if a.get("watch") and (a.get("enabled") or not only_enabled)]
+    return [a["tag"] for a in _selected(roster, "watch", only_enabled)]
 
 
 def record_tags(roster: dict, only_enabled: bool = True) -> list:
-    return [a["tag"] for a in roster["anchors"]
-            if a.get("record") and (a.get("enabled") or not only_enabled)]
+    return [a["tag"] for a in _selected(roster, "record", only_enabled)]
 
 
 def as_legacy_anchors(roster: dict) -> list:
     """(实例名, sec_uid, tag) 三元组，给仍按老格式消费的调用方（dashboard_build）。"""
-    return [(a["tag"], a["sec_uid"], a["tag"]) for a in roster["anchors"]
-            if a.get("watch") and a.get("enabled")]
+    return [(a["tag"], a["sec_uid"], a["tag"]) for a in _selected(roster, "watch")]

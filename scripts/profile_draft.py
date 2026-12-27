@@ -1,16 +1,7 @@
 # -*- coding: utf-8 -*-
-"""从原话指纹生成人设卡「草稿」+ 机械体检（2026-10-28）。
+"""根据主播原话指纹生成 _draft_<tag>.json 并检查称呼、口癖、字段类型和注入上限。
 
-为什么是「草稿」：实测 doubao-lite / deepseek 都能写出 70~80% 可用的卡，但
-**稳定犯四类错**（都是机械可查的，不靠人眼）：
-
-1. 把 `fan_call` 塞进 `catchphrases`（占掉一个槽）；
-2. `forbidden_topics` 给空 —— 合规闸门直接没了；
-3. `interaction_preference` 写成字符串（`load_anchor_profile` 只认 list，字段会被丢掉）；
-4. 泛化 `category`（"升学规划指导"），丢掉"专业与就业方向拆解"这层定位。
-
-所以流程是：LLM 出草稿 → 本脚本机械体检 → 人只看 ⚠️ 那几行 → 改名成正式卡。
-草稿文件名 `_draft_<tag>.json`，**不会被 llm_service 加载**（它只认 `{tag}.json`）。
+草稿不会自动加载。--apply 在校验通过后备份并更新正式卡，事实字段变化还需 --force。
 
 用法：
     python scripts/profile_draft.py --tag 框框看升学
@@ -22,6 +13,7 @@ import argparse
 import json
 import re
 import sys
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -29,6 +21,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 sys.path.insert(0, str(ROOT))
 
 import profile_digest as pd  # noqa: E402
+from report_utils import read_json  # noqa: E402
 
 # 合规兜底：模型给空时必须补上（这些是赛道通用禁区，宁可多不可少）
 DEFAULT_FORBIDDEN = ["保过", "包过", "保录取", "保offer", "内推收费", "竞品机构"]
@@ -56,9 +49,7 @@ def read_digest(tag: str, path: Path) -> str:
 def candidate_tics(digest_text: str) -> list:
     """digest 里「候选口癖」那一行 = 特异性 ≥1.5 的短词白名单。"""
     m = re.search(r"候选口癖.*?\n  (.*)", digest_text)
-    if not m:
-        return []
-    return [x.split("×")[0] for x in m.group(1).split("、") if x]
+    return [item.partition("×")[0] for item in m.group(1).split("、") if item] if m else []
 
 
 def check_card(card: dict, digest_text: str) -> "tuple[list, dict]":
@@ -95,15 +86,12 @@ def check_card(card: dict, digest_text: str) -> "tuple[list, dict]":
         issues.append("interaction_preference 不是数组（会被 load_anchor_profile 丢掉）：%r" % inter)
         card["interaction_preference"] = [str(inter)] if str(inter or "").strip() else []
     forb = card.get("forbidden_topics")
-    _PLACEHOLDER = {"未提及", "无", "没有", "暂无", "无明确提及", "无明确", ""}
+    # 模型常把「未提及」「无明确禁忌话题」等说明当作清单内容。
+    def meaningful(value):
+        text = str(value).strip()
+        return text not in {"", "无", "没有"} and not text.startswith(("无明确", "未提及", "暂无"))
 
-    def _is_placeholder(x: str) -> bool:
-        s = x.strip()
-        return s in _PLACEHOLDER or s.startswith(("无明确", "未提及", "暂无"))
-
-    forb_real = [str(x).strip() for x in (forb or []) if str(x).strip()
-                 and not _is_placeholder(str(x))] if isinstance(forb, list) else []
-    if not forb_real:
+    if not isinstance(forb, list) or not any(map(meaningful, forb)):
         issues.append("forbidden_topics 为空或只有占位词 %r → 已补默认合规清单，请人工确认"
                       % (forb,))
         card["forbidden_topics"] = list(DEFAULT_FORBIDDEN)
@@ -117,36 +105,27 @@ def check_card(card: dict, digest_text: str) -> "tuple[list, dict]":
 
 
 FACT_FIELDS = ("fan_call", "catchphrases", "forbidden_topics")
-"""「事实字段」：只有人/团队知道，模型不该自动改。
 
-fan_call = 他真怎么叫观众；catchphrases = 他真这么说；forbidden_topics = 这个赛道
-不能说什么。`--apply` 默认**只允许改描述层**（style/audience/category），动这三个
-必须显式 `--force` —— 这就是「半自动」的分界线：日常更新不用人写，但事实不许机器擅改。
-"""
+
+def _changes(old, new, keys):
+    return [(k, old.get(k), new.get(k)) for k in keys if old.get(k) != new.get(k)]
 
 
 def diff_cards(old: dict, new: dict) -> list:
     """返回 [(字段, 旧值, 新值)]，只列有变化的键。"""
-    keys = sorted(set(old) | set(new))
-    return [(k, old.get(k), new.get(k)) for k in keys if old.get(k) != new.get(k)]
+    return _changes(old, new, sorted(set(old) | set(new)))
 
 
 def apply_card(target: Path, card: dict, force: bool = False):
-    """把草稿写进正式卡。返回 (ok, 消息, 事实字段变化列表)。"""
-    old = {}
-    if target.exists():
-        try:
-            old = json.loads(target.read_text(encoding="utf-8"))
-        except Exception:  # noqa: BLE001
-            old = {}
-    fact = [(f, old.get(f), card.get(f)) for f in FACT_FIELDS
-            if old.get(f) != card.get(f)]
+    """按事实字段声明顺序报告差异，保持终端确认列表稳定。"""
+    old = read_json(target, {}) if target.exists() else {}
+    fact = _changes(old, card, FACT_FIELDS)
     if old and fact and not force:
         return False, "事实字段有变化，需 --force", fact
     if old:
         bdir = target.parent / "_backup"
         bdir.mkdir(exist_ok=True)
-        stamp = __import__("time").strftime("%Y%m%d-%H%M%S")
+        stamp = time.strftime("%Y%m%d-%H%M%S")
         (bdir / ("%s_%s.json" % (target.stem, stamp))).write_text(
             json.dumps(old, ensure_ascii=False, indent=2), encoding="utf-8")
     target.write_text(json.dumps(card, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -194,11 +173,12 @@ def main() -> int:
 
     issues, fixed = check_card(card, digest_text)
     draft = Path(args.cards) / ("_draft_%s.json" % args.tag)
-    draft.write_text(json.dumps(fixed, ensure_ascii=False, indent=2), encoding="utf-8")
+    formatted = json.dumps(fixed, ensure_ascii=False, indent=2)
+    draft.write_text(formatted, encoding="utf-8")
 
     print("provider=%s model=%s" % (router.active, router.active_model))
     print("草稿：%s（**不会被自动加载**，改名成 %s.json 才生效）" % (draft, args.tag))
-    print(json.dumps(fixed, ensure_ascii=False, indent=2))
+    print(formatted)
     print("-" * 50)
     if issues:
         for i in issues:
@@ -224,7 +204,6 @@ def main() -> int:
     if args.restart:
         sys.path.insert(0, str(ROOT / "scripts"))
         import anchor_manager as am  # noqa: PLC0415
-
         import anchor_roster as ar  # noqa: PLC0415
         entry = ar.find(ar.load(), args.tag)
         if not entry:

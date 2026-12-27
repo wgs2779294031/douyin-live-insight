@@ -1,7 +1,7 @@
 """External Windows lease and drain protocol for the installed application."""
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 import ctypes
 from ctypes import wintypes
 import math
@@ -28,7 +28,7 @@ TERMINAL_PHASES = {'child_exited', 'not_created'}
 MCP_ISOLATION = 'single_process_job_v1'
 AMBIGUOUS_IMAGES = {'python.exe', 'pythonw.exe', 'node.exe', 'ffmpeg.exe',
                     'customerlauncher.exe', 'customerlauncherw.exe'}
-CONTEXT_PATHS = {'root','config','data','roster','dist','python','profile'}
+CONTEXT_PATHS = set(bundle.CONTEXT_PATHS)
 
 
 class _FileInfo(ctypes.Structure):
@@ -50,17 +50,13 @@ class _ProcessEntry(ctypes.Structure):
 
 
 def _api():
-    api = ctypes.WinDLL('kernel32', use_last_error=True)
-    ptr = ctypes.c_void_p
+    api = bundle.file_api()
     handle, number, boolean = wintypes.HANDLE, wintypes.DWORD, wintypes.BOOL
-    const_str, buffer = wintypes.LPCWSTR, wintypes.LPWSTR
+    buffer = wintypes.LPWSTR
     signatures = {
-        'CreateFileW': (handle, (const_str, number, number, ptr, number, number, handle)),
-        'CloseHandle': (boolean, (handle,)),
         'GetFileInformationByHandle': (boolean, (handle, ctypes.POINTER(_FileInfo))),
         'GetFinalPathNameByHandleW': (number, (handle, buffer, number, number)),
         'LockFileEx': (boolean, (handle, number, number, number, number, ctypes.POINTER(_Overlapped))),
-        'MoveFileExW': (boolean, (const_str, const_str, number)),
         'OpenProcess': (handle, (number, boolean, number)),
         'GetExitCodeProcess': (boolean, (handle, ctypes.POINTER(number))),
         'GetProcessTimes': (boolean, (handle,) + (ctypes.POINTER(ctypes.c_ulonglong),) * 4),
@@ -147,17 +143,29 @@ def _app_creation(stamp):
 
 
 def _state_of(api, identity):
-    """Classify the exact Windows process identity without adopting a reused PID."""
-    handle = api.OpenProcess(0x1000, False, identity['pid'])
-    if not handle:
-        return 'ended' if ctypes.get_last_error() in MISSING_PROCESS else 'unknown'
+    return _process_state(api, identity['pid'], identity['created_filetime'], str)
+
+
+@contextmanager
+def _process(api, pid):
+    """Keep the queried process pinned for all checks, including image resolution."""
+    handle = api.OpenProcess(0x1000, False, pid)
     try:
+        yield handle
+    finally:
+        if handle:
+            api.CloseHandle(handle)
+
+
+def _process_state(api, pid, expected, convert):
+    """Classify the exact Windows process identity without adopting a reused PID."""
+    with _process(api, pid) as handle:
+        if not handle:
+            return 'ended' if ctypes.get_last_error() in MISSING_PROCESS else 'unknown'
         created, code = _handle_creation(api, handle), wintypes.DWORD()
         if created is None or not api.GetExitCodeProcess(handle, ctypes.byref(code)):
             return 'unknown'
-        return 'alive' if str(created) == identity['created_filetime'] and code.value == 259 else 'ended'
-    finally:
-        api.CloseHandle(handle)
+        return 'alive' if convert(created) == expected and code.value == 259 else 'ended'
 
 
 def _image_name(api, handle):
@@ -202,33 +210,25 @@ def _scan_target_processes(api, target):
     deadline = time.monotonic() + 5.0
     for pid, basename in _process_entries(api):
         bundle.require(time.monotonic() < deadline, 'upgrade_target_process_unconfirmed')
-        handle = api.OpenProcess(0x1000, False, pid)
-        if not handle:
-            missing = ctypes.get_last_error() in MISSING_PROCESS
-            bundle.require(missing or basename not in AMBIGUOUS_IMAGES, 'upgrade_target_process_unconfirmed')
-            continue
-        try:
+        with _process(api, pid) as handle:
+            if not handle:
+                missing = ctypes.get_last_error() in MISSING_PROCESS
+                bundle.require(missing or basename not in AMBIGUOUS_IMAGES, 'upgrade_target_process_unconfirmed')
+                continue
             path = _image_name(api, handle)
+            matched = path is not None and os.path.normcase(path).startswith(lexical)
+            if path is not None and not matched:
+                try:
+                    matched = _final_image(api, path).startswith(physical)
+                except (OSError, bundle.BundleError):
+                    path = None
             if path is None:
                 code = wintypes.DWORD()
                 ended = api.GetExitCodeProcess(handle, ctypes.byref(code)) and code.value != 259
                 bundle.require(ended or basename not in AMBIGUOUS_IMAGES, 'upgrade_target_process_unconfirmed')
-                continue
-            if os.path.normcase(path).startswith(lexical):
+            elif matched:
                 bundle.require(_handle_creation(api, handle), 'upgrade_target_process_unconfirmed')
                 raise bundle.BundleError('upgrade_target_process_busy')
-            try:
-                final = _final_image(api, path)
-            except (OSError, bundle.BundleError):
-                code = wintypes.DWORD()
-                ended = api.GetExitCodeProcess(handle, ctypes.byref(code)) and code.value != 259
-                bundle.require(ended or basename not in AMBIGUOUS_IMAGES, 'upgrade_target_process_unconfirmed')
-                continue
-            if final.startswith(physical):
-                bundle.require(_handle_creation(api, handle), 'upgrade_target_process_unconfirmed')
-                raise bundle.BundleError('upgrade_target_process_busy')
-        finally:
-            api.CloseHandle(handle)
 
 
 class _Gate:
@@ -245,20 +245,16 @@ class _Gate:
     @contextmanager
     def _admission(self):
         deadline = time.monotonic() + .5
-        while True:
-            try:
-                claim = _open(self.api, self.directory/'admission.lock', busy='upgrade_admission_busy')
-                claim.__enter__()
-            except bundle.BundleError as error:
-                if error.code != 'upgrade_admission_busy' or time.monotonic() >= deadline:
-                    raise
-                time.sleep(.01)
-            else:
-                break
-        try:
+        with ExitStack() as stack:
+            while True:
+                try:
+                    stack.enter_context(_open(self.api, self.directory/'admission.lock', busy='upgrade_admission_busy'))
+                    break
+                except bundle.BundleError as error:
+                    if error.code != 'upgrade_admission_busy' or time.monotonic() >= deadline:
+                        raise
+                    time.sleep(.01)
             yield
-        finally:
-            claim.__exit__(None, None, None)
 
     def _facts(self):
         maintenance = bundle.read_json(self.directory/'maintenance.json', 65536)
@@ -272,10 +268,8 @@ class _Gate:
             and maintenance['install_id'] == self.install_id and type(maintenance['active']) is bool
             and (_uuid(maintenance['token']) if maintenance['active'] else maintenance['token'] == '')
             and (maintenance['schema'] == 1 or _uuid(maintenance['generation'])), 'upgrade_gate_unconfirmed')
-        bundle.require(isinstance(ledger, dict) and set(ledger) == {'schema','kind','install_id','active','recent'}
-            and type(ledger['schema']) is int and ledger['schema'] == 1
-            and ledger['kind'] == 'customer_spawn_ledger' and ledger['install_id'] == self.install_id,
-            'upgrade_gate_unconfirmed')
+        bundle.require(bundle.record_v1(ledger, 'customer_spawn_ledger', {'schema','kind','install_id','active','recent'})
+            and ledger['install_id'] == self.install_id, 'upgrade_gate_unconfirmed')
         ids = set()
         entry_keys = {'id', 'mode', 'phase', 'launcher', 'child'}
         for kind, phases in (('active', ACTIVE_PHASES), ('recent', TERMINAL_PHASES)):
@@ -301,6 +295,13 @@ class _Gate:
     def _owned(self, maintenance):
         bundle.require(maintenance['active'] and maintenance['token'] == self.token,
                        'upgrade_maintenance_owned_elsewhere')
+
+    @contextmanager
+    def _owned_admission(self):
+        with self._admission():
+            maintenance, ledger = self._facts()
+            self._owned(maintenance)
+            yield maintenance, ledger
 
     def _mark(self):
         with self._admission():
@@ -333,10 +334,8 @@ class _Gate:
             launcher = _state_of(self.api, entry['launcher'])
             bundle.require(launcher == 'alive' and entry['phase'] != 'unknown', 'upgrade_holders_unconfirmed')
             if entry['phase'] != 'running':
-                if entry['mode'] == 'run':
-                    pending_run = True
-                else:
-                    other = True
+                pending_run |= entry['mode'] == 'run'
+                other |= entry['mode'] != 'run'
                 continue
             child = _state_of(self.api, entry['child'])
             bundle.require(child != 'unknown', 'upgrade_holders_unconfirmed')
@@ -380,18 +379,14 @@ class _Gate:
         return value
 
     def _verify_running_image(self, identity, choices):
-        handle = self.api.OpenProcess(0x1000, False, identity['pid'])
-        if not handle:
-            raise bundle.BundleError('upgrade_holders_unconfirmed')
-        try:
+        with _process(self.api, identity['pid']) as handle:
+            bundle.require(handle, 'upgrade_holders_unconfirmed')
             actual = _image_name(self.api, handle)
             bundle.require(str(_handle_creation(self.api, handle)) == identity['created_filetime'] and actual,
                            'upgrade_holders_unconfirmed')
             final = _final_image(self.api, actual)
             bundle.require(any(final == _final_image(self.api, self.target/name) for name in choices),
                            'upgrade_holders_unconfirmed')
-        finally:
-            self.api.CloseHandle(handle)
 
     def _request_stop(self, entry):
         """Return false while an admitted run is still publishing its receipt."""
@@ -450,27 +445,16 @@ class _Gate:
                 and isinstance(roles, dict) and all(isinstance(role, dict) and role.get('running') is False
                     for role in roles.values()), 'upgrade_holders_unconfirmed')
             owner = value['owner']
-            handle = self.api.OpenProcess(0x1000, False, owner['pid'])
-            if not handle:
-                bundle.require(ctypes.get_last_error() in MISSING_PROCESS, 'upgrade_holders_unconfirmed')
-                return
-            try:
-                created, exit_code = _handle_creation(self.api, handle), wintypes.DWORD()
-                bundle.require(created is not None and self.api.GetExitCodeProcess(handle, ctypes.byref(exit_code)),
-                               'upgrade_holders_unconfirmed')
-                bundle.require(_app_creation(created) != owner['created'] or exit_code.value != 259,
-                               'upgrade_holders_busy')
-            finally:
-                self.api.CloseHandle(handle)
+            state = _process_state(self.api, owner['pid'], owner['created'], _app_creation)
+            bundle.require(state != 'unknown', 'upgrade_holders_unconfirmed')
+            bundle.require(state == 'ended', 'upgrade_holders_busy')
 
     def _wait_drained(self):
         deadline = time.monotonic() + 12.0
         requested = None
         while True:
             try:
-                with self._admission():
-                    maintenance, ledger = self._facts()
-                    self._owned(maintenance)
+                with self._owned_admission() as (_, ledger):
                     self._reap_ended_mcp(ledger)
             except bundle.BundleError as error:
                 # The launcher may still be flushing a terminal ledger record.
@@ -495,9 +479,7 @@ class _Gate:
 
     def fence(self, generation):
         bundle.require(self._exclusive and _uuid(generation), 'upgrade_gate_unconfirmed')
-        with self._admission():
-            maintenance, _ = self._facts()
-            self._owned(maintenance)
+        with self._owned_admission() as (maintenance, _):
             next_marker = dict(maintenance, schema=2, generation=generation)
             if next_marker != maintenance:
                 _replace(self.api, self.directory/'maintenance.json', next_marker)
@@ -507,9 +489,7 @@ class _Gate:
         bundle.require(self._exclusive and self._generation, 'upgrade_gate_unconfirmed')
         self._quiet_application()
         _scan_target_processes(self.api, self.target)
-        with self._admission():
-            maintenance, ledger = self._facts()
-            self._owned(maintenance)
+        with self._owned_admission() as (maintenance, ledger):
             bundle.require(maintenance.get('generation') == self._generation and not any(self._holders(ledger)),
                            'upgrade_holders_unconfirmed')
             _replace(self.api, self.directory/'maintenance.json', dict(maintenance, active=False, token=''))
@@ -534,9 +514,7 @@ def acquire(target, install_id, token, *, expected_context=None):
         with _open(gate.api, gate.directory/'code.lease', busy='upgrade_code_lease_busy'):
             gate._exclusive = True
             try:
-                with gate._admission():
-                    maintenance, ledger = gate._facts()
-                    gate._owned(maintenance)
+                with gate._owned_admission() as (_, ledger):
                     bundle.require(not any(gate._holders(ledger)), 'upgrade_holders_unconfirmed')
                 gate._quiet_application()
                 _scan_target_processes(gate.api, gate.target)

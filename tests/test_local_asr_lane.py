@@ -94,6 +94,29 @@ def admitted(item, **kwargs):
     return worker
 
 
+@pytest.mark.parametrize("extra", ["none", "proof", "boot"])
+def test_legacy_release_requires_confirmed_end_even_with_newer_fields(lane, extra):
+    """Old releases have no boot protocol. Extra keys cannot replace process checks."""
+    value = lane.lane
+    value.tick()
+    record = protocol.read_record(value.paths["release"])
+    record.update(schema=1, empty=True)
+    for key in ("phase", "proof", "boot"):
+        record.pop(key)
+    current_boot = dict(schema=1, kind="windows_boot", installation="a" * 64, counter=20)
+    if extra == "proof":
+        record.update(proof="boot_advanced")
+    elif extra == "boot":
+        record.update(boot=dict(current_boot, counter=10))
+    protocol.write_record(value.paths["release"], record)
+    fresh = AsrLane(lane.manager, identity=lane.identity, wall_time=lambda: lane.wall[0],
+                    boot_identity=lambda: current_boot)
+    assert not fresh.drained() and not fresh.retry()["ok"]
+    assert len(lane.spawned) == 1
+    value.owned.job.count = 0
+    assert fresh.drained()
+
+
 def test_lane_is_singleton_and_independent_of_roster_and_get(lane):
     value = lane.lane
     for _ in range(3):

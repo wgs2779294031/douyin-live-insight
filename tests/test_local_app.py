@@ -181,6 +181,48 @@ def test_stale_dead_or_unknown_receipts_never_expose_old_running(tmp_path, monke
     assert app.status(changed)["state"] == "instance_context_conflict"
 
 
+@pytest.mark.parametrize("updated", [False, float("nan"), float("inf"), 10 ** 400, 501, 489])
+def test_invalid_or_old_supervisor_clock_cannot_report_running(monkeypatch, updated):
+    """Check both the ordinary roles and ASR before contacting the Board."""
+    context = {"data": "unused", "instance_id": "synthetic", "port": 1}
+    receipt = {"instance_id": "synthetic", "context": context, "owner": {}, "board_ready": True,
+               "updated_at": updated, "ok": True, "state": "running",
+               "roles": {"record:toy": {"state": "running", "running": True}},
+               "asr": {"verified": True, "parallel": {"active": 1}, "counts": {"pending": 3}}}
+    monkeypatch.setattr(app, "read_json", lambda _: receipt)
+    monkeypatch.setattr(app, "process_fact", lambda _: "alive")
+    monkeypatch.setattr(app, "time", SimpleNamespace(time=lambda: 500.0))
+    monkeypatch.setattr(app, "listener_pid", lambda _: pytest.fail("stale receipt triggered a probe"))
+    value = app.status(context)
+    assert not value["ok"] and value["state"] == "stale_instance"
+    assert not value["roles"]["record:toy"]["running"]
+    assert not value["asr"]["verified"] and "parallel" not in value["asr"]
+    assert value["asr"]["counts"]["pending"] is None
+
+
+@pytest.mark.parametrize("after, valid", [(510.0, True), (510.01, False), (499.9, False)])
+def test_asr_clock_rechecked_after_board_probe(monkeypatch, after, valid):
+    context = {"data": "unused", "instance_id": "synthetic", "port": 1}
+    receipt = {"instance_id": "synthetic", "context": context, "owner": {"pid": 42},
+               "board_ready": True, "updated_at": 500, "ok": True, "state": "running",
+               "asr": {"verified": True, "parallel": {"active": 1}, "counts": {"pending": 3}}}
+    now = [509.9]
+
+    def probe(_):
+        now[0] = after
+        return {"state": "unavailable"}
+
+    monkeypatch.setattr(app, "read_json", lambda _: receipt)
+    monkeypatch.setattr(app, "process_fact", lambda _: "alive")
+    monkeypatch.setattr(app, "time", SimpleNamespace(time=lambda: now[0]))
+    monkeypatch.setattr(app, "listener_pid", probe)
+    value = app.status(context)
+    assert value["state"] == "board_identity_unavailable"
+    assert value["asr"]["verified"] is valid
+    assert ("parallel" in value["asr"]) is valid
+    assert value["asr"]["counts"]["pending"] == (3 if valid else None)
+
+
 def test_spawn_exceptions_back_off_and_fuse_until_explicit_recover(tmp_path):
     context = make_context(tmp_path)
     calls, clock = [], [0.0]

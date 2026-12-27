@@ -20,10 +20,13 @@ import glob
 import math
 import os
 import re
-from collections import Counter, OrderedDict, deque
+from collections import OrderedDict, deque
+from itertools import chain
+from threading import Lock
 
 import dashboard as dash
 from board_usage import metrics_fingerprint, read_usage
+from report_utils import time_buckets
 from watch_records import recent_rows
 
 MAX_SERIES_POINTS = 720      # 在线序列最多 720 点（12 小时 × 每分钟 1 点）
@@ -31,61 +34,57 @@ LATEST_N = 200               # 复盘页弹幕流最多给最近 200 条
 COLD_N = 50                  # 冷场历史最多 50 条
 PORTRAIT_SERIES_N = 30       # 画像序列（情感趋势）最多 30 点
 _CACHE_MAX = 24
+DATE_SUFFIX = re.compile(r"_(\d{4}-\d{2}-\d{2})\.jsonl$")
+DATED_FILE = re.compile(r"^(danmu_douyin|stats_douyin|portrait)_(.+)_((\d{4}-\d{2}-\d{2}))\.jsonl$")
 
 _cache: "OrderedDict[tuple, dict]" = OrderedDict()
+_cache_lock = Lock()
+
+
+# 规则层冷场事件（2026-10-26）：analyzer 算出来的翻转，与开不开 LLM 无关。
+_FILES = {
+    "danmu": "danmu_douyin_{tag}_{date}.jsonl",
+    "stats": "stats_douyin_{tag}_{date}.jsonl",
+    "portrait": "portrait_{tag}_{date}.jsonl",
+    "coldline": dash.COLDLINE_FILE,
+    "cold_events": "cold_events_{date}.jsonl",
+    "metrics": dash.METRICS_FILE,
+}
 
 
 def _paths(data_dir, date, tag):
-    return {
-        "danmu": os.path.join(data_dir, "danmu_douyin_%s_%s.jsonl" % (tag, date)),
-        "stats": os.path.join(data_dir, "stats_douyin_%s_%s.jsonl" % (tag, date)),
-        "portrait": os.path.join(data_dir, "portrait_%s_%s.jsonl" % (tag, date)),
-        "coldline": os.path.join(data_dir, "coldline_%s.jsonl" % date),
-        # 规则层冷场事件（2026-10-26）：analyzer 算出来的翻转，与开不开 LLM 无关
-        "cold_events": os.path.join(data_dir, "cold_events_%s.jsonl" % date),
-        "metrics": os.path.join(data_dir, "llm_metrics_%s.jsonl" % date),
-    }
+    return {key: os.path.join(data_dir, template.format(tag=tag, date=date)) for key, template in _FILES.items()}
 
 
 def _fingerprint(paths):
-    out = []
-    for k in ("danmu", "stats", "portrait", "coldline", "cold_events", "metrics"):
-        p = paths[k]
-        try:
-            st = os.stat(p)
-            out.append((k, st.st_mtime_ns, st.st_size))
-        except OSError:
-            out.append((k, 0, 0))
-    return tuple(out)
+    return tuple((key, *(dash.file_signature(paths[key]) or (0, 0))) for key in _FILES)
 
 
 def _permin_from_danmu(rows):
     """逐分钟弹幕量（只算 danmaku，和实时板的 rate_per_min 同口径）。"""
     times = (dash._num(r.get("ts")) for r in rows if r.get("type") == "danmaku")
-    buckets = Counter(int(ts) // 60 for ts in times if ts)
-    return [{"ts": k * 60, "danmaku": v} for k, v in sorted(buckets.items())]
+    buckets = time_buckets((int(ts) for ts in times if ts), 60)
+    return [{"ts": stamp, "danmaku": count} for stamp, count in sorted(buckets.items())]
 
 
 def _online_series(rows):
     """峰值从完整有效采样计算，分钟抽稀和展示截尾不改变统计。"""
     by_min = {}
-    pv = None
-    peak = None
+    pv = peak = None
     for r in rows:
         ts = dash._num(r.get("ts"))
         online = r.get("online")
-        if (isinstance(ts, (int, float)) and math.isfinite(ts) and ts > 0
-                and isinstance(online, (int, float)) and not isinstance(online, bool)
+        if (math.isfinite(ts) and ts > 0 and isinstance(online, (int, float)) and not isinstance(online, bool)
                 and math.isfinite(online) and online >= 0):
             value = int(online)
             peak = value if peak is None else max(peak, value)
-            point = (int(ts), value)
-            minute = int(ts) // 60
-            if minute not in by_min or point[0] >= by_min[minute][0]:
-                by_min[minute] = point
+            stamp = int(ts)
+            minute = stamp // 60
+            if minute not in by_min or stamp >= by_min[minute][0]:
+                by_min[minute] = [stamp, value]
         if r.get("type") == "room_user_seq" and r.get("total_pv") is not None:
             pv = r["total_pv"]
-    series = [list(by_min[k]) for k in sorted(by_min)[-MAX_SERIES_POINTS:]]
+    series = [by_min[k] for k in sorted(by_min)[-MAX_SERIES_POINTS:]]
     return series, peak, pv
 
 
@@ -112,39 +111,33 @@ def review_tag(data_dir: str, date: str, tag: str) -> dict:
     paths = _paths(data_dir, date, tag)
     key = (data_dir, date, tag)
     fp = (_fingerprint(paths), metrics_fingerprint(data_dir))
-    hit = _cache.get(key)
-    if hit and hit["fp"] == fp:
-        _cache.move_to_end(key)
-        return hit["data"]
+    # 只保护 LRU 命中和淘汰，读文件和汇总均在锁外完成。
+    with _cache_lock:
+        hit = _cache.get(key)
+        if hit and hit["fp"] == fp:
+            _cache.move_to_end(key)
+            return hit["data"]
 
-    danmu_rows = dash.read_jsonl(paths["danmu"]) or []
-    stats_rows = dash.read_jsonl(paths["stats"]) or []
-    portrait_rows = dash.read_jsonl(paths["portrait"]) or []
-    cold_rows = dash.read_jsonl(paths["coldline"]) or []
+    danmu_rows, stats_rows, portrait_rows, cold_rows = (
+        dash.read_jsonl(paths[key]) or [] for key in ("danmu", "stats", "portrait", "coldline"))
 
     room_id = _room_id_of(danmu_rows, stats_rows, portrait_rows)
 
     # 弹幕
-    counts = dict(Counter(r.get("type") or "" for r in danmu_rows))
-
     # 互动流单独给一份（只 danmaku/gift）。为什么后端就要切：一场 4000+ 事件里
     # 95% 是「进入直播间/点赞」，直接对最后 N 条做前端筛选会筛出一条不剩
     # （2026-10-25 老大反馈"满屏进入了直播间"就是复盘页这个 feed）。
-    interactive = deque((r for r in danmu_rows if r.get("type") in ("danmaku", "gift")), maxlen=LATEST_N)
+    danmu = dash.danmu_summary(danmu_rows, LATEST_N, permin=_permin_from_danmu)
 
     # 在线
     online_series, peak_online, total_pv = _online_series(stats_rows)
 
     # 复盘页把最新记录中的空画像统一为 {}，实时看板保留原值。
-    portrait = dash.portrait_history(portrait_rows, PORTRAIT_SERIES_N)
-    if portrait["latest"] is not None and not portrait["latest"]["portrait"]:
-        portrait["latest"]["portrait"] = {}
+    portrait = dash.portrait_history(portrait_rows, PORTRAIT_SERIES_N, normalize_empty=True)
 
     # 冷场：有 room_id 就严格过滤，没有就全给（并标记 how）
     # 含 cold_continue（冷场持续中的补词，2026-10-25 新增）：只取 cold_start 会把
     # 一场里大部分的救场台词挡在复盘页外面。
-    cold_all = [r for r in cold_rows
-                if r.get("event") in ("cold_start", "cold_continue")] or cold_rows
     web_rid = _watch_web_rid(data_dir, tag)
 
     def _mine(r):
@@ -156,36 +149,38 @@ def review_tag(data_dir: str, date: str, tag: str) -> dict:
         return bool(rid) and (rid == web_rid or rid == room_id)
 
     cold_filter = "by_room_id" if room_id or web_rid else "all_rooms"
-    cold_events = (list(deque(filter(_mine, cold_all), maxlen=COLD_N))
-                   if room_id or web_rid else cold_all[-COLD_N:])
+    # 要先按全文件判断是否有新格式事件，再按房间过滤，避免混入旧格式。
+    valid = (r for r in cold_rows if r.get("event") in ("cold_start", "cold_continue"))
+    first = next(valid, None)
+    cold_all = cold_rows if first is None else chain((first,), valid)
+    cold_events = list(deque(filter(_mine, cold_all) if room_id or web_rid else cold_all, maxlen=COLD_N))
 
     # 规则层冷场场次（2026-10-26）：analyzer 的 cold_start/cold_end 直接落盘，
     # 与开不开 LLM 无关。以前只有 LLM 层写 coldline → 没开 LLM 的场次
     # 「冷场次数」永远是 0（冤种小徐 10-25 那次就是这么被误读的）。
     rules_rows = dash.read_jsonl(paths["cold_events"]) or []
-    cold_sessions = []
+    cold_sessions = deque(maxlen=COLD_N)
+    cold_count = cold_total_seconds = 0
     cur = None
-    for r in sorted((x for x in rules_rows if _mine(x)),
-                    key=lambda x: dash._num(x.get("ts"))):
+    for r in sorted(filter(_mine, rules_rows), key=lambda x: dash._num(x.get("ts"))):
         ev = r.get("event")
         if ev == "cold_start":
             cur = {"start": r.get("ts"), "end": None, "duration": None,
                    "count": r.get("count"), "threshold": r.get("threshold")}
             cold_sessions.append(cur)  # 上一条没闭合（进程被杀/直接下播）也保留
+            cold_count += 1
         elif ev == "cold_end" and cur is not None:
             cur["end"] = r.get("ts")
             dur = r.get("duration")
             if dur is None:
                 dur = dash._num(r.get("ts")) - dash._num(cur.get("start"))
             cur["duration"] = int(dur)
+            cold_total_seconds += cur["duration"]
             cur = None
 
-    cold_total_seconds = sum(int(s.get("duration") or 0) for s in cold_sessions)
     # 没有规则层文件（10-26 之前的历史场次）→ 退回旧口径：数 cold_start
-    if cold_sessions:
-        cold_count = len(cold_sessions)
-        cold_source = "rules"
-    else:
+    cold_source = "rules"
+    if not cold_count:
         cold_count = sum(r.get("event") == "cold_start" for r in cold_events)
         cold_source = "llm" if cold_events else "none"
 
@@ -197,14 +192,7 @@ def review_tag(data_dir: str, date: str, tag: str) -> dict:
         "date": date,
         "tag": tag,
         "room_id": room_id,
-        "danmu": {
-            "total": len(danmu_rows),
-            "danmaku_count": counts.get("danmaku", 0),
-            "counts": counts,
-            "permin": _permin_from_danmu(danmu_rows),
-            "latest": dash.public_danmu(danmu_rows[-LATEST_N:]),
-            "latest_interactive": dash.public_danmu(interactive),
-        },
+        "danmu": danmu,
         "stats": {
             "online_series": online_series,
             "peak_online": peak_online,
@@ -218,18 +206,18 @@ def review_tag(data_dir: str, date: str, tag: str) -> dict:
             "count": cold_count,                          # 冷场次数（规则层优先）
             "total_seconds": cold_total_seconds,
             "source": cold_source,                        # rules | llm | none
-            "sessions": cold_sessions[-COLD_N:],          # 规则层场次（起止+时长）
+            "sessions": list(cold_sessions),          # 规则层场次（起止+时长）
         },
         "llm": usage,
-        "files": {k: dash.file_meta(paths[k])
-                  for k in ("danmu", "stats", "portrait", "coldline", "cold_events")},
+        "files": {k: dash.file_meta(path) for k, path in paths.items() if k != "metrics"},
         "empty": not (danmu_rows or stats_rows or portrait_rows),
     }
 
-    _cache[key] = {"fp": fp, "data": data}
-    _cache.move_to_end(key)
-    while len(_cache) > _CACHE_MAX:
-        _cache.popitem(last=False)
+    with _cache_lock:
+        _cache[key] = {"fp": fp, "data": data}
+        _cache.move_to_end(key)
+        while len(_cache) > _CACHE_MAX:
+            _cache.popitem(last=False)
     return data
 
 
@@ -241,12 +229,10 @@ def _matches(data_dir, pattern, match):
 
 def available_dates(data_dir: str, limit: int = 60) -> list:
     """data/ 下出现过的日期（倒序）。文件名里就带日期，不用读内容。"""
-    suffix = re.compile(r"_(\d{4}-\d{2}-\d{2})\.jsonl$")
-    days = {m[1] for m in _matches(data_dir, "*_*.jsonl", suffix.search)}
+    days = {m[1] for m in _matches(data_dir, "*_*.jsonl", DATE_SUFFIX.search)}
     return sorted(days, reverse=True)[:limit]
 
 
 def available_tags(data_dir: str, date: str = "") -> list:
     """有数据的主播 tag 列表。给了日期就只列当天有落盘的。"""
-    pattern = re.compile(r"^(?:danmu_douyin|stats_douyin|portrait)_(.+)_(\d{4}-\d{2}-\d{2})\.jsonl\Z")
-    return sorted({m[1] for m in _matches(data_dir, "*.jsonl", pattern.match) if not date or m[2] == date})
+    return sorted({m[2] for m in _matches(data_dir, "*.jsonl", DATED_FILE.fullmatch) if not date or m[3] == date})

@@ -97,10 +97,9 @@ class Config:
                 "或 --room 命令行参数，或环境变量 DOUYIN_WEB_RID）；"
                 "或改用顶层 rooms 数组配置多个房间"
             )
-        if self.heartbeat_interval <= 0:
-            raise ConfigError("heartbeat_interval 必须为正整数")
-        if self.max_rooms <= 0:
-            raise ConfigError("max_rooms 必须为正整数")
+        for field in ("heartbeat_interval", "max_rooms"):
+            if getattr(self, field) <= 0:
+                raise ConfigError(f"{field} 必须为正整数")
 
 
 # ================================================================ 多房间（v3.1）
@@ -173,12 +172,9 @@ class RoomConfig:
 
     def describe(self) -> str:
         parts = [f"room_id={self.room_id}"]
-        if self.label:
-            parts.append(f"label={self.label}")
-        if self.note:
-            parts.append(f"note={self.note}")
-        parts.append(f"llm={'inherit' if self.llm is None else self.llm}")
-        parts.append(f"feishu={'inherit' if self.feishu is None else self.feishu}")
+        parts.extend(f"{key}={value}" for key, value in (("label", self.label), ("note", self.note)) if value)
+        for key, value in (("llm", self.llm), ("feishu", self.feishu)):
+            parts.append(f"{key}={'inherit' if value is None else value}")
         if self.snapshot_interval_seconds:
             parts.append(f"snapshot={self.snapshot_interval_seconds}s")
         return " ".join(parts)
@@ -214,14 +210,9 @@ def _coerce_room(raw: Any, index: int) -> RoomConfig:
     if snap < 0:
         raise ConfigError(f"{where} 的 snapshot_interval_seconds 不能为负")
 
-    return RoomConfig(
-        room_id=rid,
-        label=str(raw.get("label") or "").strip(),
-        llm=_coerce_optional_bool(raw.get("llm"), f"{where} 的 llm"),
-        feishu=_coerce_optional_bool(raw.get("feishu"), f"{where} 的 feishu"),
-        snapshot_interval_seconds=snap,
-        note=str(raw.get("note") or "").strip(),
-    )
+    switches = {key: _coerce_optional_bool(raw.get(key), f"{where} 的 {key}") for key in ("llm", "feishu")}
+    return RoomConfig(room_id=rid, label=str(raw.get("label") or "").strip(),
+                      snapshot_interval_seconds=snap, note=str(raw.get("note") or "").strip(), **switches)
 
 
 def _read_config(path):

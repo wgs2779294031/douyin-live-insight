@@ -22,6 +22,7 @@ from contextlib import suppress
 import hashlib
 import json
 import logging
+from struct import Struct
 import threading
 import time
 import urllib.parse
@@ -30,7 +31,7 @@ import zlib
 import requests
 import websocket
 
-from sources.base import SourceAdapter, normalize_record, write_record
+from sources.base import SourceAdapter
 
 # brotli 为可选依赖（protover=3 压缩包需要）；未安装时降级
 try:
@@ -53,9 +54,11 @@ MAX_BACKOFF = 30  # 重连退避封顶秒数
 
 
 # ============================================================ 纯函数（协议层，无副作用）
+_HEADER = Struct(">IHHII")  # total bytes, header bytes, version, operation, sequence
+
+
 def pack_header(total_len, header_len, version, operation):
-    return total_len.to_bytes(4, "big") + header_len.to_bytes(2, "big") \
-        + version.to_bytes(2, "big") + operation.to_bytes(4, "big") + (1).to_bytes(4, "big")
+    return _HEADER.pack(total_len, header_len, version, operation, 1)
 
 
 def pack_auth(room_id, token, buvid):
@@ -80,11 +83,8 @@ def unpack_packets(data):
     out = []
     offset = 0
     n = len(data)
-    while offset + 16 <= n:
-        total_len = int.from_bytes(data[offset:offset+4], "big")
-        header_len = int.from_bytes(data[offset+4:offset+6], "big")
-        version = int.from_bytes(data[offset+6:offset+8], "big")
-        operation = int.from_bytes(data[offset+8:offset+12], "big")
+    while offset + _HEADER.size <= n:
+        total_len, header_len, version, operation, _ = _HEADER.unpack_from(data, offset)
         if total_len == 0 or offset + total_len > n:
             break
         body = data[offset+header_len:offset+total_len]
@@ -206,11 +206,8 @@ def _looks_like_text(s: str) -> bool:
 
 def _pb_first(fields: dict, num: int, wire_type=None, default=None):
     """取某字段第一个匹配值（同字段可重复）。"""
-    items = fields.get(num) or []
-    for wt, val in items:
-        if wire_type is None or wt == wire_type:
-            return val
-    return default
+    return next((value for wire, value in fields.get(num) or ()
+                 if wire_type is None or wire == wire_type), default)
 
 
 def _pb_text(fields: dict, num: int, default: str = "") -> str:
@@ -242,19 +239,11 @@ def parse_event(body):
     交 normalize_record 走与弹幕完全一致的归一化链路。
     """
     cmd, obj = _event_object(body)
-    if cmd is None:
-        return None
-    if cmd == "DANMU_MSG":
-        return _danmaku_record(obj)
-    if cmd in ("INTERACT_WORD_V2", "INTERACT_WORD"):
-        return _parse_enter(obj)
-    if cmd in ("SEND_GIFT_V2", "SEND_GIFT"):
-        return _parse_gift(obj)
-    if cmd == "LIKE_INFO_V3_CLICK":
-        return _parse_like(obj)
-    if cmd in _BILI_SYSTEM_CMDS:
-        return None
-    logger.debug("[B站] 未识别 cmd=%s，已忽略", cmd)
+    handler = _EVENT_HANDLERS.get(cmd)
+    if handler:
+        return handler(obj)
+    if cmd is not None and cmd not in _BILI_SYSTEM_CMDS:
+        logger.debug("[B站] 未识别 cmd=%s，已忽略", cmd)
     return None
 
 
@@ -268,6 +257,20 @@ def _interaction(kind, uid, uname, text, ts=None):
     }
 
 
+def _pb_child(fields, key):
+    child = _pb_first(fields, key, 2)
+    return child if isinstance(child, dict) else {}
+
+
+def _participant(data):
+    """Enter and gift share the same legacy fields and V2 identity."""
+    pb = _b64_decode_pb(data.get("pb"))
+    if pb:
+        return pb, _pb_first(pb, 1, 0), _pb_text(pb, 2)
+    name = data.get("uname")
+    return pb, data.get("uid"), name if isinstance(name, str) else ""
+
+
 def _parse_enter(obj):
     """INTERACT_WORD_V2 / INTERACT_WORD → enter 事件。
 
@@ -275,16 +278,8 @@ def _parse_enter(obj):
     老版明文回退 data.uid/data.uname。uid 为空不丢弃（匿名进场仍记录）。
     """
     d = obj.get("data") or {}
-    pb = _b64_decode_pb(d.get("pb"))
-    if pb:
-        uid = _pb_first(pb, 1, wire_type=0)
-        uname = _pb_text(pb, 2)
-        ts = _pb_first(pb, 7, wire_type=0)
-    else:
-        uid = d.get("uid")
-        raw_uname = d.get("uname")
-        uname = raw_uname if isinstance(raw_uname, str) else ""
-        ts = d.get("timestamp")
+    pb, uid, uname = _participant(d)
+    ts = _pb_first(pb, 7, 0) if pb else d.get("timestamp")
     return _interaction("enter", uid, uname, "进入直播间", ts)
 
 
@@ -299,35 +294,17 @@ def _parse_gift(obj):
     免费匿名礼物必须正常落盘（user_id 空），不得返 None。
     """
     d = obj.get("data") or {}
-    pb = _b64_decode_pb(d.get("pb"))
+    pb, uid, uname = _participant(d)
     if pb:
-        uid = _pb_first(pb, 1, wire_type=0)
-        uname = _pb_text(pb, 2)
+        user = _pb_child(pb, 15)
         if uid is None:
-            f15 = _pb_first(pb, 15, wire_type=2)
-            if isinstance(f15, dict):
-                uid = _pb_first(f15, 1, wire_type=0)
-        if not uname:
-            f15 = _pb_first(pb, 15, wire_type=2)
-            if isinstance(f15, dict):
-                f2 = _pb_first(f15, 2, wire_type=2)
-                if isinstance(f2, dict):
-                    uname = _pb_text(f2, 1)
-        f10 = _pb_first(pb, 10, wire_type=2)
-        f10 = f10 if isinstance(f10, dict) else {}
-        gift_id = _pb_first(f10, 1, wire_type=0)
-        gift_name = _pb_text(f10, 2, default="礼物")
-        num = _pb_first(f10, 3, wire_type=0)
-        ts = _pb_first(f10, 10, wire_type=0)
+            uid = _pb_first(user, 1, 0)
+        uname = uname or _pb_text(_pb_child(user, 2), 1)
+        gift = _pb_child(pb, 10)
+        gift_name, num, ts = _pb_text(gift, 2), _pb_first(gift, 3, 0), _pb_first(gift, 10, 0)
     else:
-        uid = d.get("uid")
-        raw_uname = d.get("uname")
-        uname = raw_uname if isinstance(raw_uname, str) else ""
-        gift_id = d.get("giftId")
-        raw_name = d.get("giftName")
-        gift_name = raw_name if isinstance(raw_name, str) else None
-        num = d.get("num")
-        ts = d.get("timestamp")
+        gift_name = d.get("giftName") if isinstance(d.get("giftName"), str) else None
+        num, ts = d.get("num"), d.get("timestamp")
     num = int(num) if num else 1
     gift_name = gift_name or "礼物"
     return _interaction("gift", uid, uname, f"赠送 {gift_name} x{num}", ts)
@@ -342,6 +319,14 @@ def _parse_like(obj):
         uname = ((d.get("uinfo") or {}).get("base") or {}).get("name")
     text = str(d.get("like_text") or "为主播点赞了")
     return _interaction("like", uid, str(uname) if uname else "", text)
+
+
+_EVENT_HANDLERS = {
+    "DANMU_MSG": _danmaku_record,
+    "INTERACT_WORD": _parse_enter, "INTERACT_WORD_V2": _parse_enter,
+    "SEND_GIFT": _parse_gift, "SEND_GIFT_V2": _parse_gift,
+    "LIKE_INFO_V3_CLICK": _parse_like,
+}
 
 
 # ============================================================ 采集器
@@ -427,8 +412,7 @@ class BilibiliWebAdapter(SourceAdapter):
                     logger.info("短号 %s → 真实房间号 %s", self.room_id, real)
                 self.room_id = real
                 # v2.6：解析成功后共享给 LLM worker（人设卡惰性加载依据），写入前判空
-                if self.shared_state is not None:
-                    self.shared_state.room_id = str(real)
+                self._share_room(real)
         except Exception as e:
             logger.warning("房间号解析跳过（%s），使用 %s", e, self.room_id)
 
@@ -465,9 +449,7 @@ class BilibiliWebAdapter(SourceAdapter):
                 rec = parse_event(payload)
                 if rec:
                     # v2.6：归一化（user_hash→user_id）→ 落盘 → 投递下游，双出口
-                    record = normalize_record(self.platform, rec, room_id=self.room_id)
-                    # 弹幕高峰丢弃满队列的投递，绝不阻塞采集（与抖音源一致）
-                    write_record(self.storage, self.record_queue, record)
+                    record = self._publish(rec, self.room_id)
                     self.danmaku_count += 1
                     logger.debug("[弹幕] %s %s: %s",
                                  record.get("uname"), record.get("user_id"),
@@ -504,8 +486,7 @@ class BilibiliWebAdapter(SourceAdapter):
         logger.warning("连接关闭 code=%s（累计断线 %s 次）", code, self.disconnect_count)
 
     def _on_open(self, ws):
-        if self._stop.is_set():
-            ws.close()
+        if not self._accept_open(ws, self._stop):
             return
         # 连接成功：退避重置为 1，避免历史抖动推高的退避影响后续断线重连
         self._backoff = 1
@@ -540,14 +521,9 @@ class BilibiliWebAdapter(SourceAdapter):
                     host, port = self.hosts[0]
                     url = f"wss://{host}:{port}/sub"
                     logger.info("连接 %s", url)
-                    ws = websocket.WebSocketApp(
-                        url,
-                        on_open=self._on_open,
-                        on_message=self._on_message,
-                        on_error=self._on_error,
-                        on_close=self._on_close,
-                    )
-                    self._ws = ws
+                    self._ws = ws = websocket.WebSocketApp(
+                        url, on_open=self._on_open, on_message=self._on_message,
+                        on_error=self._on_error, on_close=self._on_close)
                     if self._stop.is_set():
                         break
                     threading.Thread(target=self._heartbeat_loop, args=(ws,), daemon=True).start()

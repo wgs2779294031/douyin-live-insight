@@ -4,21 +4,19 @@ from __future__ import annotations
 import argparse
 from contextlib import contextmanager
 import ctypes
-from ctypes import wintypes
 import hashlib
 import os
-from pathlib import Path
 import shutil
 import sys
 import uuid
 
 try:
     from . import customer_bundle as bundle, customer_upgrade_gate as barrier
-    from .customer_install import copy_verified, _context, _native_path_preflight
+    from .customer_install import copy_verified, write_cache_metadata, _context, _native_path_preflight
 except ImportError:
     import customer_bundle as bundle
     import customer_upgrade_gate as barrier
-    from customer_install import copy_verified, _context, _native_path_preflight
+    from customer_install import copy_verified, write_cache_metadata, _context, _native_path_preflight
 
 
 B1, B2 = bundle.VERSION_B1, bundle.VERSION_B2
@@ -28,6 +26,8 @@ STABLE = ('entry', 'AGENT_INSTALL.md')
 DIRECTORIES = {'app', 'runtime', 'assets', 'notices', 'entry', 'manager-cache'}
 OWNER_KEYS = bundle.OWNER_KEYS
 _uuid = bundle.valid_uuid
+_paths = bundle.cache_paths
+_shape = bundle.installed_shape
 JOURNAL_KEYS = {'schema','kind','target','target_identity','install_id','id','token','request_sha256','action',
                 'phase','cursor','workspace','old','new','previous_id','migrate','plan'}
 JOURNAL_LIMIT = 131072
@@ -38,10 +38,7 @@ def digest(raw):
 
 
 def _kernel():
-    api = bundle.file_api()
-    api.MoveFileExW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD]
-    api.MoveFileExW.restype = wintypes.BOOL
-    return api
+    return bundle.file_api()
 
 
 def _move(source, dest, *, replace=False):
@@ -84,8 +81,7 @@ def _transaction_lock(gate):
 
 
 def _owner(target, owner, identity):
-    bundle.require(isinstance(owner, dict) and set(owner) == OWNER_KEYS and type(owner['schema']) is int
-        and owner['schema'] == 1 and owner['kind'] == 'customer_installation_owner'
+    bundle.require(bundle.record_v1(owner, 'customer_installation_owner', OWNER_KEYS)
         and _uuid(owner['install_id']) and owner['target'] == str(target) and owner['target_identity'] == identity
         and owner['version'] in (B1, B2) and owner['channel'] == 'local-candidate'
         and all(isinstance(owner[key], str) and bundle.HEX.fullmatch(owner[key])
@@ -96,11 +92,6 @@ def _owner(target, owner, identity):
 def _workspace(target, identifier):
     bundle.require(_uuid(identifier), 'upgrade_journal_invalid')
     return target.parent/f'.{target.name}.upgrade-{identifier}'
-
-
-def _paths(target, install_id):
-    legacy = target.parent/f'.{target.name}.manager-{install_id}'
-    return legacy, legacy.with_name(legacy.name+'-b2')
 
 
 def _select_manifest(path, sha, version):
@@ -121,9 +112,7 @@ def _initial_digest(target, journal):
 
 
 def _check_binding(target, identity, journal, requested_sha):
-    bundle.require(isinstance(journal, dict) and set(journal) == JOURNAL_KEYS
-        and type(journal['schema']) is int and journal['schema'] == 1
-        and journal['kind'] == 'customer_upgrade_journal' and journal['target'] == str(target)
+    bundle.require(bundle.record_v1(journal, 'customer_upgrade_journal', JOURNAL_KEYS) and journal['target'] == str(target)
         and journal['target_identity'] == identity and _uuid(journal['id']) and _uuid(journal['install_id'])
         and _uuid(journal['token']) and journal['token'] != journal['id']
         and journal['request_sha256'] == requested_sha and journal['action'] in ('upgrade','rollback')
@@ -152,14 +141,6 @@ def _check_binding(target, identity, journal, requested_sha):
     return work, stable
 
 
-def _shape(manifest):
-    rows, dirs = manifest
-    return ({name.removeprefix('payload/'):row for name,row in rows.items()
-             if row['component'] in {'product','entry','guide'}},
-            {name.removeprefix('payload/') for name in dirs
-             if name.startswith('payload/') or name == 'entry'})
-
-
 def _reference(path, directory, *, with_digest=False):
     info = bundle.no_link(path, directory)
     if directory:
@@ -174,8 +155,10 @@ def _reference(path, directory, *, with_digest=False):
 
 
 def _units(journal):
-    stable = STABLE if journal['migrate'] else ()
-    return PRODUCT + stable, PRODUCT + stable + (('manager-cache',) if journal['migrate'] else ())
+    if not journal['migrate']:
+        return PRODUCT, PRODUCT
+    moving = PRODUCT + STABLE
+    return moving, moving + ('manager-cache',)
 
 
 def _sequence(target, work, cache, journal):
@@ -191,14 +174,18 @@ def _positions(steps, cursor):
 
 def _root_names(root, *, skip=()):
     names = set()
-    with bundle.guard_path(root):
-        with os.scandir(root) as entries:
-            for entry in entries:
-                bundle.relative(entry.name)
-                bundle.no_link(entry.path, entry.is_dir(follow_symlinks=False))
-                if entry.name not in skip:
-                    names.add(entry.name)
-    return names
+    with bundle.guard_path(root), os.scandir(root) as entries:
+        for entry in entries:
+            bundle.relative(entry.name)
+            bundle.no_link(entry.path, entry.is_dir(follow_symlinks=False))
+            names.add(entry.name)
+    return names.difference(skip)
+
+
+def _matches_unit(path, name, expected):
+    """Compare the physical identity on both sides of a move. Content is checked separately."""
+    actual = _reference(path, name in DIRECTORIES)
+    return actual == {key: value for key, value in expected.items() if key != 'sha256'}
 
 
 def _placement(target, work, cache, journal, steps, cursor):
@@ -213,10 +200,7 @@ def _placement(target, work, cache, journal, steps, cursor):
         if _root_names(root, skip=skip) != retained | {path.name for path in expected_paths if path.parent == root}:
             return None
     for (side,name), path in positions.items():
-        if not os.path.lexists(path):
-            return None
-        reference = journal['plan'][side][name]
-        if _reference(path, name in DIRECTORIES) != {key:value for key,value in reference.items() if key != 'sha256'}:
+        if not os.path.lexists(path) or not _matches_unit(path, name, journal['plan'][side][name]):
             return None
     return positions
 
@@ -238,13 +222,11 @@ def _verify_contents(positions, shapes, journal):
         else:
             row = journal['plan'][side][name]
             bundle.check_file(path, row, deep=True)
-            if name in ('owner.json','installed.manifest.json'):
-                owner = journal[side]
-                if name == 'installed.manifest.json':
-                    bundle.require(row['sha256'] == owner['bundle_manifest_sha256'], 'upgrade_journal_invalid')
-                else:
-                    bundle.require(bundle.read_json(path, 65536) == owner, 'upgrade_journal_invalid')
-            elif name not in ('installation.json',):
+            if name == 'installed.manifest.json':
+                bundle.require(row['sha256'] == journal[side]['bundle_manifest_sha256'], 'upgrade_journal_invalid')
+            elif name == 'owner.json':
+                bundle.require(bundle.read_json(path, 65536) == journal[side], 'upgrade_journal_invalid')
+            elif name != 'installation.json':
                 listed = shapes[side][0][name]
                 bundle.require((row['bytes'],row['sha256']) == (listed['bytes'],listed['sha256']), 'upgrade_journal_invalid')
     for side in ('old','new'):
@@ -297,7 +279,7 @@ def _stage(work, target, original, candidate, selected, journal):
             continue
         path = row['path'] if journal['action'] == 'upgrade' else name
         copy_verified(selected['root']/path, stage/name, row)
-    descriptor = bundle.read_json(stage/'app/baseline/installation-layout.example.json', 65536)
+    descriptor = bundle.read_json(stage/bundle.DOCTOR_TEMPLATE, 65536)
     if journal['action'] == 'upgrade':
         template_row = selected['files']['payload/installation.json']
         raw_template = bundle.read_bytes(selected['root']/'payload/installation.json', 65536)
@@ -315,9 +297,7 @@ def _stage(work, target, original, candidate, selected, journal):
         for name,row in sorted(candidate['files'].items()):
             if row['component'] == 'manager':
                 copy_verified(candidate['root']/name, cache/name, row)
-        owner = journal['new']
-        bundle.write_new(cache/'bundle.manifest.json', candidate['raw'])
-        bundle.write_new(cache/'cache-owner.json', bundle.encode(bundle.cache_owner(owner)))
+        write_cache_metadata(cache, candidate['raw'], journal['new'])
 
 
 def _previous_record(target, identity, sha):
@@ -359,17 +339,16 @@ def _prepare(action, source, target, identity, sha, path, marker, checkpoint):
     old = _owner(target, current['owner'], identity)
     install_id = old['install_id']
     marker['install_id'] = install_id
+    legacy, cache = _paths(target, install_id)
     maintenance = barrier.maintenance_status(target, install_id)
     bundle.require(not maintenance['active'], 'upgrade_maintenance_owned_elsewhere')
     if action == 'upgrade' and old['version'] == B2:
         bundle.require(old['bundle_manifest_sha256'] == sha, 'upgrade_version_conflict')
         return None, 'already_upgraded'
     if action == 'rollback' and old['version'] == B1:
-        _, stable = _paths(target, install_id)
-        bundle.require(old['manager_cache'] == str(stable) and old['manager_manifest_sha256'] == sha,
+        bundle.require(old['manager_cache'] == str(cache) and old['manager_manifest_sha256'] == sha,
                        'upgrade_previous_unavailable')
         return None, 'already_rolled_back'
-    legacy, cache = _paths(target, install_id)
     migrate = old['manager_cache'] == str(legacy)
     bundle.require((action == 'upgrade' and old['version'] == B1) or
                    (action == 'rollback' and old['version'] == B2 and not migrate), 'upgrade_previous_unavailable')
@@ -409,11 +388,11 @@ def _prepare(action, source, target, identity, sha, path, marker, checkpoint):
     work.mkdir()
     bundle.make_directories(work, {'stage','previous'})
     _stage(work,target,original,candidate,selected,journal)
-    old_units, new_units = _units(journal)
-    journal['plan'] = {'work':_reference(work,True),'stage':_reference(work/'stage',True),
-        'previous':_reference(work/'previous',True),
-        'old':{name:_reference(target/name,name in DIRECTORIES,with_digest=True) for name in old_units},
-        'new':{name:_reference(work/'stage'/name,name in DIRECTORIES,with_digest=True) for name in new_units}}
+    plan = {'work':_reference(work,True), 'stage':_reference(work/'stage',True),
+            'previous':_reference(work/'previous',True), 'old':{}, 'new':{}}
+    for (side, name), origin, _ in _sequence(target, work, cache, journal):
+        plan[side][name] = _reference(origin, name in DIRECTORIES, with_digest=True)
+    journal['plan'] = plan
     journal['phase'] = 'ready'
     # The old namespace is unchanged while the staged files are verified.
     _plan_positions(target,work,cache,journal,deep=False)
@@ -471,13 +450,13 @@ def _resume(target, identity, sha, path, journal, marker, checkpoint):
         return 'staging_aborted_original_kept'
     bundle.require(journal['phase'] in ('ready','committed'), 'upgrade_journal_invalid')
     steps, cursor, old_descriptor = _plan_positions(target,work,cache,journal)
-    if cursor and not (journal['phase']=='committed' and not status['active']):
-        bundle.require(status['active'] and status['token'] == token and status['generation'] == epoch,
-                       'upgrade_maintenance_unconfirmed')
     if journal['phase']=='committed' and not status['active']:
         bundle.require(status['generation'] == epoch,'upgrade_maintenance_unconfirmed')
         _finish(target,work,path,journal,None,checkpoint)
     else:
+        if cursor:
+            bundle.require(status['active'] and status['token'] == token and status['generation'] == epoch,
+                           'upgrade_maintenance_unconfirmed')
         context = _context(bundle.descriptor_layout(target,old_descriptor,journal['old']))
         with barrier.acquire(target,journal['install_id'],token,expected_context=context) as gate:
             gate.fence(epoch)
@@ -488,12 +467,10 @@ def _resume(target, identity, sha, path, journal, marker, checkpoint):
             for index in range(cursor,len(steps)):
                 (side,name), origin, dest = steps[index]
                 expected = journal['plan'][side][name]
-                bundle.require(_reference(origin,name in DIRECTORIES) ==
-                    {key:value for key,value in expected.items() if key != 'sha256'}, 'upgrade_placement_unconfirmed')
+                bundle.require(_matches_unit(origin, name, expected), 'upgrade_placement_unconfirmed')
                 checkpoint(f'before_move:{index}')
                 _move(origin,dest)
-                bundle.require(_reference(dest,name in DIRECTORIES) ==
-                    {key:value for key,value in expected.items() if key != 'sha256'}, 'upgrade_placement_unconfirmed')
+                bundle.require(_matches_unit(dest, name, expected), 'upgrade_placement_unconfirmed')
                 checkpoint(f'after_move:{index}')
                 journal['cursor'] = index+1
                 _journal_save(path,journal)
@@ -527,8 +504,7 @@ def transact(action, source, target, sha, *, checkpoint=None):
             if action == 'upgrade-status':
                 # Status reads an atomically replaced fact, not partially moved metadata.
                 if not os.path.lexists(path):
-                    owner = bundle.read_json(target/'owner.json',65536)
-                    _owner(target,owner,identity)
+                    owner = _owner(target, bundle.read_json(target/'owner.json',65536), identity)
                     marker['install_id'] = owner['install_id']
                     marker['maintenance'] = _status(target,owner['install_id'])
                     marker['version'] = owner['version']
@@ -549,9 +525,8 @@ def transact(action, source, target, sha, *, checkpoint=None):
                     _check_binding(target,identity,journal,sha)
                     marker.update(transaction_id=journal['id'],phase=journal['phase'],install_id=journal['install_id'])
                     if journal['phase'] not in ('done','aborted'):
-                        bundle.require(action in ('recover',journal['action']), 'upgrade_recovery_required')
-                        if journal['phase']=='preparing':
-                            bundle.require(action=='recover','upgrade_recovery_required')
+                        bundle.require(action == 'recover' or (journal['phase'] != 'preparing' and action == journal['action']),
+                                       'upgrade_recovery_required')
                         return _result(_resume(target,identity,sha,path,journal,marker,checkpoint),marker)
                 if action=='recover':
                     return _result('no_pending_upgrade',marker)
@@ -562,7 +537,7 @@ def transact(action, source, target, sha, *, checkpoint=None):
     except (OSError,ValueError,TypeError,KeyError,OverflowError) as error:
         code = error.code if isinstance(error,bundle.BundleError) else 'upgrade_unconfirmed'
         busy = code.endswith('_busy') or code in ('upgrade_recovery_required','upgrade_maintenance_owned_elsewhere',
-            'upgrade_holders_unconfirmed','upgrade_target_process_unconfirmed','upgrade_files_busy')
+            'upgrade_holders_unconfirmed','upgrade_target_process_unconfirmed')
         if code in ('upgrade_holders_busy','upgrade_code_lease_busy','upgrade_target_process_busy'):
             steps = ('Disconnect the target MCP client or close the identified installation program using its normal controls.',
                      'Retry recover using the same trusted bundle and target.')

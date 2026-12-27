@@ -76,9 +76,7 @@ def _summarize_payload(payload: bytes, max_bytes: int = 512) -> str:
     """原始 payload → hex 字符串（截断到 max_bytes，标注是否截断）。"""
     if payload is None:
         return ""
-    head = payload[:max_bytes]
-    suffix = "" if len(payload) <= max_bytes else "..."
-    return head.hex() + suffix
+    return payload[:max_bytes].hex() + ("..." if len(payload) > max_bytes else "")
 
 
 class _DateJsonl(JsonlStorage):
@@ -148,14 +146,10 @@ class Monitor:
         for msg in getattr(response, "messages_list", None) or []:
             if msg.method not in RAW_METHODS:
                 continue
-            ts = int(time.time())
+            payload = msg.payload or b""
             self._events.write({
-                "ts": ts,
-                "type": "raw_event",
-                "platform": self.platform,
-                "method": msg.method,
-                "payload_len": len(msg.payload or b""),
-                "payload_hex": _summarize_payload(msg.payload or b""),
+                "ts": int(time.time()), "type": "raw_event", "platform": self.platform,
+                "method": msg.method, "payload_len": len(payload), "payload_hex": _summarize_payload(payload),
                 "note": "proto 无对应类；hex 可离线用 scripts/pb_decode.py 反解",
             })
             self.raw_count += 1

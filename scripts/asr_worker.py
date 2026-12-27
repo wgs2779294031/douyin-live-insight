@@ -3,9 +3,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-import re
 import sys
-import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -38,14 +36,13 @@ class ModelAdapter:
 
     def signature(self):
         value = self.model_name.strip()
-        if value.startswith(("\\\\", "//")) or (re.match(r"^[A-Za-z][A-Za-z0-9+.-]*:", value)
-                                                  and not re.match(r"^[A-Za-z]:[\\/]", value)):
+        if not self.transcriber.is_local_path(value):
             return ["invalid_model_path"]
         directory = Path(value).expanduser()
         if not directory.is_absolute():
             directory = Path(self.context["root"]) / directory
         token = [str(directory)]
-        for name in ("model.bin", "config.json", "tokenizer.json"):
+        for name in self.transcriber.MODEL_FILES:
             try:
                 info = (directory / name).stat()
                 token.append([info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns])
@@ -78,20 +75,11 @@ class ModelAdapter:
         if self.model is None:
             raise ModelUnavailable("model_unavailable")
         try:
-            return self.transcriber.transcribe_audio(self.model, source)
-        except Exception:
-            # This subprocess, if needed, remains in the held private Job.
-            try:
-                ffmpeg = self.transcriber.find_ffmpeg()
-                if not ffmpeg:
-                    raise DecodeFailed("decode_failed")
-                with tempfile.TemporaryDirectory(prefix="decode-", dir=protocol.paths(self.context)["directory"]) as temporary:
-                    flac = Path(temporary) / "audio.flac"
-                    if not self.transcriber.extract_flac(ffmpeg, source, flac):
-                        raise DecodeFailed("decode_failed")
-                    return self.transcriber.transcribe_audio(self.model, flac)
-            except Exception as error:
-                raise DecodeFailed("decode_failed") from error
+            return self.transcriber.recognize_with_fallback(
+                self.model, source, ffmpeg=lambda _: self.transcriber.find_ffmpeg(),
+                temp_dir=lambda: protocol.paths(self.context)["directory"])
+        except Exception as error:
+            raise DecodeFailed("decode_failed") from error
 
 
 def empty_summary(state, error=""):

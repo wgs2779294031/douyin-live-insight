@@ -1,16 +1,7 @@
 # -*- coding: utf-8 -*-
-"""监控看板生成器：读 data/ 最近 7 天原始数据 → 生成单文件 dashboard.html。
+"""以名册和近七天数据生成单文件 dashboard.html。浏览器离线展示，不依赖常驻服务。
 
-2026-10-07 立项（替代只认旧无 tag 文件名的 scripts/dashboard.py）：
-  - 视图：主播 Tab（二级）→ 日期条（默认最新有数据的一天）+「7 天总览」对比条；
-  - 只在下播后由 watch_anchor_live.py 触发（在播/开机自启不触发）；
-  - 只读不删：data/ 下任何 jsonl 一个不动，看板只是展示层；
-  - 零外部依赖、零常驻进程：数据内嵌 JSON + 原生 JS/CSS/SVG，双击即开；
-  - 原子写（tmp + os.replace），六实例并发触发安全；
-  - 生成失败只打日志——铁律：监控先活，看板尽力。
-
-体积控制：弹幕明细不进 HTML（只进统计）；stats 在线时序抽稀到每分钟 1 点。
-脱敏说明：user_id/uname 已脱敏，「参与人数」用 stats 的 total_pv/online。
+原始弹幕和用户标识不进入看板。在线序列按分钟抽样，默认由独立版监控退出时重算。
 """
 from __future__ import annotations
 
@@ -18,7 +9,7 @@ import json
 import os
 import sys
 import time
-from collections import deque
+from collections import defaultdict, deque
 from datetime import date as _date, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -26,12 +17,12 @@ from typing import Any, Dict, List, Optional
 ROOT = Path(__file__).resolve().parent.parent
 sys.path[:0] = [str(ROOT / "scripts"), str(ROOT)]
 from launch_all import ANCHORS  # noqa: E402  名册单一来源 (名, sec_uid, 中文标签)
-from report_utils import iter_jsonl as _rows  # noqa: E402
+from report_utils import CORE_EVENTS, fields, file_index, iter_jsonl as _rows, read_json  # noqa: E402
 
 DATA = ROOT / "data"
 OUT = DATA / "dashboard.html"
 DAYS = 7
-TYPE_LABELS = {"danmaku": "发言", "enter": "进场", "like": "点赞", "gift": "礼物"}
+TYPE_LABELS = CORE_EVENTS.copy()
 
 
 # ---------------------------------------------------------------- 基础工具
@@ -67,22 +58,24 @@ def downsample(series: List[List[int]], per_minute: int = 1) -> List[List[int]]:
     if not series:
         return []
     bucket = int(per_minute) * 60
-    out: List[List[int]] = []
-    for ts, v in series:
-        start = ts // bucket * bucket
-        if out and out[-1][0] == start:
-            out[-1][1] = v
-        else:
-            out.append([start, v])
+    out = []
+    for ts, value in series:
+        _sample(out, ts, value, bucket)
     return out
+
+
+def _sample(series, ts, value, bucket=60):
+    """只覆盖相邻同桶的最后一点，保留跨场或时间倒退的边界。"""
+    start = ts // bucket * bucket
+    if series and series[-1][0] == start:
+        series[-1][1] = value
+    else:
+        series.append([start, value])
 
 
 # ---------------------------------------------------------------- 单日加载
 def _read_json(path: Path):
-    try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, OSError):
-        return {}
+    return read_json(path, {}, skip_errors=(json.JSONDecodeError, OSError))
 
 
 def _load_room_meta(tag: str) -> Dict[str, Any]:
@@ -93,10 +86,33 @@ def _room_id_of(meta: Dict[str, Any]) -> str:
     return str(meta.get("room_id") or "")
 
 
+def _cold_index(path, room_ids=None):
+    """按房间缓存摘要。联合查询按文件顺序共用一条时间线，同秒取后者。"""
+    rooms = defaultdict(lambda: {"count": 0, "last_lines": []})
+    latest = {}
+    for row in iter_jsonl(path):
+        if row.get("event") != "cold_start":
+            continue
+        room = str(row.get("room_id"))
+        if room_ids is not None:
+            if room not in room_ids:
+                continue
+            room = None
+        summary = rooms[room]
+        summary["count"] += 1
+        ts = row.get("ts")
+        if isinstance(ts, int) and ts >= latest.get(room, -1):
+            latest[room] = ts
+            lines = row.get("lines")
+            if isinstance(lines, list):
+                summary["last_lines"] = lines[:3]
+    return rooms
+
+
 def load_day(tag: str, day: str, meta: Dict[str, Any],
-             room_ids: set) -> Optional[Dict[str, Any]]:
+             room_ids: set, *, cold_cache=None) -> Optional[Dict[str, Any]]:
     """汇总某主播某天的：弹幕统计 / 人气时序 / 画像 / 冷场。"""
-    d = {"danmu": None, "stats": None, "portrait": None, "cold": None}
+    d = dict.fromkeys(("danmu", "stats", "portrait", "cold"))
 
     # ---- danmu：按 type 计数 + 首末条（时长） ----
     p = DATA / ("danmu_douyin_%s_%s.jsonl" % (tag, day))
@@ -107,8 +123,7 @@ def load_day(tag: str, day: str, meta: Dict[str, Any],
             t = rec.get("type")
             if t in counts:
                 counts[t] += 1
-            ts = rec.get("ts")
-            if isinstance(ts, int):
+            if isinstance(ts := rec.get("ts"), int):
                 if first_ts is None:
                     first_ts = ts
                 last_ts = ts
@@ -126,18 +141,14 @@ def load_day(tag: str, day: str, meta: Dict[str, Any],
         peak = 0
         total_pv = None
         for rec in iter_jsonl(p):
-            ts = rec.get("ts")
-            if rec.get("type") == "room_stats":
-                online = rec.get("online")
-                if isinstance(online, int) and isinstance(ts, int):
-                    series.append([ts, online])
-                    peak = max(peak, online)
-            elif rec.get("type") == "room_user_seq":
-                pv = rec.get("total_pv")
-                if isinstance(pv, int):
-                    total_pv = max(total_pv or 0, pv)
-        d["stats"] = {"online_series": downsample(series),
-                      "online_peak": peak, "total_pv": total_pv}
+            kind = rec.get("type")
+            ts, online, pv = rec.get("ts"), rec.get("online"), rec.get("total_pv")
+            if kind == "room_stats" and isinstance(online, int) and isinstance(ts, int):
+                _sample(series, ts, online)
+                peak = max(peak, online)
+            elif kind == "room_user_seq" and isinstance(pv, int):
+                total_pv = max(total_pv or 0, pv)
+        d["stats"] = {"online_series": series, "online_peak": peak, "total_pv": total_pv}
 
     # ---- portrait：最后一行 = 全量快照 ----
     p = DATA / ("portrait_%s_%s.jsonl" % (tag, day))
@@ -149,25 +160,15 @@ def load_day(tag: str, day: str, meta: Dict[str, Any],
     # ---- coldline：按天文件，room_id 区分主播 ----
     p = DATA / ("coldline_%s.jsonl" % day)
     if p.exists() and room_ids:
-        count = 0
-        last_lines: List[str] = []
-        last_ts = -1
-        for rec in iter_jsonl(p):
-            if str(rec.get("room_id")) not in room_ids or rec.get("event") != "cold_start":
-                continue
-            count += 1
-            ts = rec.get("ts")
-            if isinstance(ts, int) and ts >= last_ts:
-                last_ts = ts
-                lines = rec.get("lines")
-                if isinstance(lines, list):
-                    last_lines = [str(x) for x in lines[:3]]
-        if count:
-            d["cold"] = {"count": count, "last_lines": last_lines}
+        if len(room_ids) == 1:
+            cold = file_index(p, _cold_index, cold_cache).get(next(iter(room_ids)))
+        else:
+            cold = _cold_index(p, room_ids).get(None)
+        if cold:
+            d["cold"] = {"count": cold["count"], "last_lines": list(map(str, cold["last_lines"]))}
 
-    # 场次标题：room_meta 是「最近一场」覆盖写——只有最新日期才可信
     if d["danmu"]:
-        d["meta"] = {k: meta.get(k) for k in ("title", "web_rid", "start_time", "anchor_name")}
+        d["meta"] = fields(meta, ("title", "web_rid", "start_time", "anchor_name"))
     return d if any(d.values()) else None
 
 
@@ -176,59 +177,46 @@ def load_status(tag: str) -> Dict[str, Any]:
     st = {"is_live": None, "nick": None, "fans": None, "title": None}
     p = DATA / ("watch_%s.jsonl" % tag)
     for rec in iter_jsonl(p):
-        if rec.get("error"):
-            continue
-        for k in st:
-            if rec.get(k) is not None:
-                st[k] = rec[k]
+        if not rec.get("error"):
+            st.update({k: rec[k] for k in st if rec.get(k) is not None})
     return st
 
 
 def load_llm_days(days: List[str]) -> Dict[str, Any]:
     """llm_budget_<date>.json → {date: {total, budget}}（全局，不分主播）。"""
-    out: Dict[str, Any] = {}
-    for day in days:
-        budget = _read_json(DATA / ("llm_budget_%s.json" % day))
-        if isinstance(budget, dict) and "total" in budget:
-            out[day] = {"total": budget["total"], "budget": budget.get("budget", 0)}
-    return out
+    budgets = ((day, _read_json(DATA / f"llm_budget_{day}.json")) for day in days)
+    return {day: {"total": budget["total"], "budget": budget.get("budget", 0)}
+            for day, budget in budgets if isinstance(budget, dict) and "total" in budget}
 
 
 # ---------------------------------------------------------------- 汇总
 def build_payload() -> Dict[str, Any]:
     anchors: List[Dict[str, Any]] = []
-    all_dates: set = set()
+    all_dates, cold_cache = set(), {}
     for _, _, tag in ANCHORS:
         meta = _load_room_meta(tag)
         room_ids = {_room_id_of(meta)} - {""}
         days = dates_for(tag)
         all_dates.update(days)
-        days_data = {day: result for day in days if (result := load_day(tag, day, meta, room_ids))}
-        # 2026-10-08：近 7 天无任何采集数据的号不进板（如长期未开播的子号），
-        # 谁开播谁出现，不用手动删 tab。
-        if not days_data:
-            continue
-        # 7 天总览（对比条）：有 danmu 数据的天才进
-        overview = []
-        for day, dd in days_data.items():
-            if not dd.get("danmu"):
+        days_data, overview = {}, []
+        for day in days:
+            sample = load_day(tag, day, meta, room_ids, cold_cache=cold_cache)
+            if not sample:
                 continue
-            c = dd["danmu"]["counts"]
-            overview.append({
-                "date": day,
-                **{key: c.get(key, 0) for key in ("total", *TYPE_LABELS)},
-                "duration_min": dd["danmu"].get("duration_min"),
-                "online_peak": (dd.get("stats") or {}).get("online_peak") or 0,
-                "total_pv": (dd.get("stats") or {}).get("total_pv"),
-                "cold_count": (dd.get("cold") or {}).get("count", 0),
-            })
-        anchors.append({
-            "tag": tag,
-            "status": load_status(tag),
-            "dates": days,
-            "overview": overview,
-            "days_data": days_data,
-        })
+            days_data[day] = sample
+            dm, stats = sample.get("danmu"), sample.get("stats") or {}
+            if dm:
+                overview.append({
+                    "date": day,
+                    **{key: dm["counts"].get(key, 0) for key in ("total", *TYPE_LABELS)},
+                    "duration_min": dm.get("duration_min"),
+                    "online_peak": stats.get("online_peak") or 0,
+                    "total_pv": stats.get("total_pv"),
+                    "cold_count": (sample.get("cold") or {}).get("count", 0),
+                })
+        if days_data:
+            anchors.append({"tag": tag, "status": load_status(tag), "dates": days,
+                            "overview": overview, "days_data": days_data})
     days_sorted = sorted(all_dates)[-DAYS:]
     return {
         "generated_at": time.strftime("%Y-%m-%d %H:%M"),
@@ -311,13 +299,12 @@ const hm = ts => { const d = new Date(ts*1000);
 
 let curTab = 0, curDay = null, curMode = "day"; // day | overview
 
+const compact = n => n >= 10000 ? (n / 10000).toFixed(1) + 'w' : n;
+
 function tabLabel(a) {
-  const live = a.status.is_live;
-  const fans = a.status.fans != null
-    ? ' <span style="font-size:11px;color:#6a737d">'
-      + (a.status.fans >= 10000 ? (a.status.fans/10000).toFixed(1) + 'w' : a.status.fans) + '粉</span>'
-    : '';
-  return '<span class="dot'+(live?' live':'')+'"></span>'+esc(a.tag)+fans;
+  const {is_live, fans} = a.status;
+  const count = fans == null ? '' : ' <span style="font-size:11px;color:#6a737d">'+compact(fans)+'粉</span>';
+  return '<span class="dot'+(is_live?' live':'')+'"></span>'+esc(a.tag)+count;
 }
 
 // 60s meta refresh 会重置页面——交互状态存 localStorage，刷新后恢复
@@ -396,7 +383,7 @@ function barSVG(rows, key, label) {
       +'text-anchor="middle" fill="#6a737d">'+r.date.slice(5)+'</text>';
     if(v>0) s+='<text x="'+(P+i*bw+bw/2)+'" y="'+(H-P-h-4)
       +'" font-size="9" text-anchor="middle" fill="#24292f">'
-      +(v>=10000?(v/10000).toFixed(1)+'w':v)+'</text>';
+      +compact(v)+'</text>';
   });
   return chart(W,H,'<text x="2" y="12" font-size="11" fill="#6a737d">'+label+'</text>'+s);
 }
@@ -408,35 +395,40 @@ function list(items) {
   return '<ul>'+items.map(x=>'<li>'+esc(x)+'</li>').join('')+'</ul>';
 }
 
+function table(rows, columns) {
+  const header = columns.map(([name])=>'<th>'+name+'</th>').join('');
+  const body = rows.map(row=>{
+    const cells = columns.map(([,key,format=fmt])=>'<td>'+format(row[key])+'</td>');
+    return '<tr>'+cells.join('')+'</tr>';
+  });
+  return '<table><tr>'+header+'</tr>'+body.join('')+'</table>';
+}
+
 function portraitBlock(p) {
   if (!p) return '<div class="muted">该日无画像数据</div>';
-  const chips = (arr)=> (arr&&arr.length)
-    ? '<div class="chips">'+arr.map(x=>'<span class="chip">'+esc(x)+'</span>').join('')+'</div>'
-    : '<span class="muted">—</span>';
-  const qt = p.question_topics||[];
-  qt.sort((a,b)=>(b.count||0)-(a.count||0));
-  const rows = qt.slice(0,10).map(q=>
-    '<tr><td>'+esc(q.topic)+'</td><td>'+fmt(q.count)+'</td><td>'
-    +esc((q.examples||[]).slice(0,2).join(" / "))+'</td></tr>').join('');
-  const sent = p.sentiment||{};
-  const act = p.activity_layers||{};
-  const cons = p.consumption_intent||{};
+  const missing = '<span class="muted">—</span>';
+  const {question_topics: questions, sentiment, activity_layers, consumption_intent: intent} = p;
+  const topics = p.interest_topics || [], cons = intent || {};
+  const chips = topics.length
+    ? '<div class="chips">'+topics.map(x=>'<span class="chip">'+esc(x)+'</span>').join('')+'</div>'
+    : missing;
+  const ranked = (questions || []).sort((a,b)=>(b.count||0)-(a.count||0)).slice(0,10);
+  const answers = ranked.length ? table(ranked, [
+    ['主题','topic',esc], ['次数','count'], ['示例原句','examples',v=>esc((v||[]).slice(0,2).join(" / "))]
+  ]) : '<span class="muted">该日未提取到提问主题</span>';
+  const pct = key => Math.round(((sentiment||{})[key]||0)*100)+'%';
+  const layers = activity_layers || {};
+  const layer = key => layers[key] == null ? '—' : layers[key];
+  const section = (title,body,margin=10) =>
+    '<div class="tagline" style="margin-top:'+margin+'px">'+title+'</div>'+body;
   return panel('观众画像（LLM 快照）',
-    '<div class="tagline">兴趣主题</div>'+chips(p.interest_topics)
-    +'<div class="tagline" style="margin-top:10px">情绪分布</div>'
-    +'<span>好评 '+Math.round((sent.positive||0)*100)+'% · 中性 '
-    +Math.round((sent.neutral||0)*100)+'% · 负面 '+Math.round((sent.negative||0)*100)+'%</span>'
-    +'<div class="tagline" style="margin-top:10px">消费意向</div>'
-    +'<span>'+(cons.level?esc(cons.level):'—')
-    +((cons.keywords&&cons.keywords.length)?'：'+esc(cons.keywords.join("、")):'')+'</span>'
-    +'<div class="tagline" style="margin-top:10px">活跃分层</div>'
-    +'<span>高 '+(act.high==null?'—':act.high)+' / 中 '+(act.mid==null?'—':act.mid)
-    +' / 低 '+(act.low==null?'—':act.low)+'</span>'
-    +'<div class="tagline" style="margin-top:10px">给主播的建议</div>'
-    +(p.suggestions&&p.suggestions.length ? list(p.suggestions) : '<span class="muted">—</span>')
-    +'<div class="tagline" style="margin-top:12px">提问聚类 Top10</div>'
-    +(rows ? '<table><tr><th>主题</th><th>次数</th><th>示例原句</th></tr>'+rows+'</table>'
-           : '<span class="muted">该日未提取到提问主题</span>'));
+    '<div class="tagline">兴趣主题</div>'+chips
+    +section('情绪分布','<span>好评 '+pct('positive')+' · 中性 '+pct('neutral')+' · 负面 '+pct('negative')+'</span>')
+    +section('消费意向','<span>'+(cons.level?esc(cons.level):'—')
+      +((cons.keywords&&cons.keywords.length)?'：'+esc(cons.keywords.join("、")):'')+'</span>')
+    +section('活跃分层','<span>高 '+layer('high')+' / 中 '+layer('mid')+' / 低 '+layer('low')+'</span>')
+    +section('给主播的建议',p.suggestions&&p.suggestions.length ? list(p.suggestions) : missing)
+    +section('提问聚类 Top10',answers,12));
 }
 
 function coldBlock(c) {
@@ -470,11 +462,7 @@ function overviewView(a) {
     return '<div class="panel"><div class="empty">近 7 天无场次数据</div></div>';
   const columns = [['日期','date',esc],['弹幕总数','total'],['发言','danmaku'],['点赞','like'],['礼物','gift'],
     ['时长','duration_min',v=>v!=null?v+' 分':'—'],['在线峰值','online_peak'],['累计观看','total_pv'],['冷场次数','cold_count']];
-  const header = columns.map(([label])=>'<th>'+label+'</th>').join('');
-  const trs = rows.map(r=>'<tr>'+columns.map(([,key,format=fmt])=>'<td>'+format(r[key])+'</td>').join('')+'</tr>').join('');
-  return '<div class="panel overview"><h2>近 7 天场次对比</h2>'
-    +'<table><tr>'+header+'</tr>'+trs+'</table>'
-    +'</div>'
+  return '<div class="panel overview"><h2>近 7 天场次对比</h2>'+table(rows,columns)+'</div>'
     +panel('弹幕总量对比',barSVG(rows,"total","每日弹幕总条数"))
     +panel('直播时长对比',barSVG(rows,"duration_min","每日采集时长（分钟）"))
     +panel('在线峰值对比',barSVG(rows,"online_peak","每日在线人数峰值"));
@@ -546,10 +534,7 @@ def _write_html(path: Path, html: str) -> None:
 
 
 def _sync_desktop(html: str) -> Optional[Path]:
-    """桌面若已有 dashboard.html 副本则同步覆盖（2026-10-08：老大拿它当入口）。
-
-    只在副本已存在时同步，不主动往桌面创建文件。
-    """
+    """只同步已有的桌面副本，不主动创建。"""
     try:
         desk = Path(os.environ.get("USERPROFILE", "")) / "Desktop" / "dashboard.html"
         if desk.exists():

@@ -21,7 +21,6 @@ CLOSED = ".segments"
 DAY_FOLDER = re.compile(r"audio_(.+)_([0-9]{4}-[0-9]{2}-[0-9]{2})\Z")
 SEGMENT_FILE = re.compile(r"seg_([0-9]{4,})\.flv\Z")
 _NAME = re.compile(r"seg_([0-9]+)\.flv\Z")
-_HEX = re.compile(r"[0-9a-f]{64}\Z")
 _MAX_NUMBER = 2 ** 53 - 1
 _MAX_JSON = 4 * 1024 * 1024
 
@@ -109,8 +108,7 @@ def _number(name):
 
 
 def _source_id(scope, relative, number):
-    raw = json.dumps([scope, relative, number], ensure_ascii=False, sort_keys=True,
-                     separators=(",", ":")).encode("utf-8")
+    raw = record_io.json_bytes([scope, relative, number])
     return hashlib.sha256(raw).hexdigest()
 
 
@@ -140,11 +138,8 @@ def verify_closed(data, folder, name, require_source=True):
             or not _same_scope(record.get("scope"), scope) or record.get("relative") != relative
             or type(record.get("number")) is not int or record["number"] != number or record.get("file") != name
             or record.get("source_id") != _source_id(scope, relative, number)
-            or type(record.get("size")) is not int or record["size"] < 0
-            or type(record.get("mtime_ns")) is not int or record["mtime_ns"] < 0
-            or type(record.get("dev")) is not int or record["dev"] < 0
-            or type(record.get("ino")) is not int or record["ino"] <= 0
-            or not isinstance(record.get("sha256"), str) or not _HEX.fullmatch(record["sha256"])
+            or any(type(record.get(key)) is not int or record[key] < 0 for key in ("size", "mtime_ns", "dev", "ino"))
+            or not record["ino"] or not record_io.valid_hex(record.get("sha256"))
             or record.get("time_source") != "writer_wall_clock"
             or not isinstance(record.get("details"), dict)):
         raise SegmentError("invalid_closure")

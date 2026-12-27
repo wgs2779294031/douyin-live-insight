@@ -1,12 +1,8 @@
 # -*- coding: utf-8 -*-
-"""看板 Web 化的鉴权层：用户库 + HMAC 无状态 token + Cookie + 登录限流。
+"""看板鉴权。用户库保留 PBKDF2 密码摘要和跨重启签名密钥。
 
-设计取舍（见《看板Web化_实施方案》）：
-- 不引 JWT 库：stdlib `hmac` + `base64` 足够，少一个依赖。
-- 无状态签名 token：board 进程重启不掉线（签名密钥落 data/board_users.json）。
-- 密码只存 pbkdf2 哈希；首次启动生成随机密码写 data/board_initial_password.txt。
-- **绝不做「源 IP=127.0.0.1 免登录」**：frp 的入站在本机看来全部来自
-  127.0.0.1，任何本地豁免等于全公网豁免。
+首次初始化写入 board_initial_password.txt。反向代理的请求也可能来自回环地址，
+所有来源都需要登录，失败计数按 IP 限流。
 
 CLI：
     python scripts/board_auth.py init                     # 初始化/查看用户
@@ -73,13 +69,16 @@ def _b64d(text: str) -> bytes:
     return base64.urlsafe_b64decode(text + pad)
 
 
+def _signature(payload: str, secret: str) -> str:
+    return hmac.new(secret.encode("utf-8"), payload.encode("utf-8"),
+                    hashlib.sha256).hexdigest()[:32]
+
+
 def make_token(user: str, secret: str, ttl: int = TOKEN_TTL,
                now: float | None = None) -> str:
     exp = int((now if now is not None else time.time()) + ttl)
     payload = "%s|%d" % (user, exp)
-    sig = hmac.new(secret.encode("utf-8"), payload.encode("utf-8"),
-                   hashlib.sha256).hexdigest()[:32]
-    return _b64e(("%s|%s" % (payload, sig)).encode("utf-8"))
+    return _b64e(("%s|%s" % (payload, _signature(payload, secret))).encode("utf-8"))
 
 
 def verify_token(token: str, secret: str, now: float | None = None) -> str | None:
@@ -90,9 +89,7 @@ def verify_token(token: str, secret: str, now: float | None = None) -> str | Non
         raw = _b64d(token).decode("utf-8")
         user, exp_s, sig = raw.rsplit("|", 2)
         payload = "%s|%s" % (user, exp_s)
-        want = hmac.new(secret.encode("utf-8"), payload.encode("utf-8"),
-                        hashlib.sha256).hexdigest()[:32]
-        if not hmac.compare_digest(sig, want):
+        if not hmac.compare_digest(sig, _signature(payload, secret)):
             return None
         if int(exp_s) < int(now if now is not None else time.time()):
             return None
@@ -118,7 +115,7 @@ def cookie_header(token: str, max_age: int = TOKEN_TTL) -> str:
 
 
 def clear_cookie_header() -> str:
-    return "%s=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0" % COOKIE_NAME
+    return cookie_header("", max_age=0)
 
 
 # ---------------- 用户库 ----------------
@@ -149,11 +146,7 @@ def load_db(path: str = DEFAULT_USERS_PATH) -> dict | None:
 
 def ensure_db(path: str = DEFAULT_USERS_PATH, user: str = "admin",
               password: str | None = None) -> tuple[dict, str | None]:
-    """保证用户库存在。返回 (db, 新生成的明文密码或 None)。
-
-    首次创建时把明文密码写到同目录 board_initial_password.txt（只写一次，
-    提醒老大登录后改掉）；后续调用不会再生成。
-    """
+    """返回用户库及仅在初始化时生成的明文密码。强制既有状态时禁止重建。"""
     db = load_db(path)
     if db:
         return db, None
@@ -183,10 +176,7 @@ def ensure_db(path: str = DEFAULT_USERS_PATH, user: str = "admin",
 
 
 def find_user(db: dict, name: str) -> dict | None:
-    for u in db.get("users") or []:
-        if u.get("name") == name:
-            return u
-    return None
+    return next((u for u in db.get("users") or [] if u.get("name") == name), None)
 
 
 def check_login(db: dict, name: str, password: str) -> bool:
@@ -198,26 +188,29 @@ def check_login(db: dict, name: str, password: str) -> bool:
     return verify_password(password, u.get("salt", ""), u.get("hash", ""))
 
 
-def add_user(path: str, name: str, password: str, role: str = "member") -> dict:
+def _change_credentials(path, name, password, *, create=False, role=None):
     db, _ = ensure_db(path)
-    if find_user(db, name):
+    user = find_user(db, name)
+    if create and user:
         raise ValueError("用户已存在：%s" % name)
-    salt, h = hash_password(password)
-    db["users"].append({"name": name, "salt": salt, "hash": h, "role": role,
-                        "created_at": int(time.time())})
+    if not create and not user:
+        raise ValueError("用户不存在：%s" % name)
+    salt, digest = hash_password(password)
+    if create:
+        db["users"].append({"name": name, "salt": salt, "hash": digest,
+                            "role": role, "created_at": int(time.time())})
+    else:
+        user["salt"], user["hash"] = salt, digest
     _write_db(path, db)
     return db
+
+
+def add_user(path: str, name: str, password: str, role: str = "member") -> dict:
+    return _change_credentials(path, name, password, create=True, role=role)
 
 
 def set_password(path: str, name: str, password: str) -> dict:
-    db, _ = ensure_db(path)
-    u = find_user(db, name)
-    if not u:
-        raise ValueError("用户不存在：%s" % name)
-    salt, h = hash_password(password)
-    u["salt"], u["hash"] = salt, h
-    _write_db(path, db)
-    return db
+    return _change_credentials(path, name, password)
 
 
 def remove_user(path: str, name: str) -> dict:

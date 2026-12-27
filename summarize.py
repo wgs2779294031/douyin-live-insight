@@ -1,16 +1,7 @@
 # -*- coding: utf-8 -*-
-"""
-长期观众画像汇总脚本
-扫描 data/ 下全部历史 JSONL（弹幕/画像/冷场台词/LLM指标），生成多 Sheet Excel：
-  1. 场次总览    - 按天 x 平台聚合：弹幕量 / 画像量 / 台词量 / 调用量 / token / 费用估算
-  2. 长期观众画像 - 跨天按 user 聚合：累计发言 / 活跃天数 / 高频词 / 首末活跃
-  3. 画像时间线  - portrait 全量明细
-  4. 情感趋势    - 按天 x 房间聚合 sentiment 均值
-  5. 冷场台词    - coldline 全量明细
-  6. LLM 调用    - metrics 全量明细
+"""扫描 data/ 历史日志，生成场次、观众、画像时间线、情感趋势、冷场台词和模型调用六张表。
 
 用法: python summarize.py [--out 输出xlsx路径]
-说明: 每次采集结束后重跑一次即可自动累积更新。
 """
 import os
 import re
@@ -19,6 +10,7 @@ import collections
 
 import pandas as pd
 import report_utils
+from report_utils import WORD_RE as _WORD, mask_uid
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 DATA = os.path.join(BASE, "data")
@@ -31,12 +23,8 @@ PRICE_OUT = 15.0
 STOPWORDS = set("的了是在我有你就他她它们和也不都一个这那好吗吧啊哦嗯呀呢么什么怎么为什么这样那样现在今天明天大家我们你们他们真的觉得感觉可以知道看看看到喜欢主播直播间家人朋友有没有来了来了已经还是就是不是没有自己这个那个什么然后因为所以如果虽然但是其实应该可能大概觉得感觉一直真的非常特别多少分".strip())
 
 
-def mask_uid(uid: str) -> str:
-    """用户 ID 脱敏：取 sha256 前 12 位（稳定不可逆，跨天一致）。
-
-    聚合层仍用原始 uid 在内存中完成，仅输出层调用本函数。
-    """
-    return report_utils.mask_uid(uid)
+# 零宽匹配兼容单个文件名含多个日期。老格式没有日期时，仍用完整文件名作为索引。
+_DAYS = re.compile(r"(?=(\d{4}-\d{2}-\d{2}))")
 
 
 def load_jsonl(path):
@@ -49,9 +37,6 @@ def ts2str(ts):
 
 def ts2date(ts):
     return report_utils.format_timestamp(ts, "%Y-%m-%d", "")
-
-
-_WORD = re.compile(r"[\u4e00-\u9fa5]{2,}|[A-Za-z0-9]{2,}")
 
 
 def _words(text):
@@ -76,7 +61,7 @@ def _sessions():
     })
     for fp in sorted(glob_("danmu_*.jsonl")):
         name = os.path.basename(fp)
-        day = re.search(r"\d{4}-\d{2}-\d{2}", name)
+        day = _DAYS.search(name)
         plat = "抖音" if "douyin" in name else ("B站" if "web" in name else "其他")
         events = messages = 0
         for r in report_utils.iter_jsonl(fp, skip_errors=Exception):
@@ -98,7 +83,7 @@ def _sessions():
             if ts:
                 u["first"] = min(u["first"] or ts, ts)
                 u["last"] = max(u["last"] or ts, ts)
-        sessions.append((day.group(0) if day else name, plat, name, events, messages))
+        sessions.append((day.group(1) if day else name, plat, name, events, messages))
     return sessions, user_map
 
 
@@ -128,18 +113,20 @@ def _audience(user_map):
 
 def _details(prefix, daily):
     """明细和总览共用一次读取。保留原来的文件名日期匹配，不按记录时间重分组。"""
+    legacy = [day for day in daily if not _DAYS.match(day)]
     for path in sorted(glob_(prefix + "_*.jsonl")):
         counts = collections.Counter()
         for row in report_utils.iter_jsonl(path, skip_errors=Exception):
             counts[prefix] += 1
             yield row, counts
         name = os.path.basename(path)
-        for day, totals in daily.items():
-            if day in name:
-                totals.update(counts)
+        matches = set(_DAYS.findall(name))
+        matches.update(day for day in legacy if day in name)
+        for day in matches:
+            if day in daily:
+                daily[day].update(counts)
 
 
-# ---------- 3. 画像时间线 ----------
 def _timeline(daily):
     for r, _ in _details("portrait", daily):
         p = r.get("portrait", r)
@@ -191,32 +178,24 @@ def main():
     args = ap.parse_args()
 
     sessions, users = _sessions()
-    audience = pd.DataFrame(_audience(users), columns=[
-        "用户ID(脱敏)", "最新昵称", "累计发言", "累计事件", "活跃天数",
-        "首次出现", "最后出现", "日均发言", "高频词Top5"
-    ]).sort_values("累计发言", ascending=False)
-    del users  # 其余明细不需要保留每位观众的词频和活跃日期。
+    def frame(rows, header, order=None, *, ascending=True):
+        table = pd.DataFrame(rows, columns=header.split())
+        return table if order is None else table.sort_values(order, ascending=ascending)
 
+    audience = frame(_audience(users), "用户ID(脱敏) 最新昵称 累计发言 累计事件 活跃天数 首次出现 最后出现 日均发言 高频词Top5",
+                     "累计发言", ascending=False)
+    del users  # 明细不需要保留每位观众的词频和活跃日期。
     daily = {row[0]: collections.Counter() for row in sessions}
-    timeline = pd.DataFrame(_timeline(daily), columns=[
-        "时间", "房间ID", "兴趣话题", "消费意向", "情感-积极", "情感-中性", "情感-消极", "建议条数", "高活跃层人数"
-    ]).sort_values("时间")
-    cold = pd.DataFrame(_coldlines(daily), columns=[
-        "时间", "事件", "房间ID", "台词条数", "台词内容"
-    ]).sort_values("时间")
-    calls = pd.DataFrame(_calls(daily), columns=[
-        "时间", "provider", "model", "延迟ms", "成功", "prompt_tokens", "completion_tokens", "probe探测", "错误"
-    ]).sort_values("时间")
+    # 明细读取时同步累计费用和次数，所以总览最后计算、写在第一张表。
+    timeline = frame(_timeline(daily), "时间 房间ID 兴趣话题 消费意向 情感-积极 情感-中性 情感-消极 建议条数 高活跃层人数", "时间")
+    cold = frame(_coldlines(daily), "时间 事件 房间ID 台词条数 台词内容", "时间")
+    calls = frame(_calls(daily), "时间 provider model 延迟ms 成功 prompt_tokens completion_tokens probe探测 错误", "时间")
     sheets = {
-        "场次总览": pd.DataFrame(_overview(sessions, daily), columns=[
-            "日期", "平台", "文件", "弹幕事件", "发言(danmaku)", "画像数", "冷场台词批次数",
-            "LLM调用数", "prompt_tokens", "completion_tokens", "总tokens", "费用估算(元)"
-        ]),
+        "场次总览": frame(_overview(sessions, daily), "日期 平台 文件 弹幕事件 发言(danmaku) 画像数 冷场台词批次数 "
+                      "LLM调用数 prompt_tokens completion_tokens 总tokens 费用估算(元)"),
         "长期观众画像": audience,
         "画像时间线": timeline,
-        "情感趋势": pd.DataFrame(_trend(timeline), columns=[
-            "日期", "房间ID", "画像数", "积极均值", "中性均值", "消极均值"
-        ]),
+        "情感趋势": frame(_trend(timeline), "日期 房间ID 画像数 积极均值 中性均值 消极均值"),
         "冷场台词": cold,
         "LLM调用": calls,
     }

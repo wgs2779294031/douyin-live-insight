@@ -22,6 +22,11 @@ def copy_verified(source, target, row):
         bundle.check_file(target, row, deep=True)
 
 
+def write_cache_metadata(cache, raw, owner):
+    bundle.write_new(cache/'bundle.manifest.json', raw)
+    bundle.write_new(cache/'cache-owner.json', bundle.encode(bundle.cache_owner(owner)))
+
+
 def _intent_write(path, value):
     # Only this invocation's already-owned intention is replaced. Temp is new.
     temporary = path.with_name(path.name + '.' + uuid.uuid4().hex + '.tmp')
@@ -31,7 +36,7 @@ def _intent_write(path, value):
 
 
 def _context(layout):
-    paths = {name:str(layout[name]) for name in ('root','config','data','roster','dist','python','profile')}
+    paths = {name:str(layout[name]) for name in bundle.CONTEXT_PATHS}
     identity = {name:os.path.normcase(paths[name]) for name in ('root','data','config')}
     instance = hashlib.sha256(json.dumps(identity, sort_keys=True, separators=(',', ':'), ensure_ascii=True).encode('ascii')).hexdigest()
     return dict(paths, schema=1, instance_id=instance, port=layout['port'], cdp_port=layout['cdp_port'])
@@ -43,12 +48,10 @@ def _native_path_preflight(target, cache, checked, browser):
     Only paths read/mapped by that entry are included. Deep product resources
     (for example vendored Node modules) are not subjected to this entry limit.
     """
-    fixed = ('owner.json','installed.manifest.json','installation.json',
-        'entry','entry/CustomerLauncher.exe','entry/CustomerLauncherW.exe',
-        '.gate','.gate/admission.lock','.gate/code.lease','.gate/maintenance.json','.gate/spawn-ledger.json',
-        'app','app/scripts/local_app.py','app/scripts/local_mcp.py','app/scripts/local_doctor.py',
-        'runtime/python/python.exe','runtime/python/pythonw.exe','runtime/node/node.exe','runtime/ffmpeg/ffmpeg.exe',
-        'assets/models/faster-whisper-small','state','state/cache','state/config.json','state/anchors.json',
+    fixed = ('owner.json','installed.manifest.json','installation.json', *bundle.INSTALL_PATHS.values(),
+        'entry', *bundle.REQUIRED_COMPONENTS['entry'], '.gate', *('.gate/'+name for name in bundle.GATE_FILES),
+        'app/scripts/local_app.py','app/scripts/local_mcp.py','app/scripts/local_doctor.py',
+        'runtime/python/pythonw.exe','state/config.json','state/anchors.json',
         'state/data','state/data/.local_app/context.json','state/data/.local_app/browser-profile','app/web/dist')
     paths = [target, cache, cache/'cache-owner.json', cache/'bundle.manifest.json']
     paths.extend(target/name for name in fixed)
@@ -62,8 +65,8 @@ def _native_path_preflight(target, cache, checked, browser):
 def _seed(stage, target, descriptor, owner):
     layout = bundle.descriptor_layout(target, descriptor, owner)
     config = bundle.read_json(stage/'app/config.example.json', 1024*1024)
-    bundle.require(isinstance(config, dict) and isinstance(config.get('llm'), dict)
-        and isinstance(config.get('feishu'), dict) and isinstance(config.get('anchor'), dict), 'install_seed_invalid')
+    bundle.require(isinstance(config, dict) and all(isinstance(config.get(key), dict)
+        for key in ('llm','feishu','anchor')), 'install_seed_invalid')
     # The only seed is the shipped public example, never seller/customer state.
     config.update(rooms=[], cookie='', web_rid='')
     config['llm']['enabled'] = False
@@ -109,7 +112,7 @@ def install(bundle_dir, target, manifest_sha256, *, port=8765, cdp_port=29222, b
     install_id = str(uuid.uuid4())
     parent = target.parent
     stage = parent/f'.{target.name}.install-{install_id}'
-    cache = parent/f'.{target.name}.manager-{install_id}'
+    cache, _ = bundle.cache_paths(target, install_id)
     saved_empty = parent/f'.{target.name}.empty-{install_id}'
     lock_path = parent/f'.{target.name}.install.lock'
     intent_path = parent/f'.{target.name}.install-intent.json'
@@ -134,8 +137,7 @@ def install(bundle_dir, target, manifest_sha256, *, port=8765, cdp_port=29222, b
                 bundle.write_new(intent_path, bundle.encode(intent))
                 checked = bundle.verify_bundle(source, manifest_sha256, deep=False)
                 manifest, files, dirs = checked['manifest'], checked['files'], checked['directories']
-                bundle.require(type(port) is int and type(cdp_port) is int and 1 <= port <= 65535
-                    and 1 <= cdp_port <= 65535 and port != cdp_port, 'install_settings_invalid')
+                bundle.require(bundle.valid_ports(port, cdp_port), 'install_settings_invalid')
                 if browser is not None:
                     browser = bundle.absolute(browser)
                     bundle.no_link(browser)
@@ -161,9 +163,7 @@ def install(bundle_dir, target, manifest_sha256, *, port=8765, cdp_port=29222, b
                         'target':str(target),'target_identity':identity,'version':manifest['version'],'channel':manifest['channel'],
                         'bundle_manifest_sha256':checked['sha256'],'manager_cache':str(cache),
                         'manager_manifest_sha256':checked['sha256']}
-                    product_dirs = {name.removeprefix('payload/') for name in dirs if name.startswith('payload/')}
-                    product_dirs.update(name for name in dirs if name == 'entry' or name.startswith('entry/'))
-                    bundle.make_directories(stage, product_dirs)
+                    bundle.make_directories(stage, bundle.installed_directories(dirs))
                     bundle.make_directories(cache, bundle.manager_directories(dirs))
                     for name, row in sorted(files.items()):
                         if row['component'] not in {'manager', 'product', 'entry', 'guide'}:
@@ -179,8 +179,7 @@ def install(bundle_dir, target, manifest_sha256, *, port=8765, cdp_port=29222, b
                     bundle.descriptor_layout(target, descriptor, owner)
                     bundle.write_new(stage/'installation.json', bundle.encode(descriptor))
                     bundle.write_new(stage/'installed.manifest.json', checked['raw'])
-                    bundle.write_new(cache/'bundle.manifest.json', checked['raw'])
-                    bundle.write_new(cache/'cache-owner.json', bundle.encode(bundle.cache_owner(owner)))
+                    write_cache_metadata(cache, checked['raw'], owner)
                     _seed(stage, target, descriptor, owner)
                     intent['phase'] = 'ready'
                     _intent_write(intent_path, intent)

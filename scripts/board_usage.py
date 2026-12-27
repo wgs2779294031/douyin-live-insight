@@ -6,8 +6,8 @@ Historical usage without attempt evidence remains explicitly incomplete.
 """
 from __future__ import annotations
 
-from datetime import date as Date, datetime
-from decimal import Decimal, InvalidOperation, localcontext
+from datetime import datetime
+from decimal import Decimal, localcontext
 import json
 import hashlib
 from pathlib import Path
@@ -18,9 +18,17 @@ _PROJECT_ROOT = str(Path(__file__).resolve().parents[1])
 if _PROJECT_ROOT not in sys.path:
     sys.path.insert(0, _PROJECT_ROOT)
 
+from llm_client import TOKEN_FIELDS, _token_count as _tokens
+from scripts.backfill_tasks import _TASK as _TASK_ID, read_manifest, valid_day
+
+# All SDK groupings count the same token components. Include explicit zeroes.
+_ATTEMPT_COUNTS = {"sdk_attempts": 0, **{"known_" + key: 0 for key in TOKEN_FIELDS}}
+_COVERAGE_COUNTS = ("known_usage_records", "unknown_usage_records", "legacy_records", "invalid_records",
+                    "conflicting_records", "unattributed_records", "undated_records", "uncovered_dispatches",
+                    "unknown_price_components")
 _METRIC_FILE = re.compile(r"^llm_metrics_(\d{4}-\d{2}-\d{2})\.jsonl$")
 _METRIC_ID = re.compile(r"[0-9a-f]{32}")
-_TASK_ID = re.compile(r"^bf_([0-9a-f]{64})_[0-9a-f]{32}$")
+_INCOMPLETE_FILE = object()
 
 
 class UsageError(ValueError):
@@ -30,20 +38,13 @@ class UsageError(ValueError):
 def _day(value):
     if value is None or value == "":
         return None
-    try:
-        if not isinstance(value, str) or Date.fromisoformat(value).isoformat() != value:
-            raise ValueError
-    except (ValueError, TypeError):
-        raise UsageError("日期筛选无效。") from None
+    if not valid_day(value):
+        raise UsageError("日期筛选无效。")
     return value
 
 
 def _text(value):
     return value if isinstance(value, str) and len(value) <= 256 and not any(ord(c) < 32 for c in value) else ""
-
-
-def _tokens(value):
-    return value if type(value) is int and value >= 0 else None
 
 
 def _call_day(value):
@@ -55,22 +56,30 @@ def _call_day(value):
         return None
 
 
-def _decimal(value):
-    try:
-        result = Decimal(str(value))
-        return result if result.is_finite() and result >= 0 else None
-    except (ValueError, InvalidOperation):
-        return None
-
-
-def _estimate(item):
+def _price_attempt(prices, record, attempt):
+    """Accumulate an attempt's known price, returning its missing component count."""
     # The sole price implementation belongs to llm_pricing. No config fallback.
     try:
         from llm_pricing import estimate_known_usage
-        result = estimate_known_usage(item)
+        estimate = estimate_known_usage(dict(attempt, provider=record.get("provider"), model=record.get("model")))
+        if not isinstance(estimate, dict) or estimate.get("amount") is None:
+            return 2
+        currency = estimate["currency"]
+        amount = Decimal(str(estimate["amount"]))
+        if not amount.is_finite() or amount < 0 or not re.fullmatch(r"[A-Z]{3,8}", currency):
+            return 2
     except Exception:
-        return None
-    return result if isinstance(result, dict) else None
+        return 2
+    priced = sum(estimate.get(key) is True for key in ("input_priced", "output_priced"))
+    group = _add_price(prices, currency, amount)
+    group["priced_components"] += priced
+    group["unknown_price_components"] += 2 - priced
+    if version := _text(estimate.get("version")):
+        group["price_versions"].add(version)
+        group["price_snapshots"][version] = {"version": version,
+            "source": "user_entered" if estimate.get("source") == "user_entered" else "unknown",
+            "saved_at": _text(estimate.get("saved_at")) or None}
+    return 2 - priced
 
 
 def _diagnostic(record):
@@ -83,9 +92,8 @@ def _diagnostic(record):
 
 def _filters(call_date, tag, task_id, purpose, data_date):
     call_date, data_date = _day(call_date), _day(data_date)
-    for value in (tag, purpose):
-        if value is not None and not _text(value):
-            raise UsageError("用量筛选无效。")
+    if any(value is not None and not _text(value) for value in (tag, purpose)):
+        raise UsageError("用量筛选无效。")
     if task_id is not None and (not isinstance(task_id, str) or not _TASK_ID.fullmatch(task_id)):
         raise UsageError("任务标识无效。")
     return {"kind": "task" if task_id else "room" if tag else "global",
@@ -96,21 +104,21 @@ def _filters(call_date, tag, task_id, purpose, data_date):
 
 def _attempts(record):
     values = record.get("sdk_attempt_usage")
-    valid = (type(record.get("metrics_version")) is int and record["metrics_version"] == 2 and isinstance(values, list)
+    valid = (_tokens(record.get("metrics_version")) == 2 and isinstance(values, list)
              and isinstance(record.get("metric_id"), str)
              and _METRIC_ID.fullmatch(record["metric_id"]) is not None
              and len(values) <= 3 and all(isinstance(item, dict) for item in values)
-             and type(record.get("sdk_attempts")) is int
-             and record["sdk_attempts"] == len(values)
-             and type(record.get("sent")) is bool
-             and record["sent"] == bool(values))
+             and _tokens(record.get("sdk_attempts")) == len(values)
+             and record.get("sent") is bool(values))
     return values if valid else None
 
 
-def _conflicting_metric_ids(records):
+def _conflicting_metric_ids(records, *, select=None):
     """Exact duplicate payloads dedupe; conflicting identities are untrusted."""
     signatures, conflicts = {}, set()
     for record in records:
+        if select is not None:
+            select(record)
         if not isinstance(record, dict):
             continue
         metric_id = record.get("metric_id")
@@ -128,16 +136,15 @@ def _conflicting_metric_ids(records):
     return conflicts
 
 
-def _add_tokens(record, *groups):
+def _add_tokens(record, totals, provider, date=None):
     """Only count known components, including an explicitly reported zero."""
-    known = 0
-    for key in ("prompt_tokens", "completion_tokens"):
-        value = _tokens(record.get(key))
-        if value is not None:
-            known += 1
-            for group in groups:
-                group["known_" + key] += value
-    return known
+    known = {"known_" + key: value for key in TOKEN_FIELDS if (value := _tokens(record.get(key))) is not None}
+    groups = (totals, provider) if date is None else (totals, provider, date)
+    for group in groups:
+        group["sdk_attempts"] += date is not None
+        for key, value in known.items():
+            group[key] += value
+    return len(known)
 
 
 def _add_price(prices, currency, amount, initial=None):
@@ -165,7 +172,8 @@ def _finish_usage(result, prices, *, partial):
     result.update(estimates=estimates, calls=totals["metric_records"],
                   prompt_tokens=totals["known_prompt_tokens"],
                   completion_tokens=totals["known_completion_tokens"],
-                  total_tokens=totals["known_total_tokens"], cost_cny=None)
+                  total_tokens=totals["known_total_tokens"], cost_cny=None,
+                  note="仅汇总已记录指标；模型记录数不等于画像点或HTTP尝试数，缺失记录与usage不代表免费。")
     if len(estimates) == 1 and estimates[0]["currency"] == "CNY" and not estimates[0]["partial"]:
         result["cost_cny"] = float(estimates[0]["amount"])
     return result
@@ -184,152 +192,131 @@ def aggregate_records(records, *, call_date=None, tag=None, task_id=None, purpos
                       data_date=data_date)
 
 
-def _aggregate(records, scope, include_probes, invalid_records, source_complete, data_dir=None,
-               *, data_date):
-    if type(include_probes) is not bool:
-        raise UsageError("用量筛选无效。")
-    scope["include_probes"] = include_probes
+def _select_usage(records, scope, data_date, coverage, diagnostics):
+    """Scan every identity once. Keep only the requested rows and task-wide evidence."""
     call_date = scope["call_date"]
-    if data_dir is None:  # read_usage already owns its list; snapshot caller-supplied iterables.
-        records = list(records)
-    conflicting_ids = _conflicting_metric_ids(records)
-    totals = {"metric_records": 0, "business_records": 0, "probe_records": 0,
-              "test_records": 0, "not_sent_records": 0, "failed_records": 0,
-              "successful_records": 0, "latency_ms_total": 0, "latency_records": 0,
-              "sdk_attempts": 0, "known_prompt_tokens": 0, "known_completion_tokens": 0,
-              "known_total_tokens": 0}
-    coverage = {"status": "no_records", "known_usage_records": 0,
-                "unknown_usage_records": 0, "legacy_records": 0,
-                "invalid_records": max(0, invalid_records), "conflicting_records": 0,
-                "unattributed_records": 0,
-                "undated_records": 0, "uncovered_dispatches": 0, "pending_task": False,
-                "source_complete": source_complete is True}
-    diagnostics = {"probe_records": 0, "test_records": 0, "excluded": not include_probes,
-                   "connection_tests_included": False, "connection_tests_status": "not_recorded",
-                   "daily_report_included": False, "daily_report_status": "report_local_only"}
-    prices, dates, providers = {}, {}, {}
-    unknown_price_components = 0
-    known_components = 0
-    seen_ids = set()
     ownership = {key: scope[key] for key in ("room_tag", "task_id", "purpose")
                  if scope[key] is not None}
     # An explicit empty date still requires material ownership, even though scope displays None.
     if data_date is not None:
         ownership["data_date"] = data_date
 
-    for record in records:
+    selected, task_rows = {}, []
+
+    def select(record):
+        if record is _INCOMPLETE_FILE:
+            coverage["source_complete"] = False
+            return
         if not isinstance(record, dict):
             coverage["invalid_records"] += 1
-            continue
+            return
+        if scope["task_id"] and record.get("task_id") == scope["task_id"]:
+            task_rows.append(record)
         if any(record.get(key) and record[key] != expected for key, expected in ownership.items()):
-            continue
+            return
         attempts = _attempts(record)
-        legacy = attempts is None
-        no_send = attempts == []
-        dated = [(_call_day(item.get("ts")), item) for item in attempts or ()]
-        days = [day for day, _ in dated] if dated else [_call_day(record.get("ts"))]
-        coverage["undated_records"] += None in days
-        if call_date and call_date not in days:
-            continue
+        # Legacy and unsent rows use the record timestamp for filtering only.
+        dated = [(_call_day(item.get("ts")), item) for item in attempts or (record,)]
+        coverage["undated_records"] += any(day is None for day, _ in dated)
+        if call_date:
+            dated = [(day, item) for day, item in dated if day == call_date]
+        if not dated:
+            return
         # Missing ownership is a coverage gap, never a reason to use global totals.
         missing = any(not record.get(key) for key in ownership)
         diagnostic = _diagnostic(record)
-        if diagnostic and not include_probes:
+        if diagnostic and diagnostics["excluded"]:
             if not missing:
                 diagnostics[diagnostic + "_records"] += 1
-            continue
+            return
         if missing:
             coverage["unattributed_records"] += 1
-            continue
-        metric_id = record.get("metric_id")
-        if isinstance(metric_id, str) and 8 <= len(metric_id) <= 128:
-            if metric_id in seen_ids:
-                continue
-            seen_ids.add(metric_id)
-            # Count each conflicting logical identity once and exclude every
-            # variant, so record order cannot choose the known/unknown winner.
-            if metric_id in conflicting_ids:
-                coverage["invalid_records"] += 1
-                coverage["conflicting_records"] += 1
-                continue
+            return
+        # Integer slots never collide with a real (string) identity. Legacy
+        # rows lacking a usable ID must each count, even for identical payloads.
+        key = record.get("metric_id")
+        if not isinstance(key, str) or not 8 <= len(key) <= 128:
+            key = len(selected)
+        # None means a legacy record. An empty list proves no SDK send.
+        selected.setdefault(key, (record, dated if attempts else attempts, diagnostic))
+
+    conflicting_ids = _conflicting_metric_ids(records, select=select)
+    for key in conflicting_ids:
+        if selected.pop(key, None) is not None:
+            coverage["invalid_records"] += 1
+            coverage["conflicting_records"] += 1
+    return selected.values(), task_rows, conflicting_ids
+
+
+def _aggregate(records, scope, include_probes, invalid_records, source_complete, data_dir=None,
+               *, data_date):
+    if type(include_probes) is not bool:
+        raise UsageError("用量筛选无效。")
+    scope["include_probes"] = include_probes
+    totals = {"metric_records": 0, "business_records": 0, "probe_records": 0, "test_records": 0,
+              "not_sent_records": 0, "failed_records": 0, "successful_records": 0,
+              "latency_ms_total": 0, "latency_records": 0, **_ATTEMPT_COUNTS, "known_total_tokens": 0}
+    # Preserve the original JSON field order for report exports, including empty reports.
+    coverage = {"status": "no_records", **dict.fromkeys(_COVERAGE_COUNTS[:-1], 0),
+                "pending_task": False, "source_complete": source_complete, "unknown_price_components": 0}
+    coverage["invalid_records"] = max(0, invalid_records)
+    diagnostics = {"probe_records": 0, "test_records": 0, "excluded": not include_probes,
+                   "connection_tests_included": False, "connection_tests_status": "not_recorded",
+                   "daily_report_included": False, "daily_report_status": "report_local_only"}
+    prices, dates, providers = {}, {}, {}
+    known_components = 0
+    selected, task_rows, conflicting_ids = _select_usage(records, scope, data_date, coverage, diagnostics)
+    source_complete = coverage["source_complete"]
+    coverage["source_complete"] = source_complete is True
+    for record, attempts, diagnostic in selected:
+        category = (diagnostic or "business") + "_records"
         if diagnostic:
-            diagnostics[diagnostic + "_records"] += 1
+            diagnostics[category] += 1
         totals["metric_records"] += 1
-        totals[(diagnostic + "_records") if diagnostic else "business_records"] += 1
+        totals[category] += 1
         totals["failed_records"] += record.get("success") is False
         totals["successful_records"] += record.get("success") is True
         latency = _tokens(record.get("latency_ms"))
         if latency is not None:
             totals["latency_ms_total"] += latency
             totals["latency_records"] += 1
-        pkey = (_text(record.get("provider")) or "unknown", _text(record.get("model")) or "unknown")
-        provider = providers.setdefault(pkey, {"provider": pkey[0], "model": pkey[1],
-            "metric_records": 0, "sdk_attempts": 0, "known_prompt_tokens": 0,
-            "known_completion_tokens": 0})
+        pkey = tuple(_text(record.get(key)) or "unknown" for key in ("provider", "model"))
+        provider = providers.get(pkey)
+        if provider is None:
+            provider = providers[pkey] = dict(provider=pkey[0], model=pkey[1], metric_records=0, **_ATTEMPT_COUNTS)
         provider["metric_records"] += 1
-        if no_send:
-            totals["not_sent_records"] += 1
-            coverage["known_usage_records"] += 1
-            continue
-        if legacy:
+        # Legacy totals are useful, but never proof of a send or price.
+        fully_known = attempts is not None
+        if attempts is None:
             coverage["legacy_records"] += 1
-            coverage["unknown_usage_records"] += 1
-            # Old integers are reported partial usage, not proof of complete billing.
+            coverage["unknown_price_components"] += 2
             known_components += _add_tokens(record, totals, provider)
-            # Even an old price-shaped field is not a versioned send snapshot.
-            unknown_price_components += 2
-            continue
-        fully_known = True
-        for day, attempt in dated:
-            if call_date and call_date != day:
-                continue
-            day_total = dates.setdefault(day or "unknown", {"call_date": day,
-                "sdk_attempts": 0, "known_prompt_tokens": 0, "known_completion_tokens": 0})
-            groups = totals, provider, day_total
-            for group in groups:
-                group["sdk_attempts"] += 1
-            known = _add_tokens(attempt, *groups)
-            known_components += known
-            if day is None or known < 2:
-                fully_known = False
-            estimate = _estimate(dict(attempt, provider=record.get("provider"), model=record.get("model")))
-            currency = estimate.get("currency") if estimate else None
-            amount = _decimal(estimate.get("amount")) if estimate else None
-            if amount is None or not isinstance(currency, str) or not re.fullmatch(r"[A-Z]{3,8}", currency):
-                unknown_price_components += 2
-                continue
-            group = _add_price(prices, currency, amount)
-            priced = sum(estimate.get(key) is True for key in ("input_priced", "output_priced"))
-            group["priced_components"] += priced
-            group["unknown_price_components"] += 2 - priced
-            unknown_price_components += 2 - priced
-            version = _text(estimate.get("version"))
-            if version:
-                group["price_versions"].add(version)
-                group["price_snapshots"][version] = {"version": version,
-                    "source": "user_entered" if estimate.get("source") == "user_entered" else "unknown",
-                    "saved_at": _text(estimate.get("saved_at")) or None}
+        elif not attempts:
+            totals["not_sent_records"] += 1
+        else:
+            for day, attempt in attempts:
+                bucket = day or "unknown"
+                if bucket not in dates:
+                    dates[bucket] = dict(call_date=day, **_ATTEMPT_COUNTS)
+                known = _add_tokens(attempt, totals, provider, dates[bucket])
+                known_components += known
+                fully_known &= day is not None and known == 2
+                coverage["unknown_price_components"] += _price_attempt(prices, record, attempt)
         coverage["known_usage_records" if fully_known else "unknown_usage_records"] += 1
 
-    gaps = (coverage["unknown_usage_records"] + coverage["invalid_records"]
-            + coverage["unattributed_records"] + coverage["undated_records"])
-    if totals["metric_records"]:
-        coverage["status"] = ("complete" if not gaps and source_complete else
-                              "partial" if known_components else "unknown")
-    elif gaps or not source_complete:
-        coverage["status"] = "unknown"
-    coverage["unknown_price_components"] = unknown_price_components
-    coverage["price_complete"] = bool(totals["metric_records"] and not unknown_price_components and not gaps and source_complete)
+    if not source_complete or any(coverage[key] for key in (
+            "unknown_usage_records", "invalid_records", "unattributed_records", "undated_records")):
+        coverage["status"] = "partial" if known_components else "unknown"
+    elif totals["metric_records"]:
+        coverage["status"] = "complete"
+    coverage["price_complete"] = coverage["status"] == "complete" and not coverage["unknown_price_components"]
     totals["known_total_tokens"] = totals["known_prompt_tokens"] + totals["known_completion_tokens"]
     result = {"scope": scope, "totals": totals, "coverage": coverage, "estimates": [],
               "diagnostics": diagnostics, "by_call_date": [dates[key] for key in sorted(dates)],
-              "by_provider": list(providers.values()),
-              "calls": 0, "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "cost_cny": None,
-              "note": "仅汇总已记录指标；模型记录数不等于画像点或HTTP尝试数，缺失记录与usage不代表免费。"}
-    _finish_usage(result, prices, partial=not coverage["price_complete"])
+              "by_provider": list(providers.values())}
     if data_dir is not None:
-        _task_coverage(result, data_dir, scope["task_id"], records, conflicting_ids)
-    return result
+        _task_coverage(result, data_dir, scope["task_id"], task_rows, conflicting_ids)
+    return _finish_usage(result, prices, partial=not coverage["price_complete"])
 
 
 def usage_text(usage):
@@ -352,11 +339,9 @@ def merge_usage_summaries(summaries):
     result["scope"]["coverage_basis"] = "report_local_metrics_only"
     prices = {}
     for summary in summaries:
-        for key in result["totals"]:
-            result["totals"][key] += summary.get("totals", {}).get(key, 0)
-        for key in ("known_usage_records", "unknown_usage_records", "legacy_records", "invalid_records", "conflicting_records",
-                    "unattributed_records", "undated_records", "uncovered_dispatches", "unknown_price_components"):
-            result["coverage"][key] += summary.get("coverage", {}).get(key, 0)
+        for field, keys in (("totals", result["totals"]), ("coverage", _COVERAGE_COUNTS)):
+            for key in keys:
+                result[field][key] += summary.get(field, {}).get(key, 0)
         for estimate in summary.get("estimates", []):
             group = _add_price(prices, estimate["currency"], Decimal(estimate["amount"]), estimate)
             group["partial"] = group["partial"] or estimate["partial"]
@@ -394,38 +379,26 @@ def _task_coverage(result, data_dir, task_id, records, conflicting_ids=None):
         return
     path = Path(data_dir) / "backfill_tasks" / (_TASK_ID.fullmatch(task_id).group(1) + ".json")
     try:
-        if path.is_symlink() or path.stat().st_size > 8 * 1024 * 1024:
-            raise ValueError
-        manifest = json.loads(path.read_text(encoding="utf-8-sig"))
-        runs = manifest["runs"]
-        if (not isinstance(runs, list)
-                or any(not isinstance(row, dict) or not isinstance(row.get("task_id"), str)
-                       for row in runs)):
-            raise ValueError
-        matches = [row for row in runs if row["task_id"] == task_id]
-        if len(matches) != 1:
-            raise ValueError
-        record = matches[0]
+        manifest = read_manifest(path, usage=True)
+        record, = (row for row in manifest["runs"] if row["task_id"] == task_id)
         markers = record.get("dispatch_count")
         sent, settled = record.get("may_have_sent"), record.get("dispatch_settled")
         tag, data_date = record.get("tag"), _day(record.get("data_date"))
-        if (type(markers) is not int or markers < 0
+        if (_tokens(markers) is None
                 or type(sent) is not bool or type(settled) is not bool
                 or sent != bool(markers)
                 or not _text(tag) or data_date is None):
             raise ValueError
         # Only the same task's material ownership can cover its durable markers.
         # Call-date filtering is deliberately absent: a task can span midnight.
-        all_task_attempts = 0
         seen_ids = _conflicting_metric_ids(records) if conflicting_ids is None else set(conflicting_ids)
+        all_task_attempts = 0
         for metric in records:
             if metric.get("task_id") != task_id:
                 continue
-            if (metric.get("room_tag") != tag or metric.get("data_date") != data_date
-                    or metric.get("purpose") != "review"):
+            if (metric.get("room_tag"), metric.get("data_date"), metric.get("purpose")) != (tag, data_date, "review"):
                 raise ValueError
-            attempts = _attempts(metric)
-            if attempts is not None and metric["metric_id"] not in seen_ids:
+            if (attempts := _attempts(metric)) and metric["metric_id"] not in seen_ids:
                 seen_ids.add(metric["metric_id"])
                 all_task_attempts += len(attempts)
         if all_task_attempts > markers:
@@ -441,37 +414,32 @@ def _task_coverage(result, data_dir, task_id, records, conflicting_ids=None):
     if uncovered or pending:
         result["coverage"]["status"] = "partial" if result["totals"]["metric_records"] else "unknown"
         result["coverage"]["price_complete"] = False
-        result["cost_cny"] = None
-        for group in result["estimates"]:
-            group["partial"] = True
 
 
 def read_usage(data_dir, call_date=None, *, tag=None, task_id=None, purpose=None,
                data_date=None, include_probes=False):
     """Read existing metrics and (only for task lookup) conservative lease evidence."""
     scope = _filters(call_date, tag, task_id, purpose, data_date)
-    records, invalid, complete = [], 0, True
+    return _aggregate(_metric_rows(data_dir), scope, include_probes, 0, True, data_dir,
+                      data_date=data_date)
+
+
+def _metric_rows(data_dir):
+    """Stream metrics, distinguishing malformed rows from an unreadable file."""
     try:
         for path in _metric_files(data_dir):
             if path.is_symlink():
-                complete = False
+                yield _INCOMPLETE_FILE
                 continue
             try:
-                with path.open(encoding="utf-8-sig", errors="strict") as stream:
+                with path.open(encoding="utf-8-sig") as stream:
                     for line in stream:
-                        if not line.strip():
-                            continue
-                        try:
-                            item = json.loads(line) if len(line) <= 1024 * 1024 else None
-                        except (ValueError, TypeError):
-                            item = None
-                        if isinstance(item, dict):
-                            records.append(item)
-                        else:
-                            invalid += 1
+                        if line.strip():
+                            try:
+                                yield json.loads(line) if len(line) <= 1024 * 1024 else None
+                            except (ValueError, TypeError):
+                                yield None
             except (OSError, UnicodeError):
-                complete = False
+                yield _INCOMPLETE_FILE
     except OSError:
-        complete = False
-    return _aggregate(records, scope, include_probes, invalid, complete, data_dir,
-                      data_date=data_date)
+        yield _INCOMPLETE_FILE

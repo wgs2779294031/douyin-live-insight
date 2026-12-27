@@ -1,40 +1,24 @@
 #!/usr/bin/env python
-"""福袋状态扫描器：批量查在播房间的福袋（luckybox）状态。
+"""从已保存的 feed 记录读取房间映射，逐轮扫描福袋并写出含未命中的 JSONL。
 
-为什么要它（2026-09-30 复查结论）
---------------------------------
-公开 webcast proto 里没有福袋/投票消息类，但**结构化观察不等于 WSS 事件**：
-房间页自己会请求 ``GET /webcast/luckybox/box/list/``（浏览器 XHR 实测抓到），
-一个 ``data`` 数组 = 当前在发的福袋，``extra.current_round/pct/round_target``
-= 抢福袋进度。**无需 cookie、无需 a_bogus 也能拿到 200**（实测）。
-
-⚠️ 参数必须用**内部 room_id（19 位）**——传 web_rid 会得到一个「无房间上下文」
-的空结构（``data: []`` + ``extra`` 全 0），**看起来像"没福袋"，其实是参数错了**。
-这是本接口最容易踩的坑，扫描器因此强制要求 room_id 映射。
-
-用法
-----
-    # 1) 先经 B2 通道抓一次 feed（cdp.mjs net "webcast" captures/x.json）
-    # 2) 扫描（自动从抓包里解析 web_rid -> id_str）
-    python scripts/scan_luckybox.py --feed-capture ../captures/x.json --rounds 5 --interval 20
-
-输出：命中房间打印细则；全程写 data/luckybox_scan_<date>.jsonl（含未命中记录）。
+查询使用内部房间号 id_str，不能用网页展示号 web_rid 替代。
+例如 python scripts/scan_luckybox.py --feed-capture ../captures/x.json --rounds 5 --interval 20
 """
 from __future__ import annotations
 
 import argparse
 import json
-import os
 import sys
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List
 
 import requests
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from config import load_config  # noqa: E402
+from scripts.scan_feed import iter_rooms  # noqa: E402
 from browser_tools import resolve_capture  # noqa: E402
 
 LUCKYBOX_URL = "https://live.douyin.com/webcast/luckybox/box/list/"
@@ -53,41 +37,11 @@ def _resolve_capture_path(path: str) -> Path:
 
 
 def parse_feed_capture(path: str) -> List[Dict[str, Any]]:
-    """从 CDP net 抓包里解析 feed。
-
-    返回每房：``web_rid`` / ``id_str``（19 位内部 room_id）/ ``nick`` / ``title``
-    / ``user_count``，外加 PK 线索 ``with_linkmic`` / ``linkmic_display_type``
-    / ``linker_play_modes`` / ``linker_map``（⚠️ 作「配置」读，实测各房常为 0/False）。
-    """
-    caps = json.loads(_resolve_capture_path(path).read_text(encoding="utf-8"))
-    rooms: List[Dict[str, Any]] = []
-    for c in caps:
-        if "/webcast/feed/?" not in c.get("url", ""):
-            continue
-        if len(c.get("body") or "") < 100000:
-            continue
-        data = json.loads(c["body"])
-        items = data.get("data") if isinstance(data.get("data"), list) else \
-            (data.get("data") or {}).get("data")
-        for it in items or []:
-            room = it.get("data") or it
-            ow = room.get("owner") or {}
-            if not ow.get("web_rid") or not room.get("id_str"):
-                continue
-            linker = room.get("linker_detail") or {}
-            rooms.append({
-                "web_rid": str(ow["web_rid"]),
-                "id_str": str(room["id_str"]),
-                "nick": ow.get("nickname") or "",
-                "title": room.get("title") or "",
-                "user_count": room.get("user_count") or 0,
-                # PK/连麦状态（feed 自带；⚠️ 作「配置」读，实测各房常为 0/False）
-                "with_linkmic": bool(room.get("with_linkmic")),
-                "linkmic_display_type": room.get("linkmic_display_type") or 0,
-                "linker_play_modes": linker.get("linker_play_modes") or [],
-                "linker_map": room.get("linker_map") or {},
-            })
-    return rooms
+    """连麦字段是页面配置线索，不能据此判定正在连麦。"""
+    captures = json.loads(_resolve_capture_path(path).read_text(encoding="utf-8"))
+    return [room for item in captures
+            if "/webcast/feed/?" in item.get("url", "") and len(item.get("body") or "") >= 100000
+            for room in iter_rooms(json.loads(item["body"]), captured=True)]
 
 
 def query_luckybox(room_id: str, user_agent: str, timeout: int = 8) -> Dict[str, Any]:
@@ -97,6 +51,43 @@ def query_luckybox(room_id: str, user_agent: str, timeout: int = 8) -> Dict[str,
                      timeout=timeout)
     r.raise_for_status()
     return r.json()
+
+
+def scan_hits(rooms, rounds, interval, cfg, path, *, query, pooled):
+    """成功响应逐条落盘。命中才向调用者返回，保留各自的记录格式和等待间隔。"""
+    count = 0
+    with open(path, "a", encoding="utf-8") as stream:
+        for number in range(1, rounds + 1):
+            for room in rooms:
+                try:
+                    result = query(room["id_str"], cfg.user_agent)
+                except Exception as error:
+                    label = "扫 " if pooled else "轮"
+                    print(f"  [{label}{number}] ERR {room['web_rid']} {error}", flush=pooled)
+                    continue
+                boxes, extra = result.get("data") or [], result.get("extra") or {}
+                row = {"ts": int(time.time()), "pass" if pooled else "round": number,
+                       "web_rid": room["web_rid"], "room_id": room["id_str"], "nick": room["nick"],
+                       "title": room.get("title", ""), "user_count": room.get("user_count") or 0, "box_count": len(boxes)}
+                if pooled:
+                    row["boxes"] = boxes
+                row.update((key, extra.get(key)) for key in ("current_round", "pct", "rush_condition"))
+                row.setdefault("boxes", boxes)
+                stream.write(json.dumps(row, ensure_ascii=False) + "\n")
+                stream.flush()
+                if boxes:
+                    count += 1
+                    label = "扫" if pooled else "轮"
+                    detail = f"round={row['current_round']} " if pooled else ""
+                    print(f"  ★福袋 [{label}{number}] {room['web_rid']} {room['nick'][:14]} "
+                          f"boxes={len(boxes)} {detail}pct={row['pct']}", flush=pooled)
+                    print("     原始: " + json.dumps(boxes, ensure_ascii=False)[:800 if pooled else 600], flush=pooled)
+                    yield row
+                time.sleep(0.3 if pooled else 0.4)
+            if pooled:
+                print(f"  [扫 {number}/{rounds}] 完，累计命中 {count}", flush=True)
+            if number < rounds:
+                time.sleep(interval)
 
 
 def main() -> int:
@@ -117,43 +108,12 @@ def main() -> int:
     print(f"待扫房间 {len(rooms)} 个，轮数 {args.rounds}，间隔 {args.interval}s")
 
     out_path = args.out or f"data/luckybox_scan_{time.strftime('%Y-%m-%d')}.jsonl"
-    hits_total: List[Tuple[str, str]] = []
-    with open(out_path, "a", encoding="utf-8") as f:
-        for rnd in range(args.rounds):
-            for rm in rooms:
-                try:
-                    d = query_luckybox(rm["id_str"], cfg.user_agent)
-                except Exception as e:
-                    print(f"  [轮{rnd+1}] ERR {rm['web_rid']} {e}")
-                    continue
-                boxes = d.get("data") or []
-                extra = d.get("extra") or {}
-                rec = {
-                    "ts": int(time.time()), "round": rnd + 1,
-                    "web_rid": rm["web_rid"], "room_id": rm["id_str"],
-                    "nick": rm["nick"], "title": rm["title"],
-                    "user_count": rm["user_count"],
-                    "box_count": len(boxes),
-                    "current_round": extra.get("current_round"),
-                    "pct": extra.get("pct"),
-                    "rush_condition": extra.get("rush_condition"),
-                    "boxes": boxes,
-                }
-                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
-                f.flush()
-                if boxes:
-                    hits_total.append((rm["web_rid"], rm["nick"]))
-                    print(f"  ★福袋 [轮{rnd+1}] {rm['web_rid']} {rm['nick'][:14]} "
-                          f"boxes={len(boxes)} pct={extra.get('pct')}")
-                    print(f"     原始: {json.dumps(boxes, ensure_ascii=False)[:600]}")
-                time.sleep(0.4)
-            if rnd + 1 < args.rounds:
-                time.sleep(args.interval)
-
+    hits = scan_hits(rooms, args.rounds, args.interval, cfg, out_path, query=query_luckybox, pooled=False)
+    hits_total = dict.fromkeys((row["web_rid"], row["nick"]) for row in hits)
     print(f"\n已写 {out_path}")
     if hits_total:
         print("命中福袋房：")
-        for web_rid, nick in dict.fromkeys(hits_total):
+        for web_rid, nick in hits_total:
             print(f"  · {web_rid} {nick}")
     else:
         print("本轮未捕获到在发福袋的房间（福袋是脉冲式的，需多轮/挑对时段）")

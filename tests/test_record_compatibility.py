@@ -10,6 +10,23 @@ sys.path[:0] = [str(ROOT), str(ROOT / "scripts")]
 from scripts import asr_protocol, audio_segments, transcript_results
 
 
+def test_tied_activity_keeps_legacy_order_and_snapshots_are_read_only():
+    from analyzer import AnalyzerConfig, DanmuAnalyzer
+
+    tracker = DanmuAnalyzer(AnalyzerConfig(active_top_n=17, gift_weight=1))
+    spoken, gifted = {}, {}
+    for index in range(48):
+        uid = str(index)
+        gift = index % 3 == 1
+        (gifted if gift else spoken)[uid] = 1
+        tracker.feed({"type": "gift" if gift else "danmaku", "ts": 1000, "user_id": uid})
+        # The legacy tie-break depends on this process's hash seed. Don't pin names.
+        order = set(spoken.keys()) | set(gifted.keys())
+        expected = sorted(order, key=lambda user: spoken.get(user, 0), reverse=True)
+        assert [u["user_id"] for u in tracker.get_snapshot()["active_top"]] == expected[:17]
+        assert dict(tracker._user_total) == spoken
+
+
 def test_record_readers_keep_encoding_and_size_policies(tmp_path):
     path = tmp_path / "sample.json"
     data = codecs.BOM_UTF8 + b'{"ok":true}\n'

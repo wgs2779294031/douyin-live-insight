@@ -16,12 +16,12 @@ from __future__ import annotations
 
 from typing import Any, Dict, Optional
 
-from sources.base import SourceAdapter
+from sources.base import PLATFORM_BILIBILI, PLATFORM_DOUYIN, SourceAdapter
 
 # 工厂 name → 落盘平台标识（JsonlStorage 用，决定 danmu_{platform}_*.jsonl 文件名）
 SOURCE_PLATFORM = {
-    "douyin_reverse": "douyin",
-    "bilibili_web": "bilibili",
+    "douyin_reverse": PLATFORM_DOUYIN,
+    "bilibili_web": PLATFORM_BILIBILI,
 }
 
 # 落盘 platform 标识 → 工厂 name（看板从落盘记录的 platform 反查能力用）。

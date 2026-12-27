@@ -4,19 +4,20 @@ This module neither calls a model nor reads/writes a budget or usage ledger.
 """
 from __future__ import annotations
 
-import copy
 from datetime import datetime, timezone
 from decimal import Decimal, localcontext
 import json
-import math
 from pathlib import Path
 import re
 import uuid
 
 from file_lock import atomic_bytes, file_lock
+from llm_client import (
+    PROVIDER_NAME as _IDENTITY, TOKEN_FIELDS, _configured_secrets, _token_count,
+    canonical_llm_source, has_controls, matches_secret, read_llm_document, source_secret_set,
+)
 
 FIELD = "cost_estimates"
-_IDENTITY = re.compile(r"[A-Za-z][A-Za-z0-9_-]{0,63}\Z")
 _CURRENCY = re.compile(r"[A-Z]{3,8}\Z")
 _VERSION = re.compile(r"[0-9a-f]{32}\Z")
 
@@ -28,69 +29,59 @@ class PriceError(ValueError):
 
 
 def _canonical(path):
-    from llm_client import canonical_llm_source
     return Path(canonical_llm_source(str(path)))
 
 
 def _config(path):
     try:
-        raw = path.read_bytes()
-        if len(raw) > 1024 * 1024:
-            raise ValueError
-        value = json.loads(raw)
-        if not isinstance(value, dict) or not isinstance(value.get("llm", {}), dict):
-            raise ValueError
-        return value
+        return read_llm_document(path)
     except Exception:
         raise PriceError("price_config_unavailable") from None
 
 
 def _secrets(config, path=None):
-    from llm_client import remember_llm_secrets, source_secret_set
-    result = set()
-    remember_llm_secrets(config.get("llm"), result)
+    result = _configured_secrets(config)
     if path is not None:
         result.update(source_secret_set(str(path)).copy())
     return result
 
 
-def _contains_secret(value, secrets):
-    if isinstance(value, dict):
-        return any(_contains_secret(item, secrets) for item in value.values())
-    if isinstance(value, list):
-        return any(_contains_secret(item, secrets) for item in value)
-    if not isinstance(value, str):
-        return False
-    return any(value == secret or len(secret) > 4 and secret in value for secret in secrets)
+def _contains_secret(row, secrets):
+    # Called only after schema validation. All accepted values are scalar.
+    return any(matches_secret(value, secrets) for value in row.values())
 
 
 def _identity(provider, model):
     if not isinstance(provider, str) or not _IDENTITY.fullmatch(provider):
         raise PriceError()
     if (not isinstance(model, str) or not 1 <= len(model) <= 256 or model != model.strip()
-            or any(ord(char) < 32 or 127 <= ord(char) <= 159 for char in model)):
+            or has_controls(model)):
         raise PriceError()
     return provider, model
 
 
-def _rate(value):
-    if value is None:
-        return None
-    if type(value) not in (int, float) or not 0 <= value <= 10**12 or not math.isfinite(value):
+_RATES = ("input_per_million", "output_per_million")
+_FIELDS = {"provider", "model", "currency", *_RATES}
+_STAMP = {"source", "version", "saved_at"}
+
+
+def _validate(value, *, stored):
+    if not isinstance(value, dict) or value.keys() != (_FIELDS | _STAMP if stored else _FIELDS):
         raise PriceError()
-    return value
+    _identity(value["provider"], value["model"])
+    rates = [value[key] for key in _RATES if value[key] is not None]
+    # Both comparisons must hold. This also rejects infinities and NaN.
+    if any(type(rate) not in (int, float) or not 0 <= rate <= 10**12 for rate in rates):
+        raise PriceError()
+    removing = not stored and not rates
+    currency = value["currency"]
+    if not isinstance(currency, str) or (not removing or currency) and not _CURRENCY.fullmatch(currency):
+        raise PriceError()
+    return removing
 
 
 def _snapshot(value):
-    fields = {"provider", "model", "currency", "input_per_million", "output_per_million",
-              "source", "version", "saved_at"}
-    if not isinstance(value, dict) or set(value) != fields:
-        raise PriceError()
-    _identity(value["provider"], value["model"])
-    if not isinstance(value["currency"], str) or not _CURRENCY.fullmatch(value["currency"]):
-        raise PriceError()
-    _rate(value["input_per_million"])
-    _rate(value["output_per_million"])
+    _validate(value, stored=True)
     if value["source"] != "user_entered" or not isinstance(value["version"], str) or not _VERSION.fullmatch(value["version"]):
         raise PriceError()
     try:
@@ -99,33 +90,32 @@ def _snapshot(value):
             raise ValueError
     except (TypeError, ValueError):
         raise PriceError() from None
-    return copy.deepcopy(value)
+    return value.copy()  # Every accepted field is scalar.
 
 
 def _entries(config, path=None):
+    """Retain the identity index used for duplicate rejection through reads and edits."""
     raw = config.get("llm", {}).get(FIELD, {"schema": 1, "entries": []})
     if (not isinstance(raw, dict) or set(raw) != {"schema", "entries"}
             or type(raw["schema"]) is not int or raw["schema"] != 1
             or not isinstance(raw["entries"], list) or len(raw["entries"]) > 256):
         raise PriceError("price_config_unavailable")
-    entries, seen, secrets = [], set(), _secrets(config, path)
-    for value in raw["entries"]:
-        try:
+    entries, secrets = {}, _secrets(config, path)
+    try:
+        for value in raw["entries"]:
             row = _snapshot(value)
-        except PriceError:
-            raise PriceError("price_config_unavailable") from None
-        key = row["provider"], row["model"]
-        if key in seen or _contains_secret(row, secrets):
-            raise PriceError("price_config_unavailable")
-        entries.append(row)
-        seen.add(key)
+            key = row["provider"], row["model"]
+            if key in entries or _contains_secret(row, secrets):
+                raise PriceError()
+            entries[key] = row
+    except PriceError:
+        raise PriceError("price_config_unavailable") from None
     return entries
 
 
 def read_prices(config_path):
     path = _canonical(config_path)
-    config = _config(path)
-    return {"schema": 1, "entries": _entries(config, path)}
+    return {"schema": 1, "entries": list(_entries(_config(path), path).values())}
 
 
 def price_snapshot(config_path, provider, model):
@@ -133,9 +123,9 @@ def price_snapshot(config_path, provider, model):
     if not config_path:
         return None
     try:
-        _identity(provider, model)
-        return next((row for row in read_prices(config_path)["entries"]
-                     if row["provider"] == provider and row["model"] == model), None)
+        key = _identity(provider, model)
+        path = _canonical(config_path)
+        return _entries(_config(path), path).get(key)
     except Exception:
         return None
 
@@ -160,33 +150,24 @@ def _write(path, value):
 
 def save_prices(config_path, body):
     """Save only estimate metadata; blank both sides removes the current price."""
-    fields = {"provider", "model", "currency", "input_per_million", "output_per_million"}
-    if not isinstance(body, dict) or set(body) != fields:
-        raise PriceError()
-    provider, model = _identity(body["provider"], body["model"])
-    input_rate, output_rate = _rate(body["input_per_million"]), _rate(body["output_per_million"])
-    removing = input_rate is None and output_rate is None
-    if not isinstance(body["currency"], str) or (not removing or body["currency"]) and not _CURRENCY.fullmatch(body["currency"]):
-        raise PriceError()
+    removing = _validate(body, stored=False)
+    key = body["provider"], body["model"]
     path = _canonical(config_path)
     with file_lock(path):
         config = _config(path)
         if _contains_secret(body, _secrets(config, path)):
             raise PriceError()
         entries = _entries(config, path)
-        entries = [row for row in entries if (row["provider"], row["model"]) != (provider, model)]
+        entries.pop(key, None)
         entry = None if removing else dict(body, source="user_entered", version=uuid.uuid4().hex,
                                            saved_at=datetime.now(timezone.utc).isoformat())
         if entry:
-            entries.append(_snapshot(entry))
+            entries[key] = _snapshot(entry)
         if len(entries) > 256:
             raise PriceError()
-        entries.sort(key=lambda row: (row["provider"], row["model"]))
-        llm = config.setdefault("llm", {})
-        llm[FIELD] = {"schema": 1, "entries": entries}
+        config.setdefault("llm", {})[FIELD] = {"schema": 1, "entries": [entries[k] for k in sorted(entries)]}
         _write(path, config)
-    return {"ok": True, "config_saved": True, "entry": entry,
-            "prices": {"schema": 1, "entries": entries}}
+    return {"ok": True, "config_saved": True, "entry": entry, "prices": config["llm"][FIELD]}
 
 
 def estimate_known_usage(record):
@@ -199,18 +180,15 @@ def estimate_known_usage(record):
             return None
     except PriceError:
         return None
-    amounts, priced = {}, {}
+    result = {key: price[key] for key in ("currency", "version", "source", "saved_at")}
+    known = []
     with localcontext() as context:
         context.prec = 80
-        for name, token_field in (("input", "prompt_tokens"), ("output", "completion_tokens")):
-            count, rate = record.get(token_field), price[name + "_per_million"]
-            priced[name] = type(count) is int and 0 <= count <= 10**30 and rate is not None
-            amounts[name] = Decimal(count) * Decimal(str(rate)) / Decimal(1000000) if priced[name] else None
-        known = [value for value in amounts.values() if value is not None]
-        amount = format(sum(known), "f") if known else None
-    return {"currency": price["currency"], "amount": amount,
-            "input_amount": format(amounts["input"], "f") if amounts["input"] is not None else None,
-            "output_amount": format(amounts["output"], "f") if amounts["output"] is not None else None,
-            "input_priced": priced["input"], "output_priced": priced["output"],
-            "complete": all(priced.values()), "version": price["version"],
-            "source": price["source"], "saved_at": price["saved_at"]}
+        for name, token_field in zip(("input", "output"), TOKEN_FIELDS):
+            count, rate = _token_count(record.get(token_field)), price[name + "_per_million"]
+            priced = count is not None and count <= 10**30 and rate is not None
+            if priced:
+                known.append(Decimal(count) * Decimal(str(rate)) / 1000000)
+            result[name + "_priced"] = priced
+            result[name + "_amount"] = format(known[-1], "f") if priced else None
+        return dict(result, amount=format(sum(known), "f") if known else None, complete=len(known) == 2)

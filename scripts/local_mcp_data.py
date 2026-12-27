@@ -2,26 +2,22 @@
 import json
 
 from scripts import material_common as common
-from scripts.local_context import CONTEXT_PATHS, load_customer_context
-from scripts.local_materials import CORRUPT_ERRORS, REFRESH_ERRORS, MaterialStore, is_ready, read_status
+from scripts.local_context import load_customer_context
+from scripts.local_materials import READ_MESSAGES, REFRESH_ERRORS, MaterialStore, is_ready, read_context, read_failure, read_status
 from scripts.material_query import _filters, _limit
 
 MAX_PAYLOAD_BYTES = 2 * 1024 * 1024
 _MESSAGES = {
     "invalid_context": "需要明确且通过核验的本地客户context。",
     "invalid_arguments": "只读工具参数无效。",
-    "invalid_filter": "材料筛选条件无效。", "invalid_limit": "每页条数须为1至200的整数。",
-    "invalid_cursor": "材料续页位置无效，请从头读取。", "cursor_expired": "材料版本已变化，请从头读取。",
-    "material_changed": "材料已变化，请从头读取。", "material_version_changed": "材料版本已变化，请从头读取。",
+    **READ_MESSAGES,
     "material_scope_changed": "材料目录身份已变化，当前不可读取。",
     "materials_not_ready": "尚未建立资料；请先在本地复盘页明确更新，MCP不会代为整理。",
-    "materials_corrupt": "材料凭据或内容未通过核验。", "materials_unavailable": "材料暂不可读取。",
+    "materials_unavailable": "材料暂不可读取。",
     "runtime_unavailable": "当前应用或运行回执不可核定，不表示积压为零。",
     "result_too_large": "结果超过MCP输出上限，请降低limit或缩小筛选范围；没有返回截断页。",
     "result_encoding_failed": "结果未能安全序列化，没有返回部分内容。",
 }
-_DIRECT = {"invalid_filter", "invalid_limit", "invalid_cursor", "cursor_expired", "material_changed",
-           "material_version_changed", "material_scope_changed"}
 _REFRESH_CODES = REFRESH_ERRORS | {"material_refresh_unconfirmed"}
 
 
@@ -31,13 +27,7 @@ def error_result(code):
 
 
 def _failure(error):
-    reason = getattr(error, "reason", None)
-    if isinstance(reason, str):
-        if reason in _DIRECT:
-            return reason
-        if reason in CORRUPT_ERRORS:
-            return "materials_corrupt"
-    return "materials_unavailable"
+    return read_failure(error)[1]
 
 
 def bounded_result(value):
@@ -63,10 +53,10 @@ def _success(data):
 
 
 def _refresh_status(diagnostic):
-    refresh = {key: diagnostic.get(key) for key in ("state", "version", "updated_at", "last_success_at", "snapshot_stale")}
     error = diagnostic.get("error")
-    refresh["error"] = error if error in _REFRESH_CODES else "material_refresh_unconfirmed"
-    return refresh
+    return {**{key: diagnostic.get(key) for key in common.REFRESH_FIELDS if key != "error"},
+            "snapshot_stale": diagnostic.get("snapshot_stale"),
+            "error": error if error in _REFRESH_CODES else "material_refresh_unconfirmed"}
 
 
 class ReadService:
@@ -82,20 +72,7 @@ class ReadService:
     def from_context_file(cls, path):
         """Validate an explicit immutable startup input; never activate roles."""
         try:
-            source = common.local_path(path)
-            # Keep this configured startup file stable while the existing
-            # validator rereads it. No original DATA/profile contents are read.
-            with common.open_file(source.parent, source.name) as stream:
-                raw = stream.read(65537)
-                if len(raw) > 65536:
-                    raise ValueError
-                value = common.decode(raw)
-                if not isinstance(value, dict):
-                    raise ValueError
-                for key in CONTEXT_PATHS:
-                    common.local_path(value.get(key, ""))
-                context = load_customer_context(source)
-            return cls(context)
+            return cls(read_context(path, load_customer_context))
         except Exception:
             raise common.MaterialError("invalid_context") from None
 

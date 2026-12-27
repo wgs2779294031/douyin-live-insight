@@ -70,13 +70,7 @@ from scripts.local_installation import bootstrap_entry
 bootstrap_entry()
 
 from analyzer import load_analyzer_config
-from config import (
-    ConfigError,
-    DEFAULT_CONFIG_PATH,
-    RoomConfig,
-    load_config,
-    load_room_configs,
-)
+from config import ConfigError, DEFAULT_CONFIG_PATH, RoomConfig, load_config, load_room_configs
 from feishu_sink import FeishuConfigError, load_feishu_config
 from llm_service import load_anchor_config, load_llm_config
 from room_runtime import RoomRuntime
@@ -171,22 +165,18 @@ def _wait_until_done(runtimes: List[RoomRuntime]) -> None:
     """
     finished: set = set()
     last_status = time.monotonic()
-    while True:
-        if CUSTOMER and customer_stop_requested(CUSTOMER, allow_parent=True):
-            return
+    while not (CUSTOMER and customer_stop_requested(CUSTOMER, allow_parent=True)):
         time.sleep(1.0)
         for rt in runtimes:
             rt.reconcile_llm()
-        if time.monotonic() - last_status < STATUS_INTERVAL_SECONDS:
-            if any(rt.is_alive() for rt in runtimes):
-                continue
-        last_status = time.monotonic()
-        alive = []
-        for rt in runtimes:
-            if rt.is_alive():
-                alive.append(rt.tag)
-                continue
-            if rt.tag in finished:
+        now = time.monotonic()
+        rooms = [(rt, rt.is_alive()) for rt in runtimes]
+        alive = [rt.tag for rt, running in rooms if running]
+        if alive and now - last_status < STATUS_INTERVAL_SECONDS:
+            continue
+        last_status = now
+        for rt, running in rooms:
+            if running or rt.tag in finished:
                 continue
             finished.add(rt.tag)
             if rt.adapter_error is not None:
@@ -304,11 +294,11 @@ def main() -> int:
         logger.info("收到 Ctrl+C，准备优雅退出...")
     finally:
         # 逆序停止：先起的后停，保证日志顺序可读
-        cleanup = runtimes[:attempted]
-        for rt in reversed(cleanup):
+        cleanup = list(reversed(runtimes[:attempted]))
+        for rt in cleanup:
             rt.stop()
         if CUSTOMER:
-            for rt in reversed(cleanup):
+            for rt in cleanup:
                 rt.wait_customer_cleanup()
         counts = [(rt.tag, rt.msg_count()) for rt in runtimes[:started]]
         total = sum(count for _, count in counts)

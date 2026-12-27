@@ -83,13 +83,12 @@ class Broadcaster:
         """生成并广播一帧；返回快照 dict（测试可直接调）。"""
         snap = self.snapshot_fn()
         self._push(("snapshot", self._dumps(snap)))
+        feed = None
         if self.feed_fn is not None:
-            try:
+            with suppress(Exception):
                 feed = self.feed_fn()
-            except Exception:
-                feed = None
-            if feed:
-                self._push(("feed", self._dumps(feed)))
+        if feed:
+            self._push(("feed", self._dumps(feed)))
         self._frames += 1
         if self.ping_every and self._frames % self.ping_every == 0:
             self._push(("ping", ""))

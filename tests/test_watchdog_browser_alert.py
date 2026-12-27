@@ -103,3 +103,13 @@ def test_corrupt_state_file_does_not_crash(tmp_path, monkeypatch):
     (tmp_path / "alert.json").write_text("not json", encoding="utf-8")
     assert rw._alert_browser_drop({}, "A") is False
     assert _state(tmp_path)["count"] == 1
+
+
+def test_failed_delivery_keeps_cooldown_without_a_success_receipt(tmp_path, monkeypatch):
+    calls = []
+    _setup(tmp_path, monkeypatch, calls)
+    monkeypatch.setattr(rw.notify, "send_text", lambda text, **kw: calls.append(text) or False)
+    for _ in range(2 * rw.BROWSER_ALERT_THRESHOLD):
+        assert rw._alert_browser_drop({}, "synthetic") is False
+    assert len(calls) == 1
+    assert not _state(tmp_path)["last_alert"]

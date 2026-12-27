@@ -238,3 +238,13 @@ def test_once_mode_returns_1_when_launch_fails(monkeypatch, tmp_path):
     monkeypatch.setattr(bw, "launch_board", lambda *a, **kw: None)
     monkeypatch.setattr(bw, "wait_until_alive", lambda *a, **kw: False)
     assert bw.main(["--once"]) == 1
+
+
+def test_failed_delivery_never_claims_success(monkeypatch):
+    attempts, messages = [], []
+    monkeypatch.setattr(bw, "log", messages.append)
+    guard = bw.Guard(probe=lambda: False, launch=lambda: None, wait=lambda: False,
+                     alert=lambda text, **_: attempts.append(text) or False, fail_limit=2)
+    assert guard.tick() == "revive_failed" and guard.tick() == "need_human"
+    assert len(attempts) == 1 and "2 次仍失败" in attempts[0]
+    assert "未确认" in messages[-1] and "已告警" not in messages[-1]

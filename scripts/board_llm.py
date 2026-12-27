@@ -1,12 +1,5 @@
 # -*- coding: utf-8 -*-
-"""LLM 状态读写（P5，2026-10-23）。
-
-读（`read_status`）：给设置页用的只读快照。存在的理由很具体 —— 设置页
-`web/src/views/Settings.vue` 早就在调 `/api/llm`，后端一直没这个路由，页面每次打开
-都是一条 404（10-23 用 `web/tools/shot.mjs` 截图时抓到的真实报错）。
-
-写（本文件后半段）：运行时闸门 + 启动期开关 + 换 key。分成两层是因为它们的生效
-方式完全不同：
+"""设置页 /api/llm 的只读快照、运行时闸门、配置同步和显式连接测试。
 
 - **运行时总控制** `data/llm_runtime.json`：实际发送前fresh读取，暂停覆盖所有内置
   模型用途；显式允许不等于开启任何主播自动分析。
@@ -22,7 +15,6 @@
 from __future__ import annotations
 
 import json
-import copy
 import http.client
 import ipaddress
 import os
@@ -32,7 +24,7 @@ import ssl
 import sys
 import threading
 import time
-from contextlib import ExitStack
+from contextlib import ExitStack, closing, suppress
 from urllib.parse import unquote, urlsplit
 
 
@@ -45,7 +37,13 @@ if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 from file_lock import atomic_json, file_lock
 from scripts.record_io import finite
-from llm_client import GATE_FILENAME, application_control, pause_generation, remember_llm_secrets
+from llm_client import (
+    DISPLAY_FIELDS, GATE_FILENAME, PROVIDER_NAME as _PROVIDER_NAME, TOKEN_FIELDS,
+    _configured_secrets as _provider_secrets, _token_count as _nonnegative_int, application_control,
+    budget_path, canonical_llm_source, has_controls as _has_controls,
+    invalidate_gate_cache, matches_secret as _matches_secret, pause_generation,
+    provider_metadata, read_bounded_json, runtime_gate, source_secret_set, valid_epoch,
+)
 
 
 def _load_json(path):
@@ -61,29 +59,17 @@ def _dict_or_empty(value):
 
 
 def _num(v):
-    try:
-        return int(v)
-    except (TypeError, ValueError):
-        try:
-            return int(float(v))
-        except (TypeError, ValueError):
-            return 0
+    for convert in (int, float):
+        with suppress(TypeError, ValueError, OverflowError):
+            return int(convert(v))
+    return 0
 
 
-def _key_tail(k):
-    # Keep the old response field for clients, without exposing even short keys.
-    return ""
-
-
-_PROVIDER_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_-]{0,63}\Z")
 _PROVIDER_PROTOCOLS = ("doubao", "openai_compatible")
+_DRAFT_FIELDS = ("protocol", "base_url", "model")
 _PROVIDER_TEST_TIMEOUT = 8.0
 _TEST_LOCKS = {}
 _TEST_LOCKS_GUARD = threading.Lock()
-
-
-def _has_controls(value):
-    return any(ord(char) < 32 or 127 <= ord(char) <= 159 for char in value)
 
 
 def _plain_field(value, limit, *, empty=False):
@@ -148,14 +134,12 @@ def _provider_key(value):
 
 
 def _provider_draft(body):
-    required = {"provider", "protocol", "base_url", "model"}
+    required = {"provider", *_DRAFT_FIELDS}
     if (not isinstance(body, dict) or not required <= body.keys() <= required | {"api_key"}
             or body.get("protocol") not in _PROVIDER_PROTOCOLS):
         raise ValueError("invalid_model_settings")
-    name = _provider_name(body.get("provider"))
-    return {"provider": name, "protocol": body["protocol"],
-            "base_url": _provider_url(body.get("base_url")),
-            "model": _plain_field(body.get("model"), 256),
+    return {"provider": _provider_name(body["provider"]), "protocol": body["protocol"],
+            "base_url": _provider_url(body["base_url"]), "model": _plain_field(body["model"], 256),
             "api_key": _provider_key(body.get("api_key", ""))}
 
 
@@ -172,63 +156,44 @@ def _saved_provider_key(entry):
     return entry.get("api_key") or entry.get("key") or ""
 
 
-def _secret_embedded(settings, secret):
-    if not isinstance(secret, str) or not secret:
-        return False
-    return any(_matches_secret(settings.get(key), (secret,), url=key == "base_url")
-               for key in ("provider", "model", "base_url"))
-
-
-def _provider_secrets(config, extra=""):
-    """All present/legacy credentials are confidential across provider names."""
-    extra = extra.strip() if isinstance(extra, str) else ""
-    secrets = {extra} if extra else set()
-    if isinstance(config, dict):
-        remember_llm_secrets(config.get("llm"), secrets)
-    return secrets
-
-
 def _remember_provider_secrets(config_path, secrets):
     """Keep observed credentials private across edits, within this source only."""
-    from llm_client import canonical_llm_source, source_secret_set
     known = source_secret_set(canonical_llm_source(config_path))
     known.update(secrets)
     return known.copy()
 
 
-def _matches_secret(value, secrets, *, url=False):
-    if not isinstance(value, str):
-        return False
-    value = unquote(value) if url else value
-    return any(secret == value or (url or len(secret) > 4) and secret in value
-               for secret in secrets)
-
-
 def _public_metadata(config):
-    llm = config.get("llm") if isinstance(config, dict) else None
-    if not isinstance(llm, dict):
-        return []
-    values = [(llm.get("active_provider"), False)]
-    fields = ("model", "base_url", "label", "owner", "protocol")
-    values.extend((llm.get(field), field == "base_url") for field in fields)
-    providers = llm.get("providers")
-    if isinstance(providers, dict):
-        for name, entry in providers.items():
-            values.append((name, False))
-            if isinstance(entry, dict):
-                values.extend((str(entry[field]), field == "base_url")
-                              for field in fields if field in entry)
-    prices = llm.get("cost_estimates")
-    if isinstance(prices, dict) and isinstance(prices.get("entries"), list):
-        for entry in prices["entries"]:
-            if isinstance(entry, dict):
-                values.extend((value, False) for value in entry.values() if isinstance(value, str))
-    return values
+    llm = _dict_or_empty(_dict_or_empty(config).get("llm"))
+    for field in ("active_provider", *DISPLAY_FIELDS):
+        yield llm.get(field), field == "base_url"
+    yield from provider_metadata(_dict_or_empty(llm.get("providers")), public=True)
+    prices = _dict_or_empty(llm.get("cost_estimates")).get("entries")
+    if isinstance(prices, list):
+        for entry in prices:
+            yield from ((value, False) for value in _dict_or_empty(entry).values() if isinstance(value, str))
+
+
+def _draft_key(draft, config):
+    """Use the saved alias only when the submitted key is blank."""
+    if draft["api_key"]:
+        return draft["api_key"]
+    _, providers = _provider_sections(config)
+    return _provider_key(_saved_provider_key(providers.get(draft["provider"])))
 
 
 def _metadata_has_secret(config, secrets):
     return any(_matches_secret(value, secrets, url=url)
                for value, url in _public_metadata(config))
+
+
+def _draft_discloses_key(settings, config, secrets):
+    # Test checks the resolved key, save checks the new key before mutation
+    # and revalidates the complete public surface after the edit.
+    key = settings.get("api_key")
+    return (any(_matches_secret(settings.get(field), secrets, url=field == "base_url")
+                for field in ("provider", "model", "base_url"))
+            or bool(key and _metadata_has_secret(config, {key})))
 
 
 def _public_status(value, secrets, field=""):
@@ -244,36 +209,24 @@ def _public_status(value, secrets, field=""):
     return value
 
 
-def _runtime_gate(data_dir):
-    """闸门文件优先于 config.json：改了秒生效，不用重启（也不受 *副本* 影响）。"""
-    from llm_client import runtime_gate
-    raw = runtime_gate(data_dir, fresh=True)
-    if "enabled" in raw:
-        return raw["enabled"], "runtime"
-    return None, None
-
-
 def _metrics_today(data_dir, date):
     """Actual SDK-send day, including records written after midnight."""
-    from board_usage import read_usage
+    if __package__:
+        from .board_usage import read_usage
+    else:
+        from board_usage import read_usage
     stat = read_usage(data_dir, date)
-    stat["date"] = date  # Existing clients may still read this compatibility field.
-    stat["total_tokens"] = (stat["totals"]["known_prompt_tokens"]
-                            + stat["totals"]["known_completion_tokens"])
-    stat["probe_calls"] = stat["diagnostics"]["probe_records"]
-    stat["failed"] = stat["totals"]["failed_records"]
+    # Older projections expose the two known components without a combined field.
+    totals = stat["totals"]
+    stat.update(date=date, total_tokens=sum(totals["known_" + field] for field in TOKEN_FIELDS),
+                probe_calls=stat["diagnostics"]["probe_records"], failed=totals["failed_records"])
     return stat
 
 
 def _budget(data_dir, provider, date):
-    """预算账本：主账无 provider 后缀（`llm_budget_<date>.json`），备用账才有。
-
-    2026-10-23 踩过：只找带 provider 的文件名 → 主账永远读不到，
-    设置页的「已用」一直是 0。
-    """
-    for fn in ("llm_budget_%s.json" % date,
-               "llm_budget_%s_%s.json" % (provider, date)):
-        raw = _load_json(os.path.join(data_dir, fn))
+    """主账 llm_budget_<date>.json 不带 provider 后缀，找不到才尝试备用账。"""
+    for name in ("", provider):
+        raw = _load_json(budget_path(data_dir, name, date))
         if isinstance(raw, dict):
             total = _num(raw.get("total"))
             cap = _num(raw.get("budget"))
@@ -282,86 +235,64 @@ def _budget(data_dir, provider, date):
     return None
 
 
+def _provider_status(name, entry, active):
+    row = _dict_or_empty(entry)
+    key = _saved_provider_key(row)
+    key = key if isinstance(key, str) else ""
+    url, protocol = "", "openai_compatible"
+    with suppress(ValueError):
+        url = _provider_url(row.get("base_url"))
+    with suppress(ValueError):
+        protocol = _provider_protocol(name, row.get("protocol"))
+    return {"name": _safe_display(name, 64, key), "protocol": protocol,
+            "model": _safe_display(row.get("model") or "", 256, key),
+            "base_url": "" if key and key in unquote(url) else url,
+            "label": _safe_display(row.get("label") or "", 128, key),
+            "owner": _safe_display(row.get("owner") or "", 128, key),
+            # Keep the old response field for clients, without exposing even short keys.
+            "has_key": bool(key), "key_tail": "", "active": name == active}
+
+
 def read_status(data_dir: str, config_path: str, date: str) -> dict:
     """给设置页看的 LLM 现状。任何缺文件都不抛异常，用 `errors` 说明缺什么。"""
-    errors = []
     control = application_control(config_path, data_dir)
     cfg = _load_json(config_path)
     secrets = _remember_provider_secrets(config_path, _provider_secrets(cfg))
-    llm = cfg.get("llm") if isinstance(cfg, dict) else None
+    llm = _dict_or_empty(cfg).get("llm")
     # 配置缺失也要如实回报闸门状态：这两个东西是独立的
-    _, src = _runtime_gate(data_dir)
+    runtime = "enabled" in runtime_gate(data_dir, fresh=True)
     available = isinstance(llm, dict)
+    active = str(llm.get("active_provider") or "") if available else ""
+    errors = []
     out = {
-        "available": available,
-        "enabled": control["allowed"],
-        "enabled_source": src or ("config" if available else "default"),
-        "active_provider": str(llm.get("active_provider") or "") if available else "",
-        "providers": [],
-        "today": {},
-        "budget": None,
-        "flags": {},
+        "available": available, "enabled": control["allowed"],
+        "enabled_source": "runtime" if runtime else "config" if available else "default",
+        "active_provider": active, "providers": [], "today": _metrics_today(data_dir, date),
+        "budget": None, "flags": {},
         "note": "总控制决定是否允许新的内置AI调用；自动实况还需逐主播明确开启。保存密钥不会自动调用。",
         "control": control,
         # 兼容诊断字段：配置默认值不是worker运行证明，当前许可看control。
         "config_enabled": available and bool(llm.get("enabled")),
     }
     if not available:
-        errors.append("读不到 config.json 的 llm 段（文件缺失或格式不对）")
-        out["today"] = _metrics_today(data_dir, date)
-        out["errors"] = errors
+        out["errors"] = ["读不到 config.json 的 llm 段（文件缺失或格式不对）"]
         return _public_status(out, secrets)
-
     providers = llm.get("providers")
     if isinstance(providers, dict):
-        for name, p in providers.items():
-            p = _dict_or_empty(p)
-            key = _saved_provider_key(p)
-            key = key if isinstance(key, str) else ""
-            try:
-                public_url = _provider_url(p.get("base_url") or "")
-                if key and key in unquote(public_url):
-                    public_url = ""
-            except ValueError:
-                public_url = ""
-            try:
-                protocol = _provider_protocol(name, p.get("protocol"))
-            except ValueError:
-                protocol = "openai_compatible"
-            out["providers"].append({
-                "name": _safe_display(name, 64, key),
-                "protocol": protocol,
-                "model": _safe_display(p.get("model") or "", 256, key),
-                "base_url": public_url,
-                "label": _safe_display(p.get("label") or "", 128, key),
-                "owner": _safe_display(p.get("owner") or "", 128, key),
-                "has_key": bool(key),
-                "key_tail": _key_tail(key),
-                "active": name == out["active_provider"],
-            })
+        out["providers"] = [_provider_status(name, row, active) for name, row in providers.items()]
     else:
         errors.append("config.json 的 llm.providers 不是字典")
 
-    out["today"] = _metrics_today(data_dir, date)
     cfg_cap = _num(llm.get("daily_token_budget"))
-    out["budget"] = _budget(data_dir, out["active_provider"] or "default", date)
-    if out["budget"] is None:
-        out["budget"] = {"used_tokens": out["today"]["total_tokens"],
-                         "cap_tokens": cfg_cap,
-                         "ratio": None}
-    # config 里的值是「目标值」，账本里的 cap 是「进程启动时写死、当前真正在生效」的值。
-    # 2026-10-25 起前端可改护栏：改完账本不会跟着变（账本是采集进程建的），
-    # 所以两个数都要给出来，页面才不会出现"改了没反应"。
-    out["budget"]["config_cap_tokens"] = cfg_cap
-    out["budget"]["pending"] = (cfg_cap or 0) != (out["budget"].get("cap_tokens") or 0)
-
-    out["flags"] = {
-        "coldline_enabled": bool(llm.get("coldline_enabled")),
-        "recommend_enabled": bool(llm.get("recommend_enabled")),
-        "metrics_enabled": bool(llm.get("metrics_enabled")),
-        "daily_token_budget": cfg_cap,
-        "portrait_interval_seconds": _num(llm.get("portrait_interval_seconds")),
-    }
+    out["budget"] = _budget(data_dir, active or "default", date) or {
+        "used_tokens": out["today"]["total_tokens"], "cap_tokens": cfg_cap, "ratio": None}
+    # 页面同时展示配置目标值和进程启动时采用的账本上限，方便判断改动是否已生效。
+    budget = out["budget"]
+    budget.update(config_cap_tokens=cfg_cap, pending=cfg_cap != budget["cap_tokens"])
+    flags = ("coldline_enabled", "recommend_enabled", "metrics_enabled")
+    out["flags"] = {key: bool(llm.get(key)) for key in flags}
+    out["flags"].update(daily_token_budget=cfg_cap,
+                        portrait_interval_seconds=_num(llm.get("portrait_interval_seconds")))
     # 用途维度开关（2026-10-25）：realtime=实时台词辅助，review=对外复盘建议。
     # 没配 = 都算开（旧行为）。
     gate = _dict_or_empty(_load_json(gate_path(data_dir)))
@@ -374,11 +305,7 @@ def read_status(data_dir: str, config_path: str, date: str) -> dict:
     return _public_status(out, secrets)
 
 
-# ================================================================ 写（P5）
-# 1. 原子写（tmp + os.replace），主 config.json 先备份 .bak。
-# 2. 只改 llm 段，config 里其余段一个字节都不碰。
-# 3. 副本必须同步：六路 watch 读 `data/watch_<tag>.config.json`，改主配置传不过去。
-
+# 配置写入只改 llm 节，旧版 watch 工具仍需同步副本。
 def _atomic_write_json(path, obj, backup=False):
     """同目录 tmp → fsync →（可选）备份 → os.replace。半截文件永远不会出现在原位。"""
     path = os.fspath(path)
@@ -411,11 +338,8 @@ def write_gate(data_dir, enabled=None, active_provider=None, actor="board",
     with file_lock(path):
         cur = _write_gate_unlocked(path, enabled, active_provider, actor, purposes, tag_off)
     # 立刻让同进程内的 2s 缓存失效，别让读接口自己打自己的脸
-    try:
-        import llm_client
-        llm_client.invalidate_gate_cache()
-    except Exception:
-        pass
+    with suppress(Exception):
+        invalidate_gate_cache()
     return cur
 
 
@@ -429,11 +353,10 @@ def _write_gate_unlocked(path, enabled, active_provider, actor, purposes, tag_of
         old = pause_generation(cur, name)
         if old is None:
             raise ValueError("运行时暂停代际损坏，保留原文件")
-        if identity is None:
-            cur[name] = old + 1
-        else:
+        if identity is not None:
             old[identity] = old.get(identity, 0) + 1
-            cur[name] = old
+        cur[name] = old if identity is not None else old + 1
+
     if enabled is not None:
         if type(enabled) is not bool:
             raise ValueError("enabled必须是布尔值")
@@ -474,7 +397,6 @@ def read_tags_off(data_dir):
 
 def automatic_status(data_dir, config_path, tag, *, is_live=None, identity_reader=None):
     """Read intent and a bounded, current process-owned worker receipt separately."""
-    from llm_client import runtime_gate
     gate = runtime_gate(data_dir, fresh=True)
     enabled = tag in (gate.get("tags_on") or []) and tag not in (gate.get("tags_off") or [])
     control = application_control(config_path, data_dir, tag=tag, automatic=True)
@@ -482,37 +404,32 @@ def automatic_status(data_dir, config_path, tag, *, is_live=None, identity_reade
     worker = {"state": "waiting_collector", "reason": "no_worker_receipt", "worker_alive": False,
               "collector_alive": False}
     try:
-        with open(os.path.join(data_dir, "llm_worker_%s.json" % tag), "rb") as handle:
-            raw = handle.read(16385)
-        if len(raw) > 16384:
-            raise ValueError
-        record = json.loads(raw)
+        record = read_bounded_json(os.path.join(data_dir, "llm_worker_%s.json" % tag), 16384)
         now = time.time()
         pid, created, observed = record.get("pid"), record.get("process_created_at"), record.get("observed_at")
         if (type(pid) is not int or pid <= 0 or record.get("room_tag") != tag
                 or not finite(created) or not finite(observed)
                 or not created <= observed <= now + 1 or now - observed > 10
                 or any(type(record.get(key)) is not bool for key in ("worker_alive", "collector_alive", "live_ready"))
-                or any(type(record.get(key)) is not int or record[key] < 0
-                       for key in ("generation", "live_generation"))):
+                or any(_nonnegative_int(record.get(key)) is None for key in ("generation", "live_generation"))):
             raise ValueError
         epoch = record.get("epoch")
-        if not (epoch is None and not record["worker_alive"]):
-            if not isinstance(epoch, list) or len(epoch) != 3 or any(type(x) is not int or x < 0 for x in epoch):
-                raise ValueError
+        if (epoch is not None or record["worker_alive"]) and not valid_epoch(epoch):
+            raise ValueError
         if identity_reader is None:
-            from anchor_manager import process_create_time
+            from scripts.process_info import process_create_time
             identity_reader = process_create_time
         actual = identity_reader(pid)
         if actual is None or abs(actual - created) > .001:
             raise ValueError
-        states = {"starting", "running", "waiting_input", "stopping", "waiting_permission", "no_key",
+        alive = record["worker_alive"]
+        active = {"running", "waiting_input"}
+        states = {"starting", *active, "stopping", "waiting_permission", "no_key",
                   "waiting_collector", "waiting_live", "stopped", "error"}
         if record.get("state") not in states:
             raise ValueError
-        if record["worker_alive"] and (any(type(record.get(key)) is not int
-                                          for key in ("thread_ident", "thread_native_id", "worker_live_generation"))
-                                       or record["worker_live_generation"] < 0):
+        if alive and (any(type(record.get(key)) is not int for key in ("thread_ident", "thread_native_id"))
+                      or _nonnegative_int(record.get("worker_live_generation")) is None):
             raise ValueError
         worker = {key: record.get(key) for key in ("state", "reason", "worker_alive", "collector_alive",
                   "pid", "process_created_at", "observed_at", "generation", "thread_ident", "thread_native_id", "epoch",
@@ -525,16 +442,15 @@ def automatic_status(data_dir, config_path, tag, *, is_live=None, identity_reade
                    "waiting_connection", "live_generation_changed"}
         if worker["reason"] not in reasons:
             worker["reason"] = "unavailable"
-        if worker["worker_alive"] and worker["epoch"] != control["epoch"]:
-            worker["state"], worker["reason"] = "stopping", "control_epoch_changed"
-        elif worker["worker_alive"] and (not worker["live_ready"]
-                                          or worker["live_generation"] != worker["worker_live_generation"]):
-            worker["state"], worker["reason"] = "stopping", "live_generation_changed"
-        elif not control["allowed"] and worker["state"] in ("starting", "running", "waiting_input"):
-            worker["state"] = "stopping" if worker["worker_alive"] else "waiting_permission"
-            worker["reason"] = control["reason"]
-        elif is_live is False and worker["state"] in ("running", "waiting_input"):
-            worker["state"], worker["reason"] = "waiting_live", "room_offline"
+        live_changed = not worker["live_ready"] or worker["live_generation"] != worker["worker_live_generation"]
+        if alive and worker["epoch"] != control["epoch"]:
+            worker.update(state="stopping", reason="control_epoch_changed")
+        elif alive and live_changed:
+            worker.update(state="stopping", reason="live_generation_changed")
+        elif not control["allowed"] and (worker["state"] == "starting" or worker["state"] in active):
+            worker.update(state="stopping" if alive else "waiting_permission", reason=control["reason"])
+        elif is_live is False and worker["state"] in active:
+            worker.update(state="waiting_live", reason="room_offline")
     except FileNotFoundError:
         pass
     except (OSError, ValueError, TypeError, AttributeError, KeyError):
@@ -629,14 +545,11 @@ def _provider_sections(config):
 def _update_provider(config, name, entry):
     """Update one provider only. Deletion leaves copy-specific settings intact."""
     llm, providers = _provider_sections(config)
-    if entry is None:
-        entry = providers.get(name)
-        if entry is not None:
-            if not isinstance(entry, dict):
-                raise ValueError("invalid_saved_config")
-            entry = copy.deepcopy(entry)
-            entry.pop("api_key", None)
-            entry.pop("key", None)
+    if entry is None and providers.get(name) is not None:
+        saved = providers[name]
+        if not isinstance(saved, dict):
+            raise ValueError("invalid_saved_config")
+        entry = {key: value for key, value in saved.items() if key not in ("api_key", "key")}
     if entry is not None:
         providers[name] = entry
     llm["providers"] = providers
@@ -644,12 +557,9 @@ def _update_provider(config, name, entry):
 
 
 def _write_confirmed(path, value):
-    try:
+    # Replacement may have succeeded even when subsequent cleanup failed.
+    with suppress(Exception):
         _atomic_write_json(path, value, backup=True)
-    except Exception:
-        # A replace can succeed before cleanup fails. Report verified contents,
-        # rather than falsely claiming that an already-published edit was lost.
-        pass
     return _load_json(path) == value
 
 
@@ -674,20 +584,17 @@ def _persist_provider(config_path, data_dir, name, draft=None, *, deleting=False
                 return result("provider_not_found")
             secrets = _provider_secrets(config, draft["api_key"] if draft else "")
             _remember_provider_secrets(config_path, secrets)
-            if draft and draft["api_key"] and _metadata_has_secret(config, {draft["api_key"]}):
-                return result("invalid")
             entry = None
             if not deleting:
-                entry = copy.deepcopy(current or {})
-                entry.update({field: draft[field] for field in ("protocol", "base_url", "model")})
+                entry = dict(current or {}, **{k: draft[k] for k in _DRAFT_FIELDS})
                 try:
-                    secret = _provider_key(draft["api_key"] or _saved_provider_key(entry))
+                    secret = _draft_key(draft, config)
                 except ValueError:
                     return result("config_error")
                 if secret:
                     entry["api_key"] = secret
                     entry.pop("key", None)
-                if any(_secret_embedded(draft, value) for value in secrets):
+                if _draft_discloses_key(draft, config, secrets):
                     return result("invalid")
             _update_provider(config, name, entry)
             if _metadata_has_secret(config, secrets):
@@ -700,15 +607,11 @@ def _persist_provider(config_path, data_dir, name, draft=None, *, deleting=False
             # Keep the canonical lock through copy publication. Only this provider
             # is changed; per-room/global gates, budgets and active choice stay put.
             for path in paths:
-                try:
-                    with file_lock(path):
-                        sub = _load_json(path)
-                        _update_provider(sub, name, copy.deepcopy(entry))
-                        if _write_confirmed(path, sub):
-                            synced += 1
-                except Exception:
-                    # Do not expose filenames, exceptions or private config bytes.
-                    continue
+                # A failed copy cannot hide later successes or expose private filenames.
+                with suppress(Exception), file_lock(path):
+                    sub = _load_json(path)
+                    _update_provider(sub, name, entry)
+                    synced += _write_confirmed(path, sub)
             return result("ok" if synced == total else "partial_sync")
     except Exception:
         return result("storage_error")
@@ -755,9 +658,8 @@ def _test_result(code, usage=None):
     result = {"ok": code == "ok", "code": code, "message": _TEST_MESSAGES[code],
               "transport": "direct"}
     if usage:
-        result["usage"] = {key: value for key, value in usage.items()
-                           if key in ("prompt_tokens", "completion_tokens", "total_tokens")
-                           and type(value) is int and 0 <= value <= 10**9}
+        result["usage"] = {key: value for key, value in usage.items() if key in (*TOKEN_FIELDS, "total_tokens")
+                           and _nonnegative_int(value) is not None and value <= 10**9}
     return result
 
 
@@ -779,6 +681,11 @@ def _provider_http_request(settings, deadline, cancelled, state):
     DNS may block below Python's socket timeout. The outer deadline returns on
     time, and the post-connect cancellation check prevents a late HTTP request.
     """
+    def apply_deadline():
+        remaining = _test_remaining(deadline, cancelled)
+        if state.get("socket") is not None:
+            state["socket"].settimeout(remaining)
+
     parts = urlsplit(settings["base_url"])
     connection_type = (http.client.HTTPSConnection if parts.scheme == "https"
                        else http.client.HTTPConnection)
@@ -787,12 +694,10 @@ def _provider_http_request(settings, deadline, cancelled, state):
         options["context"] = ssl.create_default_context()
     connection = connection_type(parts.hostname, parts.port, **options)
     state["connection"] = connection
-    try:
+    with closing(connection):
         connection.connect()
         state["socket"] = connection.sock
-        remaining = _test_remaining(deadline, cancelled)
-        if connection.sock is not None:
-            connection.sock.settimeout(remaining)
+        apply_deadline()
         payload = {"model": settings["model"],
                    "messages": [{"role": "user", "content": "Reply OK."}],
                    "max_tokens": 8, "stream": False}
@@ -801,6 +706,7 @@ def _provider_http_request(settings, deadline, cancelled, state):
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         path = (parts.path.rstrip("/") or "") + "/chat/completions"
         state["check_control"]()  # DNS/connect may have outlived a global pause.
+        apply_deadline()  # A control read can itself outlive a cancellation.
         connection.request("POST", path, body=data, headers={
             "Authorization": "Bearer " + settings["api_key"],
             "Content-Type": "application/json", "Accept": "application/json"})
@@ -811,10 +717,7 @@ def _provider_http_request(settings, deadline, cancelled, state):
             return _test_result(errors.get(response.status, "upstream_error"))
         content = bytearray()
         while True:
-            remaining = _test_remaining(deadline, cancelled)
-            wire_socket = state.get("socket")
-            if wire_socket is not None:
-                wire_socket.settimeout(remaining)
+            apply_deadline()
             chunk = response.read1(min(8192, 65537 - len(content)))
             if not chunk:
                 break
@@ -824,16 +727,13 @@ def _provider_http_request(settings, deadline, cancelled, state):
         _test_remaining(deadline, cancelled)
         try:
             record = json.loads(content)
-            choice = record["choices"][0]
-            text = choice["message"]["content"]
+            text = record["choices"][0]["message"]["content"]
             if not isinstance(text, str) or not text.strip():
-                return _test_result("upstream_error")
+                raise ValueError
             usage = record.get("usage")
         except (KeyError, IndexError, TypeError, ValueError, UnicodeError):
             return _test_result("upstream_error")
         return _test_result("ok", usage if isinstance(usage, dict) else None)
-    finally:
-        connection.close()
 
 
 def test_provider_connection(config_path, data_dir, body, *, application_guard=None):
@@ -850,8 +750,7 @@ def test_provider_connection(config_path, data_dir, body, *, application_guard=N
         return _test_result("invalid_config")
     control = application_control(config_path, data_dir)
     if not control["allowed"]:
-        return _test_result("control_unavailable" if control["reason"] == "control_unavailable"
-                            else "global_paused")
+        return _test_result(control["reason"])
     identity = (os.path.normcase(os.path.abspath(config_path)), draft["provider"])
     with _TEST_LOCKS_GUARD:
         lock = _TEST_LOCKS.setdefault(identity, threading.Lock())
@@ -863,26 +762,22 @@ def test_provider_connection(config_path, data_dir, body, *, application_guard=N
             raise _TestControlPaused("application_stopping")
         current = application_control(config_path, data_dir)
         if not current["allowed"] or current["epoch"] != control["epoch"]:
-            raise _TestControlPaused("control_unavailable" if current["reason"] == "control_unavailable"
-                                     else "global_paused")
+            raise _TestControlPaused(current["reason"] if not current["allowed"] else "global_paused")
     state = {"check_control": check_control}
 
     def run():
+        result = _test_result("network_error")
         try:
-            settings = dict(draft)
             config = _load_json(config_path)
-            secrets = _provider_secrets(config, settings["api_key"])
-            if not settings["api_key"]:
-                try:
-                    _, providers = _provider_sections(config)
-                    settings["api_key"] = _provider_key(
-                        _saved_provider_key(providers.get(settings["provider"])))
-                except ValueError:
-                    settings["api_key"] = ""
-            if (any(_secret_embedded(settings, secret) for secret in secrets)
-                    or settings["api_key"] and _metadata_has_secret(config, {settings["api_key"]})):
+            secrets = _provider_secrets(config, draft["api_key"])
+            try:
+                key = _draft_key(draft, config)
+            except ValueError:
+                key = ""
+            settings = dict(draft, api_key=key)
+            if _draft_discloses_key(settings, config, secrets):
                 result = _test_result("invalid_config")
-            elif not settings["api_key"]:
+            elif not key:
                 result = _test_result("missing_key")
             else:
                 _test_remaining(deadline, cancelled)
@@ -893,9 +788,9 @@ def test_provider_connection(config_path, data_dir, body, *, application_guard=N
         except (TimeoutError, socket.timeout):
             result = _test_result("timeout")
         except Exception:
-            result = _test_result("network_error")
+            pass  # Never expose transport exceptions, URLs or credentials.
         finally:
-            state["result"] = result if "result" in locals() else _test_result("network_error")
+            state["result"] = result
             lock.release()
             finished.set()
 
@@ -911,11 +806,9 @@ def test_provider_connection(config_path, data_dir, body, *, application_guard=N
     connection = state.get("connection")
     sock = state.get("socket") or getattr(connection, "sock", None)
     if sock is not None:
-        try:
+        with suppress(OSError):
             sock.shutdown(socket.SHUT_RDWR)
             sock.close()
-        except OSError:
-            pass
     return _test_result("timeout")
 
 
@@ -940,81 +833,66 @@ def _main(argv):
     purpose-on <realtime|review> | purpose-off <realtime|review> | budget <tokens>
     """
     import argparse
+    from datetime import date
     root = _project_root()
     data_dir = os.path.join(root, "data")
     config_path = os.path.join(root, "config.json")
-
-    ap = argparse.ArgumentParser(prog="board_llm")
-    ap.add_argument("cmd", choices=["status", "on", "off", "provider",
-                                    "config-on", "config-off", "set-key",
-                                    "purpose-on", "purpose-off", "budget"])
-    ap.add_argument("arg", nargs="?")
-    args = ap.parse_args(argv)
-
-    from datetime import datetime
-    date = datetime.now().strftime("%Y-%m-%d")
-
-    if args.cmd == "status":
-        st = read_status(data_dir, config_path, date)
-        st.pop("providers", None)
-        print(json.dumps(st, ensure_ascii=False, indent=2))
-        return 0
-    if args.cmd in ("on", "off", "purpose-on", "purpose-off"):
-        if args.cmd in ("on", "off"):
-            result = write_gate(data_dir, enabled=args.cmd == "on", actor="cli")
-        else:
-            if args.arg not in ("realtime", "review"):
-                print("用法：purpose-on|purpose-off <realtime|review>"
-                      "（realtime=实时台词辅助/画像，review=对外复盘建议）")
-                return 2
-            purposes = {args.arg: args.cmd == "purpose-on"}
-            result = write_gate(data_dir, purposes=purposes, actor="cli").get("purposes")
-        print(json.dumps(result, ensure_ascii=False))
-        print("已写入 %s（调用链 2s 内生效，无需重启）" % gate_path(data_dir))
-        return 0
-    if args.cmd == "provider":
-        if not args.arg:
-            print("用法：provider <name>")
-            return 2
-        print(json.dumps(write_gate(data_dir, active_provider=args.arg, actor="cli"),
-                         ensure_ascii=False))
-        return 0
-    if args.cmd == "budget":
-        if not args.arg:
-            print("用法：budget <每日 token 上限>（0=不设限）")
-            return 2
+    required = {
+        "provider": "provider <name>", "set-key": "set-key <provider>",
+        "budget": "budget <每日 token 上限>（0=不设限）",
+    }
+    parser = argparse.ArgumentParser(prog="board_llm")
+    parser.add_argument("cmd", choices=["status", "on", "off", "provider", "config-on", "config-off",
+                                        "set-key", "purpose-on", "purpose-off", "budget"])
+    parser.add_argument("arg", nargs="?")
+    args = parser.parse_args(argv)
+    cmd, arg = args.cmd, args.arg
+    if cmd in required and not arg:
+        print("用法：" + required[cmd])
+        return 2
+    if cmd == "status":
+        status = read_status(data_dir, config_path, date.today().isoformat())
+        status.pop("providers", None)
+        print(json.dumps(status, ensure_ascii=False, indent=2))
+    elif cmd == "budget":
         try:
-            n = int(float(args.arg))
+            tokens = int(float(arg))
         except ValueError:
-            print("不是数字：%s" % args.arg)
+            print("不是数字：%s" % arg)
             return 2
-        r = sync_llm_config(config_path, data_dir, budget=n)
-        print("日护栏 daily_token_budget=%s，同步副本 %d 份"
-              % (r["budget"], r["count"]))
+        result = sync_llm_config(config_path, data_dir, budget=tokens)
+        print("日护栏 daily_token_budget=%s，同步副本 %d 份" % (result["budget"], result["count"]))
         print("注意：账本进程启动时读一次；改完想立刻按新值算，重启对应 watch。")
-        return 0
-    if args.cmd in ("config-on", "config-off"):
-        if args.cmd == "config-off":
+    elif cmd.startswith("config-"):
+        if cmd == "config-off":
             write_gate(data_dir, enabled=False, actor="cli")
-        r = sync_llm_config(config_path, data_dir, enabled=(args.cmd == "config-on"))
-        print("默认总许可 enabled=%s，同步副本 %d 份" % (r["enabled"], r["count"]))
+        result = sync_llm_config(config_path, data_dir, enabled=cmd == "config-on")
+        print("默认总许可 enabled=%s，同步副本 %d 份" % (result["enabled"], result["count"]))
         print("config-off同时暂停运行许可；config-on不解除既有运行时暂停，需显式on。主播自动另行开启。")
-        return 0
-    if args.cmd == "set-key":
+    elif cmd == "set-key":
         import getpass
-        if not args.arg:
-            print("用法：set-key <provider>")
-            return 2
-        key = getpass.getpass("输入 %s 的 api_key（不回显）：" % args.arg)
+        key = getpass.getpass("输入 %s 的 api_key（不回显）：" % arg)
         if not key.strip():
             print("空值，已放弃")
             return 1
-        r = set_key(config_path, data_dir, args.arg, key)
-        print("已写入 config.json（.bak 已备份）并同步 %d 份副本" % r["count"])
-        return 0
-    return 2
+        result = set_key(config_path, data_dir, arg, key)
+        print("已写入 config.json（.bak 已备份）并同步 %d 份副本" % result["count"])
+    else:
+        if cmd.startswith("purpose-"):
+            if arg not in ("realtime", "review"):
+                print("用法：purpose-on|purpose-off <realtime|review>"
+                      "（realtime=实时台词辅助/画像，review=对外复盘建议）")
+                return 2
+            result = write_gate(data_dir, purposes={arg: cmd == "purpose-on"}, actor="cli").get("purposes")
+        elif cmd == "provider":
+            result = write_gate(data_dir, active_provider=arg, actor="cli")
+        else:
+            result = write_gate(data_dir, enabled=cmd == "on", actor="cli")
+        print(json.dumps(result, ensure_ascii=False))
+        if cmd != "provider":
+            print("已写入 %s（调用链 2s 内生效，无需重启）" % gate_path(data_dir))
+    return 0
 
 
 if __name__ == "__main__":
-    import sys
     sys.exit(_main(sys.argv[1:]))

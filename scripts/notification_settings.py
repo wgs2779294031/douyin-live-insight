@@ -5,7 +5,6 @@ disabled setting must never fall back to an older configured transport.
 """
 from __future__ import annotations
 
-import copy
 import json
 import os
 from pathlib import Path
@@ -86,12 +85,11 @@ def read_config(config_path):
 def effective_config(config):
     """Return private effective transport data; never send this object to a client."""
     old = config.get("feishu", {})
-    if not isinstance(old, dict):
-        old = {}
-    old_text = lambda key: old.get(key, "") if isinstance(old.get(key, ""), str) else ""
-    app = {key: old_text(key).strip() for key in ("app_id", "app_secret", "alert_chat_id", "alert_open_id")}
-    app["api_base"] = old_text("api_base").strip() or "https://open.feishu.cn"
-    app_available = bool(app["app_id"] and app["app_secret"] and (app["alert_chat_id"] or app["alert_open_id"]))
+    legacy = {key: value.strip() for key, value in old.items() if isinstance(value, str)} if isinstance(old, dict) else {}
+    app = {key: legacy.get(key, "") for key in ("app_id", "app_secret", "alert_chat_id", "alert_open_id")}
+    app["api_base"] = legacy.get("api_base") or "https://open.feishu.cn"
+    app["legacy_app_available"] = bool(app["app_id"] and app["app_secret"]
+                                       and (app["alert_chat_id"] or app["alert_open_id"]))
     notifications = config.get("notifications", {})
     if not isinstance(notifications, dict):
         raise NotificationError("configuration_unavailable")
@@ -103,13 +101,11 @@ def effective_config(config):
                 or not isinstance(saved.get("signing_secret", ""), str)):
             raise NotificationError("configuration_unavailable")
         return dict(app, enabled=saved["enabled"], transport=saved["transport"], source="explicit",
-                    webhook_url=saved.get("webhook_url", ""), signing_secret=saved.get("signing_secret", ""),
-                    legacy_app_available=app_available)
-    webhook = old_text("webhook_url").strip()
-    enabled = bool(webhook or app_available)
-    return dict(app, enabled=enabled, transport="webhook" if webhook or not app_available else "legacy_app",
-                source="legacy" if enabled else "unconfigured", webhook_url=webhook, signing_secret="",
-                legacy_app_available=app_available)
+                    webhook_url=saved.get("webhook_url", ""), signing_secret=saved.get("signing_secret", ""))
+    webhook = legacy.get("webhook_url", "")
+    enabled = bool(webhook or app["legacy_app_available"])
+    return dict(app, enabled=enabled, transport="webhook" if webhook or not enabled else "legacy_app",
+                source="legacy" if enabled else "unconfigured", webhook_url=webhook, signing_secret="")
 
 
 def public_settings(config):
@@ -166,15 +162,13 @@ def save_settings(config_path, body):
                 raise NotificationError("not_configured")
             if saved["transport"] == "legacy_app" and not current["legacy_app_available"]:
                 raise NotificationError("legacy_app_unavailable")
-        return _save_locked(config_path, copy.deepcopy(config), saved)
+        return _save_locked(config_path, config, saved)
 
 
 def clear_settings(config_path):
-    with file_lock(config_path):
-        config = read_config(config_path)
-        effective_config(config)  # Refuse malformed saved structures instead of overwriting them.
-        return _save_locked(config_path, config, {
-            "enabled": False, "transport": "webhook", "webhook_url": "", "signing_secret": ""})
+    # 沿用保存路径的锁、畸形配置检查和原子写。显式关闭，禁止回退到旧通道。
+    return save_settings(config_path, {"action": "save", "enabled": False, "transport": "webhook",
+                                       "clear_webhook": True, "clear_signing_secret": True})
 
 
 def result(code, *, settings=None):

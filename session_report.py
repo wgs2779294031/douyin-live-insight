@@ -1,26 +1,7 @@
-r"""v3.3 竞品监控规则层：场次统计 + 高能时刻标记（离线计算）。
+r"""离线读取 stats 与 danmu，输出 session_<tag>_<date>.json。
 
-为什么离线算（而不是采集中实时算）
-------------------------------------------------
-高能时刻定义（老大需求书）：「人气 + 弹幕异常跳升点，含前后文窗口」——
-「前后文窗口」天然要求跳升点**两侧**的数据都已发生；场次统计（时长/弹幕总量/
-峰值人气/峰值时刻）是结算性数据。两者都适合直播结束后从落盘文件一次算完：
-零运行时风险、31 列主链路零改动、算法可反复调参重算。
-
-输入（监控采集层产物，见 monitor.py）：
-    stats_douyin_<tag>_<date>.jsonl   人气快照（room_stats / room_user_seq）
-    danmu_douyin_<tag>_<date>.jsonl   主链路事件（danmaku/enter/like/gift）
-
-输出：
-    session_<tag>_<date>.json
-        session:    时长 / 弹幕总量 / 各类事件计数 / 峰值人气+时刻 / 累计观看PV起止
-        highlights: 跳升点列表（人气跳升 / 弹幕爆发 / 双重），每个含前后文窗口
-
-高能时刻判定（原值比值 + 绝对下限，避免小房间噪声；全部参数可调）：
-    人气跳升：当前在线 >= 前基线(此前 8 个快照的中位数) × jump_ratio
-              且增量 >= max(min_jump, 基线 × jump_min_ratio)
-    弹幕爆发：10 秒桶弹幕数 >= max(min_burst, 前 6 桶中位数 × burst_ratio)
-    相邻 120 秒内合并，保留峰值。
+以此前采样中位数及绝对增量识别人气和弹幕跳升。相邻峰值合并后，
+用跳升点两侧已落盘的弹幕补充上下文。疑似福袋仅作间接信号。
 
 用法：
     python session_report.py --tag 升学-人大周老师 --date 2026-09-30 [--dir data]
@@ -38,10 +19,9 @@ import statistics
 import time
 from bisect import bisect_left, bisect_right
 from collections import Counter, deque
-from itertools import chain
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
-from report_utils import load_jsonl as _load_jsonl, time_buckets
+from report_utils import EventLog, iter_jsonl, load_jsonl as _load_jsonl, message_times, time_buckets
 
 logger = logging.getLogger("danmu")
 
@@ -58,12 +38,7 @@ MERGE_WINDOW_S = 120        # 相邻跳升合并窗口（秒）
 CONTEXT_WINDOW_S = 60       # 前后文窗口半径（秒）
 CONTEXT_MAX_TEXTS = 10      # 每个跳升点前后文弹幕最多保留条数
 
-# —— 通道 A：疑似福袋时段（弹幕间接信号，2026-09-30 立；同日真机复核后**降级为兜底**）
-# ⚠️ 更正：先前「proto 没类 → WSS 拿不到结构化福袋事件」**不成立**。真机已实收
-#    WebcastLuckyBoxMessage / WebcastLotteryEventNewMessage / WebcastLuckyBoxRewardMessage
-#    / WebcastLotteryDrawResultEventMessage（见 protobuf/extras.py）—— 结构化事件**拿得到**。
-# 通道 A 现已降级为**兜底**：当①②③（WSS 事件 / luckybox XHR / 攒池扫描）都没采到时，
-# 才用「关键词密度 + 短文本重复度」从弹幕推断「疑似福袋时段」。它是**推断**非精确事件。
+# 通道 A 仅在结构化事件缺失时兜底，WSS 的四类真实福袋事件见 protobuf/extras.py。
 LOTTERY_KEYWORDS = ["福袋", "口令", "截屏", "抽奖", "开奖", "抢福袋", "领福袋", "中奖", "红包"]
 LOTTERY_WINDOW_S = 60       # 滑窗宽度（秒）
 LOTTERY_BASELINE_N = 6      # 基线：此前 N 个窗口
@@ -75,7 +50,7 @@ LOTTERY_REPEAT_MIN = 4      # 窗口内「同一短文本重复」次数下限�
 def _load_stats(path: str) -> List[Tuple[int, int, Optional[int]]]:
     """读人气快照 → [(ts, online, total_pv|None)]，按 ts 排序。"""
     rows: Dict[int, Tuple[int, Optional[int]]] = {}
-    for rec in _load_jsonl(path):
+    for rec in iter_jsonl(path):
         ts = int(rec.get("ts") or 0)
         online = int(rec.get("online") or 0)
         if online <= 0:
@@ -85,88 +60,70 @@ def _load_stats(path: str) -> List[Tuple[int, int, Optional[int]]]:
         # 同秒取 online 更大者；total_pv 取有值者
         prev_online, prev_pv = rows.get(ts, (0, None))
         rows[ts] = (max(online, prev_online), pv if pv is not None else prev_pv)
-    return sorted((ts, v[0], v[1]) for ts, v in rows.items())
+    return sorted((ts, *sample) for ts, sample in rows.items())
 
 
-def _danmu_buckets(danmaku_ts: List[int], bucket_s: int) -> List[Tuple[int, int]]:
+def _danmu_buckets(danmaku_ts: Iterable[int], bucket_s: int) -> List[Tuple[int, int]]:
     """弹幕时间戳 → [(桶起点 ts, 条数)]。"""
     return sorted(time_buckets(danmaku_ts, bucket_s).items())
 
 
-def _changes(samples, size):
+def _changes(samples, size, *, include_first=False):
     """以此前若干采样值的中位数为基线，不把当前峰值算进基线。"""
-    for i in range(1, len(samples)):
-        ts, value = samples[i][:2]
-        history = [row[1] for row in samples[max(0, i - size):i]]
-        baseline = statistics.median(history) if history else value
-        yield ts, value, baseline, value - baseline
+    history = deque(maxlen=size if include_first else max(0, size))
+    for i, sample in enumerate(samples):
+        ts, value = sample[:2]
+        if i or include_first:
+            baseline = statistics.median(history) if history else (0 if include_first else value)
+            yield ts, value, baseline, value - baseline
+        history.append(value)
 
 
 def _detect_online_jumps(series: List[Tuple[int, int, Optional[int]]]) -> List[Dict[str, Any]]:
     """人气跳升点检测。"""
-    jumps = []
-    for ts, online, baseline, gain in _changes(series, ONLINE_BASELINE_N):
-        if baseline <= 0:
-            continue
-        if (online >= baseline * ONLINE_JUMP_RATIO
-                and gain >= max(ONLINE_JUMP_MIN, baseline * ONLINE_JUMP_MIN_RATIO)):
-            jumps.append({
-                "ts": ts,
-                "kind": "online_jump",
-                "online_before": int(baseline),
-                "online_peak": online,
-                "online_gain": int(gain),
-            })
-    return jumps
+    return [
+        {"ts": ts, "kind": "online_jump", "online_before": int(baseline),
+         "online_peak": online, "online_gain": int(gain)}
+        for ts, online, baseline, gain in _changes(series, ONLINE_BASELINE_N)
+        if baseline > 0 and online >= baseline * ONLINE_JUMP_RATIO
+        and gain >= max(ONLINE_JUMP_MIN, baseline * ONLINE_JUMP_MIN_RATIO)
+    ]
 
 
 def _detect_danmu_bursts(buckets: List[Tuple[int, int]]) -> List[Dict[str, Any]]:
     """弹幕爆发点检测（桶中心时刻标记）。"""
-    bursts = []
-    for b_ts, count, baseline, gain in _changes(buckets, DANMU_BASELINE_N):
-        if (count >= max(DANMU_BURST_MIN, baseline * DANMU_BURST_RATIO)
-                and gain >= DANMU_BURST_MIN // 2):
-            bursts.append({
-                "ts": b_ts + DANMU_BUCKET_S // 2,
-                "kind": "danmaku_burst",
-                "rate_before_per10s": int(baseline),
-                "rate_peak_per10s": count,
-            })
-    return bursts
+    return [
+        {"ts": ts + DANMU_BUCKET_S // 2, "kind": "danmaku_burst",
+         "rate_before_per10s": int(baseline), "rate_peak_per10s": count}
+        for ts, count, baseline, gain in _changes(buckets, DANMU_BASELINE_N)
+        if count >= max(DANMU_BURST_MIN, baseline * DANMU_BURST_RATIO)
+        and gain >= DANMU_BURST_MIN // 2
+    ]
 
 
 def _detect_lottery_suspects(danmaku_records: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """通道 A：用弹幕间接识别「疑似福袋时段」（推断，非精确事件）。
-
-    判据（两个都要满足，避免把日常提到「红包」的闲聊误判）：
-    1. 60 秒滑窗内命中 LOTTERY_KEYWORDS 的弹幕 >= max(LOTTERY_MIN_HITS, 基线中位数×3)；
-    2. 该窗口内存在**同一短文本重复 >= LOTTERY_REPEAT_MIN 次**（口令弹幕的强特征）。
-
-    输出：{ts, kind: "lottery_suspect", keyword_hits, top_repeated_text, repeat_count,
-           window_seconds, window_texts}
-    """
+    """按关键词密度和短口令重复次数识别疑似福袋，保留零命中窗口作基线。"""
     recs = [r for r in danmaku_records if r.get("ts")]
     if not recs:
         return []
     recs.sort(key=lambda r: r["ts"])
-    # 按 60s 滑窗（步长 15s）统计
-    # 整场只做一次关键词匹配，窗口仍从第一条弹幕开始，包含零命中窗口。
+    # 每 15 秒滑动一次，整场只匹配一次关键词。
     times, texts = [], []
     for r in recs:
         text = (r.get("text") or "").strip()
         if any(k in text for k in LOTTERY_KEYWORDS):
             times.append(r["ts"])
             texts.append(text)
-    history = deque(maxlen=LOTTERY_BASELINE_N)
+
+    def windows():
+        ws = recs[0]["ts"]
+        while ws <= recs[-1]["ts"]:
+            first = bisect_left(times, ws)
+            yield (ws + LOTTERY_WINDOW_S // 2, first), bisect_left(times, ws + LOTTERY_WINDOW_S) - first
+            ws += 15
+
     deduped: List[Dict[str, Any]] = []
-    ws = recs[0]["ts"]
-    while ws <= recs[-1]["ts"]:
-        first = bisect_left(times, ws)
-        hits = bisect_left(times, ws + LOTTERY_WINDOW_S) - first
-        baseline = statistics.median(history) if history else 0
-        history.append(hits)
-        center = ws + LOTTERY_WINDOW_S // 2
-        ws += 15
+    for (center, first), hits, baseline, _ in _changes(windows(), LOTTERY_BASELINE_N, include_first=True):
         if hits < max(LOTTERY_MIN_HITS, baseline * LOTTERY_RATIO):
             continue
         # 口令一般很短；同频时保留最先出现的一条。
@@ -194,11 +151,7 @@ def _merge_highlights(jumps: List[Dict[str, Any]],
                       bursts: List[Dict[str, Any]],
                       suspects: Optional[List[Dict[str, Any]]] = None
                       ) -> List[Dict[str, Any]]:
-    """各类跳升按时间相邻合并（≤ MERGE_WINDOW_S）。
-
-    kind 命名：单类原样；{online_jump, danmaku_burst} 两类合并 → "both"（历史行为）；
-    出现第三类（lottery_suspect）时用 "+" 连接全部类别名。
-    """
+    """合并相邻峰值。人气和弹幕合并沿用 both，其他组合按类别名排序连接。"""
     merged = []
     previous_ts = None
     for p in sorted(jumps + bursts + (suspects or []), key=lambda point: point["ts"]):
@@ -246,50 +199,35 @@ def _attach_context(highlights: List[Dict[str, Any]],
         h["window_texts"] = [r.get("text", "") for r in sample]
 
 
-def compute_session(stats_path: str, danmu_path: str,
-                    room_tag: str = "") -> Dict[str, Any]:
-    """主计算：读两个 jsonl → 场次统计 + 高能时刻。纯函数（不含 IO 输出）。"""
+def compute_session(stats_path: str, danmu_path: str, room_tag: str = "",
+                    *, events=None) -> Dict[str, Any]:
+    """场次统计 + 高能时刻。日报现算时可传入同一批事件，避免重读文件。"""
     series = _load_stats(stats_path)
-    events = _load_jsonl(danmu_path)
-    danmaku = [e for e in events if e.get("type") == "danmaku"]
-    danmaku_ts = [int(e["ts"]) for e in danmaku if e.get("ts")]
-
-    # —— 场次统计（全部为落盘原值聚合，无推断）
-    start_ts = end_ts = 0
-    for ts in chain((s[0] for s in series), (int(e.get("ts") or 0) for e in events)):
-        if ts > end_ts:
-            end_ts = ts
-        if ts > 0 and (not start_ts or ts < start_ts):
-            start_ts = ts
-    type_counts = dict(Counter(e.get("type") or "?" for e in events))
-
-    pvs = [s[2] for s in series if s[2] is not None]
+    if not isinstance(events, EventLog):
+        events = EventLog(iter_jsonl(danmu_path) if events is None else events)
+    danmaku = events.messages
+    online_start = next((ts for ts, _, _ in series if ts > 0), 0)
+    start_ts = min(filter(bool, (online_start, events.start)), default=0)
+    end_ts = max(events.end, series[-1][0]) if series else events.end
+    pvs = [pv for _, _, pv in series if pv is not None]
     session: Dict[str, Any] = {
-        "session_id": None,  # 由调用方/元数据补
-        "room_tag": room_tag,
-        "start_ts": start_ts,
-        "end_ts": end_ts,
-        "event_total": len(events),
-        "type_counts": type_counts,
-        "danmaku_total": type_counts.get("danmaku", 0),
+        "session_id": None, "room_tag": room_tag,
+        "start_ts": start_ts, "end_ts": end_ts,
+        "event_total": events.total, "type_counts": dict(events.counts),
+        "danmaku_total": len(danmaku),
     }
     if start_ts:
         session["duration_seconds"] = end_ts - start_ts
     if series:
-        peak = max(series, key=lambda s: s[1])
-        session["online_peak"] = peak[1]
-        session["online_peak_ts"] = peak[0]
-        session["online_first"] = series[0][1]
-        session["online_last"] = series[-1][1]
-        session["online_samples"] = len(series)
+        peak_ts, peak, _ = max(series, key=lambda s: s[1])
+        session.update(online_peak=peak, online_peak_ts=peak_ts, online_first=series[0][1],
+                       online_last=series[-1][1], online_samples=len(series))
     if pvs:
-        session["total_pv_first"] = pvs[0]
-        session["total_pv_last"] = pvs[-1]
-        session["total_pv_max"] = max(pvs)
+        session.update(total_pv_first=pvs[0], total_pv_last=pvs[-1], total_pv_max=max(pvs))
 
     # —— 高能时刻
     jumps = _detect_online_jumps(series)
-    bursts = _detect_danmu_bursts(_danmu_buckets(danmaku_ts, DANMU_BUCKET_S))
+    bursts = _detect_danmu_bursts(_danmu_buckets(message_times(danmaku), DANMU_BUCKET_S))
     suspects = _detect_lottery_suspects(danmaku)   # 通道 A：疑似福袋时段（推断）
     highlights = _merge_highlights(jumps, bursts, suspects)
     _attach_context(highlights, danmaku)
@@ -362,23 +300,22 @@ def main() -> int:
     ap.add_argument("--out", default=None, help="输出 JSON 路径（默认 session_<tag>_<date>.json）")
     args = ap.parse_args()
 
-    stats_path, danmu_path = args.stats, args.danmu
-    if not (stats_path and danmu_path):
-        if not args.tag:
-            # 无 --tag：扫描目录里所有 stats 文件，逐个生成
-            pattern = os.path.join(args.dir, f"stats_{args.platform}_*_{args.date}.jsonl")
-            files = sorted(glob.glob(pattern))
-            if not files:
-                logger.error("目录 %s 下找不到 stats_%s_*_%s.jsonl", args.dir,
-                             args.platform, args.date)
-                return 1
-            rc = 0
-            for fp in files:
-                name = os.path.basename(fp)[len(f"stats_{args.platform}_"):-len(f"_{args.date}.jsonl")]
-                rc = rc or _run_one(args, fp, None, name)
+    if args.stats and args.danmu:
+        return _run_one(args, args.stats, args.danmu, args.tag)
+    if args.tag:
+        return _run_one(args, *discover_inputs(args.dir, args.platform, args.tag, args.date), args.tag)
+
+    # 无 --tag：逐个生成，首个失败即退出。
+    prefix, suffix = f"stats_{args.platform}_", f"_{args.date}.jsonl"
+    files = sorted(glob.glob(os.path.join(args.dir, prefix + "*" + suffix)))
+    if not files:
+        logger.error("目录 %s 下找不到 stats_%s_*_%s.jsonl", args.dir, args.platform, args.date)
+        return 1
+    for fp in files:
+        rc = _run_one(args, fp, None, os.path.basename(fp)[len(prefix):-len(suffix)])
+        if rc:
             return rc
-        stats_path, danmu_path = discover_inputs(args.dir, args.platform, args.tag, args.date)
-    return _run_one(args, stats_path, danmu_path, args.tag)
+    return 0
 
 
 def _run_one(args, stats_path: Optional[str], danmu_path: Optional[str],

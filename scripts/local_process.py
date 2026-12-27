@@ -14,7 +14,7 @@ _ROOT = str(Path(__file__).resolve().parents[1])
 if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 
-from backfill_tasks import process_identity, process_parent_pid
+from scripts.process_info import process_identity, process_parent_pid
 from scripts.record_io import identity_valid
 from windows_job import spawn_in_job
 

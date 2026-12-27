@@ -8,7 +8,6 @@ from __future__ import annotations
 from contextlib import contextmanager
 from copy import deepcopy as _clone
 from datetime import date as Date
-import ctypes
 import hashlib
 import json
 import os
@@ -22,11 +21,14 @@ import unicodedata
 import uuid
 
 from file_lock import atomic_bytes, file_lock
-from llm_client import application_control, canonical_llm_source
-from scripts.process_info import windows_identity
+from llm_client import (PROVIDER_REQUIRED, _token_count, application_control, canonical_llm_source,
+                        customer_block_reason, provider_settings, valid_epoch as _valid_epoch)
+from scripts.process_info import process_identity, process_parent_pid, windows_identity
 from scripts.record_io import finite, identity_valid
 
 SCHEMA = 1
+_UNCHANGED = object()
+_MAX_MANIFEST_BYTES = 8 * 1024 * 1024
 LAUNCH_ENV = "DOUYIN_BACKFILL_LAUNCH_TOKEN"
 DEFAULT_PARAMETERS = {"every": 120, "min_danmaku": 1, "max_calls": 40}
 ACTIVE = {"starting", "running"}
@@ -50,60 +52,6 @@ class TaskNotFound(TaskError):
         super().__init__("task_not_found", "没有找到对应任务。")
 
 
-def process_identity(pid):
-    """alive/dead/unknown, with an OS creation identity (never a PID alone)."""
-    if type(pid) is not int or pid <= 0:
-        return {"state": "dead", "pid": pid, "created": None}
-    if os.name == "nt":
-        return windows_identity(pid)
-    try:
-        text = Path(f"/proc/{pid}/stat").read_text(encoding="ascii").rsplit(")", 1)[1].split()
-        if text[0] == "Z":
-            return {"state": "dead", "pid": pid, "created": None}
-        boot = next(int(line.split()[1]) for line in Path("/proc/stat").read_text().splitlines()
-                    if line.startswith("btime "))
-        return {"state": "alive", "pid": pid,
-                "created": boot + int(text[19]) / os.sysconf("SC_CLK_TCK")}
-    except FileNotFoundError:
-        return {"state": "dead", "pid": pid, "created": None}
-    except Exception:
-        return {"state": "unknown", "pid": pid, "created": None}
-
-
-def process_parent_pid(pid):
-    """Read only the selected process' parent (Windows venv redirector support)."""
-    if os.name != "nt":
-        try:
-            return int(Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[1])
-        except Exception:
-            return None
-    try:
-        from ctypes import wintypes
-        class BasicInfo(ctypes.Structure):
-            _fields_ = [("reserved", ctypes.c_void_p), ("peb", ctypes.c_void_p),
-                        ("reserved2", ctypes.c_void_p * 2), ("unique_pid", ctypes.c_size_t),
-                        ("parent_pid", ctypes.c_size_t)]
-        api = ctypes.WinDLL("kernel32", use_last_error=True)
-        api.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-        api.OpenProcess.restype = wintypes.HANDLE
-        api.CloseHandle.argtypes = [wintypes.HANDLE]
-        handle = api.OpenProcess(0x1000 | 0x0400, False, pid)
-        if not handle:
-            return None
-        try:
-            native = ctypes.WinDLL("ntdll")
-            native.NtQueryInformationProcess.argtypes = [wintypes.HANDLE, wintypes.ULONG,
-                                                        ctypes.c_void_p, wintypes.ULONG, ctypes.c_void_p]
-            value = BasicInfo()
-            if native.NtQueryInformationProcess(handle, 0, ctypes.byref(value), ctypes.sizeof(value), None) != 0:
-                return None
-            return int(value.parent_pid) if value.unique_pid == pid else None
-        finally:
-            api.CloseHandle(handle)
-    except Exception:
-        return None
-
-
 def _same_identity(left, right):
     return (isinstance(left, dict) and isinstance(right, dict)
             and left.get("state") == right.get("state") == "alive"
@@ -117,21 +65,38 @@ def _valid_identity(value):
     return value is None or identity_valid(value)
 
 
-def _valid_epoch(value):
-    return isinstance(value, list) and len(value) == 3 and all(type(item) is int and item >= 0 for item in value)
+def valid_day(value):
+    try:
+        return isinstance(value, str) and Date.fromisoformat(value).isoformat() == value
+    except (TypeError, ValueError):
+        return False
+
+
+def read_manifest(path, *, usage=False):
+    """Share only the envelope. A usage read cannot reconcile or update a lease."""
+    if path.is_symlink() or path.stat().st_size > _MAX_MANIFEST_BYTES:
+        raise ValueError
+    with path.open("rb") as stream:
+        raw = stream.read(_MAX_MANIFEST_BYTES + 1)
+    if len(raw) > _MAX_MANIFEST_BYTES:
+        raise ValueError
+    value = json.loads(raw.decode("utf-8-sig") if usage else raw)
+    runs = value["runs"]
+    if not isinstance(runs, list) or any(not isinstance(row, dict)
+                                         or not isinstance(row.get("task_id"), str) for row in runs):
+        raise ValueError
+    return value
 
 
 def _parameters(value):
     if value is None:
         value = {}
-    if not isinstance(value, dict) or set(value) - set(DEFAULT_PARAMETERS):
-        raise TaskError("invalid_parameters", "画像参数无效。")
-    result = dict(DEFAULT_PARAMETERS, **value)
     limits = {"every": (1, 86400), "min_danmaku": (0, 100000), "max_calls": (1, 10000)}
-    if any(type(result[key]) is not int or not low <= result[key] <= high
-           for key, (low, high) in limits.items()):
-        raise TaskError("invalid_parameters", "画像参数无效。")
-    return result
+    if isinstance(value, dict) and value.keys() <= limits.keys():
+        result = dict(DEFAULT_PARAMETERS, **value)
+        if all(type(result[k]) is int and low <= result[k] <= high for k, (low, high) in limits.items()):
+            return result
+    raise TaskError("invalid_parameters", "画像参数无效。")
 
 
 class TaskStore:
@@ -163,9 +128,10 @@ class TaskStore:
         return identity
 
     def _candidate_belongs(self, candidate, launch):
-        if not candidate or not _same_identity(self._identity(candidate["pid"]), candidate):
-            return False
-        if not _same_identity(self._identity(launch["pid"]), launch):
+        def current():
+            return all(_same_identity(self._identity(row["pid"]), row) for row in (candidate, launch))
+
+        if not candidate or not current():
             return False
         if candidate["pid"] == launch["pid"]:
             return _same_identity(candidate, launch)
@@ -175,9 +141,7 @@ class TaskStore:
             parent = self._parent_reader(candidate["pid"])
         except Exception:
             return False
-        return (parent == launch["pid"]
-                and _same_identity(self._identity(candidate["pid"]), candidate)
-                and _same_identity(self._identity(launch["pid"]), launch))
+        return parent == launch["pid"] and current()  # No PID reuse during parent lookup.
 
     def _spawn_identity(self, process):
         """Bind the original Popen process once; never adopt a recycled PID."""
@@ -194,13 +158,10 @@ class TaskStore:
         if not 1 <= len(tag) <= 100 or tag.endswith(".") or re.search(r'[\x00-\x1f<>:"/\\|?*]', tag):
             raise TaskError("invalid_tag", "主播标识无效。")
         tag = unicodedata.normalize("NFC", tag)
-        if tag.split(".")[0].upper() in {"CON", "PRN", "AUX", "NUL", *[f"COM{i}" for i in range(1, 10)], *[f"LPT{i}" for i in range(1, 10)]}:
+        if re.fullmatch(r"CON|PRN|AUX|NUL|(?:COM|LPT)[1-9]", tag.split(".")[0].upper()):
             raise TaskError("invalid_tag", "主播标识无效。")
-        try:
-            if not isinstance(date, str) or Date.fromisoformat(date).isoformat() != date:
-                raise ValueError
-        except (TypeError, ValueError):
-            raise TaskError("invalid_date", "日期必须是有效的YYYY-MM-DD。") from None
+        if not valid_day(date):
+            raise TaskError("invalid_date", "日期必须是有效的YYYY-MM-DD。")
         key = {"data_root": os.path.normcase(str(self.data_dir)), "tag_key": tag.casefold(),
                "data_date": date}
         digest = hashlib.sha256(json.dumps(key, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
@@ -214,40 +175,27 @@ class TaskStore:
 
     def _read(self, path):
         try:
-            if path.is_symlink():
-                raise ValueError
-            content = path.read_bytes()
-        except FileNotFoundError:
-            return None
-        except Exception:
-            raise TaskError() from None
-        try:
-            if len(content) > 8 * 1024 * 1024:
-                raise ValueError
-            value = json.loads(content)
-            if (not isinstance(value, dict) or value.get("schema") != SCHEMA
-                    or value.get("kind") != "portrait_backfill"
-                    or not isinstance(value.get("resource"), dict)
-                    or value["resource"].get("digest") != path.stem
-                    or value["resource"].get("data_root") != os.path.normcase(str(self.data_dir))
-                    or not isinstance(value.get("runs"), list)
+            try:
+                value = read_manifest(path)
+            except FileNotFoundError:
+                return None
+            resource = value.get("resource")
+            if (value.get("schema") != SCHEMA or value.get("kind") != "portrait_backfill"
+                    or not isinstance(resource, dict) or resource.get("digest") != path.stem
+                    or resource.get("data_root") != os.path.normcase(str(self.data_dir))
                     or not isinstance(value.get("requests"), dict)):
                 raise ValueError
             ids = set()
             for run in value["runs"]:
-                if not isinstance(run, dict):
-                    raise ValueError
-                task_id, lease = run.get("task_id"), run.get("lease")
+                task_id, lease = run["task_id"], run["lease"]
                 if (self._path(task_id) != path or task_id in ids
                         or run.get("status") not in ACTIVE | TERMINAL
                         or not isinstance(lease, dict)
-                        or not isinstance(run.get("counts"), dict)
-                        or any(not isinstance(key, str) or type(item) is not int or item < 0
-                               for key, item in run["counts"].items())
+                        or not isinstance(run["counts"], dict)
+                        or any(_token_count(item) is None for item in run["counts"].values())
                         or not _valid_epoch(run.get("control_epoch"))
-                        or type(run.get("may_have_sent")) is not bool
-                        or type(run.get("dispatch_settled")) is not bool
-                        or type(run.get("dispatch_count")) is not int or run["dispatch_count"] < 0
+                        or any(type(run[key]) is not bool for key in ("may_have_sent", "dispatch_settled"))
+                        or _token_count(run["dispatch_count"]) is None
                         or not _valid_identity(run.get("owner"))
                         or any(type(lease.get(flag)) is not bool for flag in ("ack", "revoked", "released"))
                         or not isinstance(lease.get("token"), str) or not 32 <= len(lease["token"]) <= 128
@@ -273,7 +221,7 @@ class TaskStore:
             if self.directory.resolve() != self.directory or path.is_symlink():
                 raise OSError
             content = json.dumps(value, ensure_ascii=False, sort_keys=True, allow_nan=False).encode("utf-8")
-            if len(content) > 8 * 1024 * 1024:
+            if len(content) > _MAX_MANIFEST_BYTES:
                 raise ValueError
             atomic_bytes(path, content, directory=self.directory)
             if path.read_bytes() != content:
@@ -302,10 +250,8 @@ class TaskStore:
         try:
             from llm_service import load_llm_config
             cfg = load_llm_config(self.config_path)
-            rows = {name: {key: str(row.get(key) or "").strip()
-                           for key in ("api_key", "base_url", "model", "protocol")}
-                    for name, row in cfg.providers.items() if isinstance(row, dict)}
-            if not any(all(row[key] for key in ("api_key", "base_url", "model")) for row in rows.values()):
+            rows = {name: provider_settings(row) for name, row in cfg.providers.items() if isinstance(row, dict)}
+            if not any(all(row[key] for key in PROVIDER_REQUIRED) for row in rows.values()):
                 return None
             return hashlib.sha256(json.dumps({"providers": rows, "active": cfg.active_provider,
                                             "timeout_seconds": cfg.timeout_seconds,
@@ -329,35 +275,35 @@ class TaskStore:
     def _reconcile(self, manifest):
         changed = False
         for run in manifest["runs"]:
-            if run["status"] not in ACTIVE and not (run["status"] == "unknown" and run.get("reason") == "owner_identity_unknown"):
+            retry = run["status"] == "unknown" and run.get("reason") == "owner_identity_unknown"
+            if run["status"] not in ACTIVE and not retry:
                 continue
-            lease = run["lease"]
-            owner_state = self._owner_state(run)
-            if not lease.get("ack") and (owner_state == "dead" or self._now() > lease["deadline"]):
+            lease, state = run["lease"], self._owner_state(run)
+            if not lease["ack"]:
+                if state != "dead" and self._now() <= lease["deadline"]:
+                    continue
                 lease.update(revoked=True, released=True)
                 run.update(status="unknown", reason="startup_ack_timeout", finished_at=self._now())
-                changed = True
-            elif lease.get("ack") and owner_state != "alive":
-                known_interruption = owner_state == "dead" and run.get("dispatch_settled") is True
-                state = "interrupted" if known_interruption else "unknown"
-                reason = ("owner_exited" if known_interruption else "owner_exited_unknown"
-                          if owner_state == "dead" else "owner_identity_unknown")
-                finished = self._now() if owner_state == "dead" else None
-                if (run["status"] != state or run.get("reason") != reason
-                        or owner_state == "dead" and run.get("finished_at") is None
-                        or owner_state == "unknown" and run.get("finished_at") is not None):
-                    run.update(status=state, reason=reason, finished_at=finished)
-                    changed = True
+            elif state == "unknown":
+                # Keep a transient lookup failure open for an in-flight result.
+                if retry and run.get("finished_at") is None:
+                    continue
+                run.update(status="unknown", reason="owner_identity_unknown", finished_at=None)
+            elif state == "dead":
+                settled = run["dispatch_settled"]
+                run.update(status="interrupted" if settled else "unknown",
+                           reason="owner_exited" if settled else "owner_exited_unknown", finished_at=self._now())
+            else:
+                continue
+            changed = True
         return changed
 
     def _public(self, run, tag=None):
         state = self._owner_state(run)
-        raw_counts = run["counts"]
-        counts = dict(raw_counts)
-        counts.update(windows=raw_counts.get("windows_seen", raw_counts.get("windows", 0)),
-                      generate_calls=raw_counts.get("calls", 0))
-        for name in ("windows_total", "ok", "fail", "skipped", "unknown"):
-            counts.setdefault(name, 0)
+        counts = dict.fromkeys(("windows_total", "ok", "fail", "skipped", "unknown"), 0)
+        counts.update(run["counts"])
+        counts.update(windows=counts.get("windows_seen", counts.get("windows", 0)),
+                      generate_calls=counts.get("calls", 0))
         raw_input, raw_output = run.get("input"), run.get("output")
         processed = _clone(run.get("processed")) if isinstance(run.get("processed"), dict) else {}
         for name in ("current_window_ts", "processed_ts_end"):
@@ -414,13 +360,11 @@ class TaskStore:
                     pass
         except OSError:
             raise TaskError() from None
-        if not nonempty and not old_owner and not old_log:
-            return None
-        return {"task_id": None, "type": "portrait_backfill", "tag": tag, "data_date": date,
-                "state": "legacy_unverified", "status": "legacy_unverified", "counts": {},
-                "input": None, "output": {"path": output.name} if nonempty else None,
-                "reason": "legacy_unverified", "can_redo": not owner_uncertain,
-                "owner_active": None if owner_uncertain else False}
+        if nonempty or old_owner or old_log:
+            return dict(self._not_requested(tag, date), type="portrait_backfill",
+                        state="legacy_unverified", status="legacy_unverified", reason="legacy_unverified",
+                        output={"path": output.name} if nonempty else None,
+                        can_redo=not owner_uncertain, owner_active=None if owner_uncertain else False)
 
     def _reserve(self, tag, date, force, parameters, request_id, inline):
         tag, date, digest, resource = self._resource(tag, date)
@@ -457,8 +401,9 @@ class TaskStore:
                 return self._response(run, tag=tag), None
             control = application_control(self.config_path, str(self.data_dir), purpose="review")
             fingerprint = self._credentials()
-            reason = "" if control["allowed"] and fingerprint else control["reason"] if not control["allowed"] else "no_credentials"
+            reason = control["reason"] if not control["allowed"] else "" if fingerprint else "no_credentials"
             token, now = secrets.token_urlsafe(32), self._now()
+            owner = identity if inline else None
             run = {"task_id": f"bf_{digest}_{uuid.uuid4().hex}", "tag": tag, "data_date": date,
                    "parameters": parameters, "status": "blocked" if reason else "running" if inline else "starting",
                    "reason": reason, "submitted_at": now, "started_at": now if inline and not reason else None,
@@ -467,9 +412,8 @@ class TaskStore:
                    "counts": {"ok": 0, "fail": 0, "skipped": 0, "windows": 0, "calls": 0},
                    "input": None, "output": None, "processed": 0, "may_have_sent": False,
                    "dispatch_count": 0, "dispatch_settled": True,
-                   "owner": identity if inline else None,
-                   "lease": {"token": token, "launcher": identity, "candidate": identity if inline else None,
-                             "expected": identity if inline else None, "ack": inline,
+                   "owner": owner,
+                   "lease": {"token": token, "launcher": identity, "candidate": owner, "expected": owner, "ack": inline,
                              "revoked": bool(reason), "released": bool(reason), "deadline": now + 10}}
             manifest["runs"].append(run)
             manifest["requests"][request_id] = run["task_id"]
@@ -483,10 +427,9 @@ class TaskStore:
 
     @staticmethod
     def _find_run(manifest, task_id):
-        if manifest is not None:
-            for row in manifest["runs"]:
-                if row["task_id"] == task_id:
-                    return row
+        for row in manifest["runs"] if manifest is not None else ():
+            if row["task_id"] == task_id:
+                return row
         raise TaskNotFound()
 
     @staticmethod
@@ -531,9 +474,18 @@ class TaskStore:
         path = self._path(task_id)
         with self._locked(path) as manifest:
             run = self._find_run(manifest, task_id)
-            change(run)
-            self._write(path, manifest)
+            # Only an explicit read-only outcome can skip durable publication.
+            # A callback returning None (including dict.update) always commits.
+            if change(run) is not _UNCHANGED:
+                self._write(path, manifest)
             return _clone(run)
+
+    def _starting_lease(self, run, token, *, claiming=False):
+        lease = run["lease"]
+        if (lease["token"] != token or lease["revoked"] or claiming and lease["released"]
+                or run["status"] != "starting" or self._now() > lease["deadline"]):
+            raise TaskError("task_blocked", "启动租约已失效，未执行模型。" if claiming else "启动交接已失效。")
+        return lease
 
     def claim(self, task_id, launch_token=None, timeout=10):
         token = launch_token or os.environ.get(LAUNCH_ENV, "")
@@ -541,19 +493,19 @@ class TaskStore:
             raise TaskError("invalid_launch_token", "执行租约无效。")
         identity = self._self()
         until = time.monotonic() + max(0, min(float(timeout), 10))
+        def candidate(run):
+            lease = self._starting_lease(run, token, claiming=True)
+            if lease.get("candidate") and not _same_identity(lease["candidate"], identity):
+                raise TaskError("task_owned", "任务已由另一执行器持有。")
+            if lease.get("candidate") == identity and not lease["ack"]:
+                return _UNCHANGED  # Polling still checks the token, deadline and identity.
+            lease["candidate"] = identity
+            if lease["ack"]:
+                if not _same_identity(lease.get("expected"), identity):
+                    raise TaskError("task_owned", "子进程身份未确认。")
+                run.update(owner=identity, status="running", started_at=self._now())
+
         while True:
-            def candidate(run):
-                lease = run["lease"]
-                if (lease.get("token") != token or lease.get("revoked") or lease.get("released")
-                        or run["status"] != "starting" or self._now() > lease["deadline"]):
-                    raise TaskError("task_blocked", "启动租约已失效，未执行模型。")
-                if lease.get("candidate") and not _same_identity(lease["candidate"], identity):
-                    raise TaskError("task_owned", "任务已由另一执行器持有。")
-                lease["candidate"] = identity
-                if lease.get("ack"):
-                    if not _same_identity(lease.get("expected"), identity):
-                        raise TaskError("task_owned", "子进程身份未确认。")
-                    run.update(owner=identity, status="running", started_at=self._now())
             run = self._update(task_id, candidate)
             if run["status"] == "running":
                 result = TaskRun(self, run, token)
@@ -596,12 +548,11 @@ class TaskStore:
             until = time.monotonic() + 10
             def acknowledge(run):
                 nonlocal acked
-                lease = run["lease"]
-                if (lease.get("token") != token or lease.get("revoked")
-                        or run["status"] != "starting" or self._now() > lease["deadline"]):
-                    raise TaskError("task_blocked", "启动交接已失效。")
+                lease = self._starting_lease(run, token)
                 candidate = lease.get("candidate")
                 acked = self._candidate_belongs(candidate, child)
+                if not acked and lease.get("spawn_process") == child:
+                    return _UNCHANGED
                 lease["spawn_process"] = child
                 if acked:
                     lease.update(expected=candidate, ack=True)
@@ -647,17 +598,9 @@ class TaskRun:
 
     def _permission(self, run):
         self._owned(run)
-        if os.environ.get("DY_CUSTOMER_CONTEXT"):
-            try:
-                from scripts.local_context import load_customer_context, customer_stop_requested
-                context = load_customer_context()
-                if (Path(context["config"]).resolve() != Path(self.store.config_path).resolve()
-                        or Path(context["data"]).resolve() != self.store.data_dir.resolve()):
-                    return "application_context_changed"
-                if customer_stop_requested(context, allow_parent=True, strict=True):
-                    return "application_stopping"
-            except (OSError, ValueError, TypeError):
-                return "application_context_unavailable"
+        blocked = customer_block_reason(self.store.config_path, self.store.data_dir)
+        if blocked:
+            return blocked
         if run["status"] != "running" or run["lease"].get("released"):
             return "task_blocked"
         control = application_control(self.store.config_path, str(self.store.data_dir), purpose="review")
@@ -669,47 +612,43 @@ class TaskRun:
             return "credentials_changed"
         return ""
 
-    def guard(self):
+    def _check(self, *, mark=False):
         if self.stop_reason:
             return False
+
+        def check(run):
+            reason = self._permission(run)
+            if reason or self.stop_reason:
+                self.stop_reason = self.stop_reason or reason
+                if mark or run["status"] not in ACTIVE:
+                    return _UNCHANGED
+                run.update(status="blocked", reason=self.stop_reason)
+            elif mark:
+                run.update(may_have_sent=True, dispatch_settled=False,
+                           dispatch_count=run["dispatch_count"] + 1, last_dispatch_at=self.store._now())
+            else:
+                return _UNCHANGED
+
         try:
-            path = self.store._path(self.task_id)
-            with self.store._locked(path) as manifest:
-                run = self.store._find_run(manifest, self.task_id)
-                reason = self._permission(run)
-                if reason:
-                    self.stop_reason = reason
-                    if run["status"] in ACTIVE:
-                        run.update(status="blocked", reason=reason)
-                        self.store._write(path, manifest)
-                self._record = _clone(run)
+            current = self.store._update(self.task_id, check)
+            if not (mark and self.stop_reason):
+                self._record = current
             return not self.stop_reason
         except TaskError as error:
             self.stop_reason = error.code
             return False
 
+    def guard(self):
+        return self._check()
+
     def before_send(self, provider="", model=""):
-        if not self.guard():
-            return False
-        try:
-            def mark(run):
-                reason = self._permission(run)
-                if reason:
-                    self.stop_reason = reason
-                    raise TaskError("task_blocked")
-                run.update(may_have_sent=True, dispatch_settled=False,
-                           dispatch_count=run["dispatch_count"] + 1,
-                           last_dispatch_at=self.store._now())
-            self._record = self.store._update(self.task_id, mark)
-            return True
-        except TaskError as error:
-            self.stop_reason = self.stop_reason or error.code
-            return False
+        # Recheck ownership under the same lock that makes dispatch durable.
+        return self.guard() and self._check(mark=True)
 
     def _fields(self, run, counts=None, input_snapshot=None, output_ref=None,
                 dispatch_settled=None, processed=None, **values):
         if counts is not None:
-            if not isinstance(counts, dict) or any(type(value) is not int or value < 0 for value in counts.values()):
+            if not isinstance(counts, dict) or any(_token_count(value) is None for value in counts.values()):
                 raise TaskError("invalid_progress", "任务计数无效。")
             run["counts"].update(counts)
         for key, value in (("input", input_snapshot), ("output", output_ref), ("processed", processed)):
@@ -742,7 +681,7 @@ class TaskRun:
             if state is None and (finished or run["lease"].get("released")):
                 raise TaskError("task_finished", "任务已经结束，不能改写历史进度。")
             if finished:
-                return
+                return _UNCHANGED
             self._fields(run, **values)
             if state is not None:
                 chosen = "unknown" if self.stop_reason == "task_state_unavailable" else state

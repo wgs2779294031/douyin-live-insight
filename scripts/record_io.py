@@ -8,6 +8,7 @@ import hashlib
 import json
 import math
 import os
+import re
 
 
 class RecordError(ValueError):
@@ -42,6 +43,11 @@ def identity_valid(value):
     return (isinstance(value, dict) and value.get("state") == "alive"
             and type(value.get("pid")) is int and value["pid"] > 0
             and finite(value.get("created")) and value["created"] > 0)
+
+
+def valid_hex(value, width=64):
+    """Record identifiers are lowercase strings of a fixed width, never JSON numbers."""
+    return isinstance(value, str) and len(value) == width and re.fullmatch("[0-9a-f]+", value) is not None
 
 
 def has_schema(value, kind=_ANY_KIND, *, versions=(1,)):

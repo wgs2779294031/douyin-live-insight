@@ -13,7 +13,6 @@ import os
 from pathlib import Path
 import re
 import socket
-import stat
 import time
 from urllib.parse import urlencode
 
@@ -21,11 +20,13 @@ from backfill_tasks import process_identity
 from local_process import listener_pid, same_identity
 from scripts import audio_cleanup, audio_segments as audio
 from scripts import material_common as common
-from scripts.audio_storage import (LOW_SPACE_BYTES, STATUS_COUNTS as _COUNTS, STORAGE_COUNTS as _STORAGE_COUNTS,
+from scripts.record_io import identity_valid, signature
+from scripts.audio_storage import (CLEANUP_STATES, LOW_SPACE_BYTES, STATUS_COUNTS as _COUNTS, STORAGE_COUNTS as _STORAGE_COUNTS,
                                    disk_sizes, segment_label, unsigned as _count)
 from scripts.local_access import cookie_name
 from scripts.local_context import CONTEXT_FIELDS, CONTEXT_PATHS, valid_instance, valid_ports
-from scripts.material_common import timestamp as _number, valid_uuid as _uuid, version as _version
+from scripts.material_common import (regular_file as _regular, safe_token as _token, timestamp as _number,
+                                     valid_uuid as _uuid, version as _version)
 
 DEADLINE_SECONDS = 5.0
 MAX_REQUESTS = 6
@@ -38,7 +39,6 @@ _ROOT = Path(__file__).resolve().parents[1]
 _APP_STATES = {"starting", "waiting", "running", "degraded", "stopping", "stopped", "error"}
 _ASR_STATES = {"not_started", "starting", "identity_unknown", "admission_unknown", "snapshot_unconfirmed", "idle", "scanning",
                "busy", "processing", "backoff", "dependency_error", "stopping", "stopped", "draining", "storage_error", "failed", "restart_limited"}
-_TOKEN = re.compile(r"[a-z][a-z0-9_]{0,63}\Z")
 _SAFE_CODES = {"online", "context_unavailable", "unsupported_platform", "instance_missing", "instance_invalid", "instance_stale",
                "identity_unknown", "identity_mismatch", "listener_unavailable", "runtime_changed", "authentication_unavailable",
                "http_unavailable", "response_invalid", "response_too_large", "deadline_exceeded", "request_limit", "invalid_lookup"}
@@ -59,25 +59,12 @@ def _current_at(value, wall, ttl):
     return _number(value) is not None and common.finite(wall) and 0 <= wall - value <= ttl
 
 
-def _token(value):
-    return value if isinstance(value, str) and _TOKEN.fullmatch(value) else ""
-
-
 def _decode(raw):
-    try:
-        value = common.decode(raw)
-    except (ValueError, UnicodeError, RecursionError):
-        raise _BridgeError("response_invalid") from None
-    _require(isinstance(value, dict))
-    return value
+    return common.decode_object(raw, _BridgeError("response_invalid"))
 
 
 def _signature(info):
-    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_nlink
-
-
-def _regular(info):
-    return stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and not getattr(info, "st_file_attributes", 0) & 0x400
+    return (*signature(info), info.st_nlink)
 
 
 class _Deadline:
@@ -155,7 +142,7 @@ def _storage(raw, parent_current, wall):
     last = raw.get("last_cleanup")
     last = ({"at": _number(last.get("at")), **segment_label(last),
              "state": last["state"], "reason": _token(last.get("reason"))}
-            if isinstance(last, dict) and last.get("state") in ("deleted", "pending", "kept", "busy") else None)
+            if isinstance(last, dict) and last.get("state") in CLEANUP_STATES else None)
     return {"schema": 1, "verified": bool(verified), "stale": not bool(verified), "snapshot_at": snapshot_at,
             "audio_bytes": audio_bytes, **values,
             "scan": {"partial": scan.get("partial") is not False or any(value is None for value in values.values()) or audio_bytes is None,
@@ -214,13 +201,11 @@ def _material_http(raw):
     if raw["lookup"] != "latest":
         _require((raw["lookup"] == "found") == (safe_operation is not None))
     diagnostic = material.get("refresh")
-    diagnostic = ({"state": _token(diagnostic.get("state")), "version": _version(diagnostic.get("version")),
-                   "updated_at": _number(diagnostic.get("updated_at")), "last_success_at": _number(diagnostic.get("last_success_at")),
-                   "error": _token(diagnostic.get("error")) or None, "snapshot_stale": diagnostic.get("snapshot_stale") is not False}
+    diagnostic = (common.refresh_view(diagnostic, _token(diagnostic.get("state")), _token(diagnostic.get("error")) or None)
                   if isinstance(diagnostic, dict) else None)
     return {"ok": True, "service_id": raw["service_id"], "active_id": raw.get("active_id"), "operation": safe_operation,
             "lookup": raw["lookup"], "stopping": raw["stopping"],
-            "retention": {"scope": "http_instance", "terminal_limit": 32, "persistent": False, "ttl_seconds": None},
+            "retention": common.retention(),
             "material": {"state": material["state"], "code": _token(material.get("code")) or None, "version": version,
                          "generated_at": _number(material.get("generated_at")), "verified_at": _number(material.get("verified_at")),
                          "refresh": diagnostic}}
@@ -260,38 +245,36 @@ class RuntimeBridge:
         audio._no_links(self.path)
         before = self.path.lstat()
         _require(_regular(before) and before.st_size <= MAX_INSTANCE_BYTES, "instance_invalid")
-        api = audio_cleanup._Windows().api
-        name = str(self.path.absolute())
-        handle = api.CreateFileW("\\\\?\\" + name, 0x80000000, 0x7, None, 3, 0x200000, None)
+        native = audio_cleanup._Windows()
+        # Heartbeats may replace this file while read. Share DELETE, then compare
+        # both ends of the read to the original regular file and final path.
+        handle = native.api.CreateFileW(audio_cleanup._extended(self.path), 0x80000000, 0x7, None, 3, 0x200000, None)
         _require(handle not in (None, ctypes.c_void_p(-1).value), "instance_invalid")
-        fd = None
         try:
             fd = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
-            handle = None
+        except BaseException:
+            native.api.CloseHandle(handle)
+            raise
+        try:
             initial = os.fstat(fd)
             _require(_regular(initial) and _signature(initial) == _signature(before), "runtime_changed")
             raw = os.read(fd, MAX_INSTANCE_BYTES + 1)
             deadline.remaining()
             final = os.fstat(fd)
             current = self.path.lstat()
-            native_handle = msvcrt.get_osfhandle(fd)
-            buffer = ctypes.create_unicode_buffer(32768)
-            length = api.GetFinalPathNameByHandleW(native_handle, buffer, len(buffer), 0)
-            actual = buffer.value[4:] if buffer.value.startswith("\\\\?\\") else buffer.value
-            if (not 0 < length < len(buffer) or os.path.normcase(actual) != os.path.normcase(str(self.path.resolve(strict=True)))
-                    or not _regular(final) or not _regular(current) or _signature(initial) != _signature(final)
-                    or _signature(final) != _signature(current) or len(raw) != final.st_size or len(raw) > MAX_INSTANCE_BYTES):
-                raise _BridgeError("runtime_changed")
+            try:
+                actual = native.final_path(msvcrt.get_osfhandle(fd))
+            except audio_cleanup.CleanupError:
+                raise _BridgeError("runtime_changed") from None
+            _require(actual == os.path.normcase(str(self.path.resolve(strict=True)))
+                     and all(_regular(info) and _signature(initial) == _signature(info) for info in (final, current))
+                     and len(raw) == final.st_size <= MAX_INSTANCE_BYTES, "runtime_changed")
             return raw
         finally:
-            if fd is not None:
-                os.close(fd)
-            elif handle is not None:
-                api.CloseHandle(handle)
+            os.close(fd)
 
     def _record(self, deadline):
         self._scope(deadline)
-        value = None
         for attempt in range(2):
             try:
                 value = _decode(self._read_file(deadline))
@@ -306,8 +289,7 @@ class RuntimeBridge:
         if (not common.has_schema(value) or value.get("instance_id") != self.context["instance_id"]
                 or value.get("context") != self.context or value.get("state") not in _APP_STATES or type(value.get("board_ready")) is not bool
                 or not isinstance(nonce, str) or (nonce and not re.fullmatch(r"(?:[0-9a-f]{32}|[0-9a-f]{48})", nonce))
-                or not isinstance(owner, dict) or set(owner) != {"state", "pid", "created"}
-                or owner.get("state") != "alive" or type(owner.get("pid")) is not int or owner["pid"] <= 0 or _number(owner.get("created")) is None):
+                or not identity_valid(owner) or set(owner) != {"state", "pid", "created"}):
             raise _BridgeError("instance_invalid")
         _require(_current_at(value.get("updated_at"), wall, INSTANCE_TTL_SECONDS), "instance_stale")
         return value
@@ -338,8 +320,7 @@ class RuntimeBridge:
                 or method == "POST" and path == "/api/local/session"):
             raise _BridgeError("http_unavailable")
         deadline.requests += 1
-        sock, response = socket.socket(socket.AF_INET, socket.SOCK_STREAM), None
-        try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
             sock.settimeout(deadline.remaining())
             sock.connect(("127.0.0.1", self.context["port"]))
             headers = [f"{method} {path} HTTP/1.1", "Host: 127.0.0.1:" + str(self.context["port"]), "Connection: close", "Accept: application/json"]
@@ -350,26 +331,20 @@ class RuntimeBridge:
                 headers.extend(("Content-Type: application/json", "Content-Length: 2"))
             sock.settimeout(deadline.remaining())
             sock.sendall(("\r\n".join(headers) + "\r\n\r\n").encode("ascii") + body)
-            response = _FinalResponse(_DeadlineRaw(sock, deadline), method=method)
-            response.begin()
-            deadline.remaining()
-            lengths = response.headers.get_all("Content-Length", [])
-            if (len(lengths) != 1 or not re.fullmatch(r"[0-9]{1,8}", lengths[0]) or response.headers.get_all("Transfer-Encoding", [])):
-                raise _BridgeError("response_invalid")
-            length = int(lengths[0])
-            if length > MAX_BODY_BYTES:
-                raise _BridgeError("response_too_large")
-            # BufferedReader fills the bounded request through deadline-checked readinto calls.
-            deadline.remaining()
-            raw = response.read(length)
-            if len(raw) != length:
-                raise _BridgeError("response_invalid")
-            deadline.remaining()
-            return response.status, raw, response.headers
-        finally:
-            if response is not None:
-                response.close()
-            sock.close()
+            with _FinalResponse(_DeadlineRaw(sock, deadline), method=method) as response:
+                response.begin()
+                deadline.remaining()
+                lengths = response.headers.get_all("Content-Length", [])
+                _require(len(lengths) == 1 and re.fullmatch(r"[0-9]{1,8}", lengths[0])
+                         and not response.headers.get_all("Transfer-Encoding", []))
+                length = int(lengths[0])
+                _require(length <= MAX_BODY_BYTES, "response_too_large")
+                # BufferedReader fills the bounded request through deadline-checked readinto calls.
+                deadline.remaining()
+                raw = response.read(length)
+                _require(len(raw) == length)
+                deadline.remaining()
+                return response.status, raw, response.headers
 
     def _verified_request(self, deadline, generation, method, path, *, cookie=False):
         self._verify(deadline, generation)
@@ -380,24 +355,21 @@ class RuntimeBridge:
     def _bootstrap(self, deadline, generation):
         self._cookie = self._cookie_generation = None
         code, raw, headers = self._verified_request(deadline, generation, "POST", "/api/local/session")
-        if code != 200 or _decode(raw).get("mode") != "local":
-            raise _BridgeError("authentication_unavailable")
+        _require(code == 200 and _decode(raw).get("mode") == "local", "authentication_unavailable")
         values = headers.get_all("Set-Cookie", [])
-        if len(values) != 1:
-            raise _BridgeError("authentication_unavailable")
+        _require(len(values) == 1, "authentication_unavailable")
         match = re.fullmatch(re.escape(self._cookie_name) + r"=([A-Za-z0-9_-]{32,128});.*", values[0])
-        if not match:
-            raise _BridgeError("authentication_unavailable")
+        _require(match, "authentication_unavailable")
         self._cookie = self._cookie_name + "=" + match[1]
         self._cookie_generation = generation
 
     def _read_target(self, deadline, generation, path):
-        if self._cookie_generation != generation or self._cookie is None:
-            self._bootstrap(deadline, generation)
-        code, raw, _ = self._verified_request(deadline, generation, "GET", path, cookie=True)
-        if code == 401:
-            self._bootstrap(deadline, generation)
+        for retry in range(2):
+            if retry or self._cookie_generation != generation or self._cookie is None:
+                self._bootstrap(deadline, generation)
             code, raw, _ = self._verified_request(deadline, generation, "GET", path, cookie=True)
+            if code != 401:
+                break
         if code != 200:
             raise _BridgeError("authentication_unavailable" if code in (401, 403) else "http_unavailable")
         return _decode(raw)
@@ -428,16 +400,13 @@ class RuntimeBridge:
             wall = self._wall()
             result = _asr(value, wall) if kind == "health" else _material_http(value)
             if kind == "status":
-                if lookup is None and result["lookup"] != "latest":
-                    raise _BridgeError("response_invalid")
-                if lookup is not None:
-                    request_id, service_id = lookup
-                    if result["service_id"] != service_id:
-                        if result["lookup"] != "service_changed" or result["operation"] is not None:
-                            raise _BridgeError("response_invalid")
-                    elif (result["lookup"] not in ("found", "unknown")
-                          or result["operation"] is not None and result["operation"]["request_id"] != request_id):
-                        raise _BridgeError("response_invalid")
+                if lookup is None:
+                    _require(result["lookup"] == "latest")
+                elif result["service_id"] != lookup[1]:
+                    _require(result["lookup"] == "service_changed" and result["operation"] is None)
+                else:
+                    _require(result["lookup"] in ("found", "unknown"))
+                    _require(result["operation"] is None or result["operation"]["request_id"] == lookup[0])
             deadline.remaining()
             unknown["runtime"] = self._runtime("online", wall)
             if kind == "health":

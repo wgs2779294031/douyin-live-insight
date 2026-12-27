@@ -1,23 +1,11 @@
-"""冷场台词对比脚本：同一输入跑 无人设(A) vs 有人设(B) 两次，落盘对比记录。
+"""同一快照依次生成无人设和指定人设两组台词，默认只追加到 data/_ab/ 下的对比文件。
 
-用途（任务书 v2.3 第 6.10 节验收 / 论文个性化生成实验）：
     python scripts/compare_coldline.py --snapshot-file <快照.json> --profile <人设.json>
 
-快照文件格式（JSON，二选一）：
-    {"cold_event": {...}, "recent_topics": {...}}          # 显式两段
-    {"event": "cold_start", "topics": [...], ...}          # 直接是 cold_event dict
-
-人设文件：anchor_profiles.example/求职辅导示例.json 等任一人设卡 JSON。
-
-输出：data/coldline_compare_YYYY-MM-DD.jsonl，每行：
-    {"ts", "input", "lines_a", "lines_b", "anchor_used", "anchor_name",
-     "catchphrase_hit_count", "forbidden_filtered_count"}
-
-说明：
-- A/B 两轮共用 config.json 的 llm providers（走 LLMRouter 主备逻辑）；
-- A 轮为无人设（v2.2 原样 prompt），B 轮注入 --profile 人设；
-- 本脚本只做一次性对比，不启采集、不写 coldline_/portrait_ 正式落盘。
+快照可为 cold_event 和 recent_topics 两段，或直接使用含 topics 的规则事件。
+两轮共用同一路由，不启动采集，不写正式台词或画像。
 """
+
 
 from __future__ import annotations
 
@@ -37,24 +25,19 @@ from llm_service import ColdlineService, load_llm_config  # noqa: E402
 logger = logging.getLogger("llm.compare")
 
 
+def _read_input(path):
+    # 兼容记事本和 PowerShell 写入的 UTF-8 BOM。
+    with open(path, encoding="utf-8-sig") as source:
+        return json.load(source)
+
+
 def _load_snapshot(path: str) -> "tuple[Dict[str, Any], Dict[str, Any]]":
-    """读快照文件，返回 (cold_event, recent_topics)。"""
-    # utf-8-sig 兼容用户用记事本/PowerShell 手写的带 BOM 文件
-    with open(path, "r", encoding="utf-8-sig") as f:
-        data = json.load(f)
+    data = _read_input(path)
     if not isinstance(data, dict):
         raise ValueError(f"快照文件必须是 JSON 对象: {path}")
     if "cold_event" in data or "recent_topics" in data:
-        cold_event = data.get("cold_event") or {}
-        topics = data.get("recent_topics") or {}
-    else:
-        # 整个文件就是 cold_event（规则层 on_event 回调产出格式）
-        cold_event = data
-        topics = {
-            "top_words": data.get("topics") or [],
-            "recent_danmaku": [],
-        }
-    return cold_event, topics
+        return data.get("cold_event") or {}, data.get("recent_topics") or {}
+    return data, {"top_words": data.get("topics") or [], "recent_danmaku": []}
 
 
 def main() -> int:
@@ -79,19 +62,13 @@ def main() -> int:
                              "看板 tail 会把它当线上冷场事件，生成 room_None 占位 tab，2026-10-28 已踩）")
     args = parser.parse_args()
 
-    # 快照
     try:
+        label = "快照"
         cold_event, topics = _load_snapshot(args.snapshot_file)
+        label = "人设"
+        profile = _read_input(args.profile)
     except Exception as e:
-        print(f"[错误] 读取快照失败: {e}", file=sys.stderr)
-        return 1
-
-    # 人设（完整版直接读文件，不走 room_id 目录查找）
-    try:
-        with open(args.profile, "r", encoding="utf-8-sig") as f:
-            profile = json.load(f)
-    except Exception as e:
-        print(f"[错误] 读取人设失败: {e}", file=sys.stderr)
+        print(f"[错误] 读取{label}失败: {e}", file=sys.stderr)
         return 1
     if not isinstance(profile, dict):
         print("[错误] 人设文件必须是 JSON 对象", file=sys.stderr)

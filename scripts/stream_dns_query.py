@@ -125,13 +125,10 @@ def _server_list(resolver: str) -> _DNSAddressArray:
     if address.version == 6 and address.is_link_local and scope == 0:
         raise ValueError("invalid_dns_resolver_scope")
 
-    if address.version == 4:
-        family = _AF_INET
-        sockaddr = struct.pack("<HH", family, 0) + address.packed
-    else:
-        family = _AF_INET6
-        sockaddr = (struct.pack("<HHI", family, 0, 0) +
-                    address.packed + struct.pack("<I", scope))
+    # Winsock sockaddr_in / sockaddr_in6. The rest of the zero-initialized
+    # DNS_ADDR buffer supplies the trailing IPv4 padding.
+    sockaddr = (struct.pack("<HH4s", _AF_INET, 0, address.packed) if address.version == 4
+                else struct.pack("<HHI16sI", _AF_INET6, 0, 0, address.packed, scope))
 
     # Match the SDK sample. DNS supplies the default port for the sockaddr.
     # Leave the outer DNS_ADDR_ARRAY family unset for both address families.
@@ -167,13 +164,9 @@ def query_dns(hostname: str, resolver: str, record_type: int) -> list[tuple[str,
     _validate_hostname(hostname)
     servers = _server_list(resolver)
     query, free = _dns_functions()
-    request = _DNSQueryRequest(
-        version=_DNS_QUERY_VERSION1,
-        query_name=hostname,
-        query_type=record_type,
-        query_options=_QUERY_OPTIONS,
-        server_list=ctypes.pointer(servers),
-    )
+    request = _DNSQueryRequest(version=_DNS_QUERY_VERSION1, query_name=hostname,
+                               query_type=record_type, query_options=_QUERY_OPTIONS,
+                               server_list=ctypes.pointer(servers))
     result = _DNSQueryResult(version=_DNS_QUERY_VERSION1)
     try:
         status = query(ctypes.byref(request), ctypes.byref(result), None)
@@ -186,10 +179,11 @@ def query_dns(hostname: str, resolver: str, record_type: int) -> list[tuple[str,
         current = result.records
         while current:
             record = current.contents
-            if record.type == record_type and record.flags & _DNS_SECTION_MASK == _DNS_SECTION_ANSWER:
-                data = record.data.ipv4 if record_type == 1 else record.data.ipv6
-                answers.append((str(ipaddress.ip_address(bytes(data))), record.ttl))
             current = record.next
+            if record.type != record_type or record.flags & _DNS_SECTION_MASK != _DNS_SECTION_ANSWER:
+                continue
+            data = record.data.ipv4 if record_type == 1 else record.data.ipv6
+            answers.append((str(ipaddress.ip_address(bytes(data))), record.ttl))
         return answers
     finally:
         if result.records:

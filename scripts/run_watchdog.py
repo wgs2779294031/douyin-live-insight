@@ -1,18 +1,8 @@
 #!/usr/bin/env python
-"""看门狗：把「蹲开播」变成开机即蹲、崩了自动拉起的常驻任务。
+"""每个标签独占一个 watch 子树。连续五次存活不足 60 秒则熔断，否则退避重启。
 
-为什么需要它（2026-10-04 移植准备）
-----------------------------------
-watch_anchor_live.py 本身已能长驻，但它崩了/机器重启后没人拉起，且它依赖
-一个带调试端口的浏览器。本脚本补上「守护」这一层：
-
-1. 确保 Chrome（调试端口 9222）活着——没有就自动启动（路径自动探测）；
-2. 拉起 watch_anchor_live.py 子进程并透传参数（--sec-uid/--tag/--start/--llm...）；
-3. 子进程退出后**退避重启**（60s → 120s → ... 封顶 900s）；若子进程刚启动就秒退
-   （存活 <60s）连续 5 次，判定为配置类故障，停止重启并显式告警，避免死循环；
-4. 每 30s 顺带体检 9222 端口，挂了自动重启浏览器（不打断子进程——
-   watch 对浏览器中断自带「暂停喊人 + 300s 重试」逻辑）；
-5. Ctrl+C / 终止信号 → 结束子进程并退出。
+客户安装的共享浏览器由应用管理，角色只验证归属。独立部署每 30 秒检查
+调试端口，故障时串行恢复浏览器，保持原有 watch 继续运行。
 
 用法
 ----
@@ -51,6 +41,7 @@ from file_lock import FileLock, atomic_json  # noqa: E402
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import notify  # noqa: E402  告警推送（缺凭据/失败时静默）
+from watch_records import read_object, rotate_log, watchdog_log
 from scripts.local_context import (activate_customer_environment, browser_owner_valid,
     customer_stop_requested, load_customer_context, publish_role_ready, validate_role_tag)
 
@@ -74,12 +65,7 @@ DEBUG_PORT = CUSTOMER["cdp_port"] if CUSTOMER else 9222
 
 _LOG_PATH: Optional[Path] = None              # 文件日志路径（main 里按 tag 定）
 
-# 浏览器候选（2026-10-27：新增 --browser 切换）
-#   本机 Chrome 装在 Program Files (x86)，PE Machine=0x014C → **32 位**，
-#   用户态地址空间只有 2 GB。八路采集 + 长时间直播把主进程顶到上限后，
-#   调试端口就探不通、被判定卡死重启，形成「占满→重启→又占满」的循环。
-#   Edge 在同一个目录但 PE Machine=0x8664（64 位），系统自带、不用装东西，
-#   用 WATCH_BROWSER=edge 切过去即可（exe 和 profile 一起换，见 resolve_profile）。
+# WATCH_BROWSER 同时决定可执行文件候选、进程名和独立登录目录。
 _BROWSER_CANDIDATES: Dict[str, List[str]] = {
     "chrome": [
         r"C:\Program Files\Google\Chrome\Application\chrome.exe",
@@ -94,39 +80,17 @@ _CHROME_CANDIDATES = _BROWSER_CANDIDATES["chrome"]
 
 
 def log(msg: str) -> None:
-    """打控制台 + 追加 data/watchdog_<tag>.log（2026-10-07 起看门狗隐藏运行，
-    控制台没人看，文件日志是排查主渠道；写失败不影响主流程）。"""
-    with suppress(Exception):
-        # pythonw（零窗口形态）下 sys.stdout 为 None，print 会抛——文件日志才是主渠道
-        print("[看门狗 %s] %s" % (time.strftime("%H:%M:%S"), msg), flush=True)
-    if _LOG_PATH is not None:
-        with suppress(Exception):
-            with open(_LOG_PATH, "a", encoding="utf-8") as f:
-                f.write(time.strftime("[%Y-%m-%d %H:%M:%S] ") + msg + "\n")
+    watchdog_log("看门狗", _LOG_PATH, msg)
 
 
 def browser_name(env: Optional[Dict[str, str]] = None) -> str:
-    """当前用哪个浏览器：edge（默认，2026-10-28 起）| chrome。
-
-    ★ 默认从 chrome 改成 edge 的原因：本机 Chrome 是 32 位（PE 0x014C），
-      用户态地址空间 2 GB，八路跑一天就顶到上限 → 端口探不通 → 判卡死重启
-      → 又占满。Edge 是 64 位，没有这个上限。
-
-    ★ 为什么必须写进默认值而不是只靠 `--browser edge` 参数：
-      2026-10-28 老大照桌面告警去命令行跑 `launch_all.py --headed`（没带
-      --browser），当天就把浏览器切回了 Chrome —— 参数式切换只要有人手敲一次
-      就会退回去。默认值才能保证「任何入口起的都是 Edge」。
-
-    WATCH_BROWSER=chrome 仍是显式回滚手段。
-    """
+    """默认优先 Edge（避免旧版 32 位 Chrome 地址空间受限），可指定 WATCH_BROWSER。"""
     env = os.environ if env is None else env
     explicit = (env.get("WATCH_BROWSER") or "").strip().lower()
     if explicit in ("chrome", "edge"):
         return explicit
     # 没显式指定：有 Edge 就用 Edge，没有才退回 Chrome（云/Linux 上没有 Edge）
-    if any(Path(p).exists() for p in _BROWSER_CANDIDATES.get("edge", [])):
-        return "edge"
-    return "chrome"
+    return "edge" if any(Path(p).exists() for p in _BROWSER_CANDIDATES.get("edge", [])) else "chrome"
 
 
 def resolve_chrome(env: Optional[Dict[str, str]] = None) -> Optional[str]:
@@ -142,31 +106,19 @@ def resolve_chrome(env: Optional[Dict[str, str]] = None) -> Optional[str]:
     cand = [shutil.which(name) for name in ("google-chrome", "chromium", "chrome")]
     browser = browser_name(env)
     cand.extend(_BROWSER_CANDIDATES[browser])
-    if browser == "chrome":
-        local = env.get("LOCALAPPDATA")
-        if local:
-            cand.append(str(Path(local) / "Google/Chrome/Application/chrome.exe"))
+    if browser == "chrome" and env.get("LOCALAPPDATA"):
+        cand.append(str(Path(env["LOCALAPPDATA"]) / "Google/Chrome/Application/chrome.exe"))
     return next((path for path in cand if path and Path(path).exists()), None)
 
 
 def resolve_profile(env: Optional[Dict[str, str]] = None) -> str:
-    """浏览器 user-data-dir：环境变量 → 按浏览器分别默认。
-
-    Windows 沿用历史目录（登录态在那里，本机零迁移）；其他平台（云/Linux）
-    默认放仓库内 browser-profile/（随迁移一起拷贝，注意不要提交进 git）。
-
-    ★ Edge 必须用自己的 profile 目录：两个浏览器不能同时开同一个 user-data-dir
-    （撞 SingletonLock），而且各自会往里写自己的东西。切浏览器 = 换 exe + 换 profile，
-    所以这两个函数必须成对读同一个 WATCH_BROWSER。
-    """
+    """Windows 按浏览器保留各自登录目录，避免跨浏览器争用 SingletonLock。"""
     env = os.environ if env is None else env
     if env.get("WATCH_BROWSER_PROFILE"):
         return env["WATCH_BROWSER_PROFILE"]
-    if os.name == "nt":
-        if browser_name(env) == "edge":
-            return "D:/wb-edge-profile"
-        return "D:/wb-browser-profile"
-    return str(ROOT / "browser-profile")
+    if os.name != "nt":
+        return str(ROOT / "browser-profile")
+    return "D:/wb-edge-profile" if browser_name(env) == "edge" else "D:/wb-browser-profile"
 
 
 def port_alive(timeout: float = 3.0) -> bool:
@@ -180,22 +132,13 @@ def port_alive(timeout: float = 3.0) -> bool:
 
 
 def clear_crash_flag(profile: str) -> None:
-    """清除 Chrome profile 的崩溃标记（2026-10-05 真机坑）。
-
-    Chrome 非正常关闭（直接关机/强杀）后，Preferences 里 profile.exit_type=Crashed
-    → 下次启动走「崩溃恢复」：弹『要恢复页面吗』气泡 + 标签页可能停在假 douyin.com
-    或卡死加载中，页面 JS 主线程排队阻塞 → 所有 CDP evaluate 40s 超时，六实例全挂。
-    启动浏览器前把标记改成 Normal，Chrome 就当上次正常退出，不走恢复流程。
-    文件不存在/损坏时静默跳过（新 profile 首启没有该文件属正常）。
-    """
+    """启动前重置崩溃标记，避免恢复流程阻塞页面。新建目录没有 Preferences。"""
     prefs = Path(profile) / "Default" / "Preferences"
     try:
         d = json.loads(prefs.read_text(encoding="utf-8"))
         prof = d.setdefault("profile", {})
-        changed = prof.get("exit_type") != "Normal" or prof.get("exited_cleanly") is not True
-        prof["exit_type"] = "Normal"
-        prof["exited_cleanly"] = True
-        if changed:
+        if prof.get("exit_type") != "Normal" or prof.get("exited_cleanly") is not True:
+            prof.update(exit_type="Normal", exited_cleanly=True)
             prefs.write_text(json.dumps(d, ensure_ascii=False), encoding="utf-8")
             log("已清除浏览器崩溃恢复标记（%s）" % prefs)
     except FileNotFoundError:
@@ -205,17 +148,7 @@ def clear_crash_flag(profile: str) -> None:
 
 
 def clear_session_files(profile: str) -> int:
-    """删掉 Chrome 的会话快照，**阻止重启后把上一轮的标签页恢复回来**（2026-10-27）。
-
-    老大提的循环：「越重启占得越多，重启又不去掉之前的，占满又重启」。
-    支点就在这里 —— `Default/Sessions/` 下的 Session_* / Tabs_* 是 Chrome 用来
-    「恢复上次页面」的快照，Chrome 一旦非正常退出（被 taskkill 就算），
-    下次启动会照着它把那些页面全拉回来，于是新浏览器一睁眼就背着上一轮的全部
-    renderer 进程，很快又到上限、又被判卡死。
-
-    只在**拉起新浏览器之前**调（端口已通时不动，浏览器运行中这些文件被占用）。
-    返回删除个数。删不掉不算失败：文件被锁就跳过，Chrome 起来后行为照旧。
-    """
+    """仅在新启动前清理旧标签快照，避免反复恢复导致内存耗尽。跳过锁定文件。"""
     sd = Path(profile) / "Default" / "Sessions"
     if not sd.is_dir():
         return 0
@@ -237,69 +170,42 @@ def _proc_name(env: Optional[Dict[str, str]] = None) -> str:
 
 
 def _main_procs(name: str) -> list:
-    """列出该进程名的**主进程** [(pid, cmdline), ...]。
+    """返回 (pid, cmdline)。优先 CIM，部分 Windows 的 wmic 会缺少命令行。"""
+    def lines(command, timeout, **kwargs):
+        result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8",
+                                errors="replace", timeout=timeout, **kwargs)
+        return (result.stdout or "").splitlines()
 
-    ★ 2026-10-28：以前用 `wmic process ... get ProcessId,CommandLine /format:csv`，
-    实测这台机器上 csv 只吐出 `Node,ProcessId` 两列、**CommandLine 整列不见了**，
-    于是按 profile 匹配永远为 0 ……
-      - `ensure_browser` 的「先清残留」分支从来清不掉东西；
-      - `kill_browser()`（过验证码要关旧浏览器）报「已关闭 0 个」，
-        旧的无头实例还在，新实例一看端口通就直接复用。
-    现在优先走 CIM，wmic 只作后备。
-    """
-    rows: list = []
-    try:
-        ps = (
-            "[Console]::OutputEncoding=[Text.Encoding]::UTF8; "
-            "Get-CimInstance Win32_Process -Filter \"Name='%s'\" | "
-            "Where-Object { $_.CommandLine -and $_.CommandLine -notlike '*--type=*' } | "
-            "ForEach-Object { \"$($_.ProcessId)|$($_.CommandLine)\" }" % name
-        )
-        out = subprocess.run(["powershell", "-NoProfile", "-Command", ps],
-                             capture_output=True, text=True, encoding="utf-8",
-                             errors="replace", timeout=30,
-                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout
-        for line in (out or "").splitlines():
-            line = line.strip()
-            if "|" not in line:
-                continue
-            pid_s, cmd = line.split("|", 1)
-            if pid_s.strip().isdigit() and cmd.strip():
-                rows.append((int(pid_s.strip()), cmd))
-    except Exception:
+    ps = (
+        "[Console]::OutputEncoding=[Text.Encoding]::UTF8; "
+        "Get-CimInstance Win32_Process -Filter \"Name='%s'\" | "
+        "Where-Object { $_.CommandLine -and $_.CommandLine -notlike '*--type=*' } | "
+        "ForEach-Object { \"$($_.ProcessId)|$($_.CommandLine)\" }" % name
+    )
+    with suppress(Exception):
+        output = lines(["powershell", "-NoProfile", "-Command", ps], 30,
+                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         rows = []
-    if rows:
-        return rows
+        for line in output:
+            pid, _, cmd = line.strip().partition("|")
+            if pid.strip().isdigit() and cmd.strip():
+                rows.append((int(pid.strip()), cmd))
+        if rows:
+            return rows
     # 后备：wmic（老系统；输出列是否完整不保证，仅作兜底）
-    try:
-        out = subprocess.run(["wmic", "process", "where", "name='%s'" % name,
-                              "get", "ProcessId,CommandLine", "/format:csv"],
-                             capture_output=True, text=True, encoding="utf-8",
-                             errors="replace", timeout=20).stdout
-        for line in (out or "").splitlines():
-            if "user-data-dir" not in line.lower():
-                continue
-            parts = line.strip().split(",")
-            for p in parts:
-                if p.strip().isdigit():
-                    rows.append((int(p.strip()), line))
-                    break
-    except Exception:
-        pass
+    rows = []
+    with suppress(Exception):
+        for line in lines(["wmic", "process", "where", "name='%s'" % name,
+                           "get", "ProcessId,CommandLine", "/format:csv"], 20):
+            if "user-data-dir" in line.lower():
+                pid = next((p for p in line.strip().split(",") if p.strip().isdigit()), None)
+                if pid:
+                    rows.append((int(pid), line))
     return rows
 
 
 def _profile_pids(profile: str, env: Optional[Dict[str, str]] = None) -> list:
-    """用我们这个 profile 起的浏览器**主进程**。
-
-    2026-10-23 真机：调试端口挂了，但同 profile 的 Chrome 还在（卡死状态）。
-    此时再拉一个新的会撞 profile 锁 → 一个个都「未响应」，任务栏堆出六个
-    「Google Chrome 未响应，是否立即重新启动？」。所以先认人，再动手。
-
-    ★ 2026-10-27：进程名不能写死 chrome.exe。切到 Edge 后会一个都匹配不到，
-      于是「卡死的旧实例清不掉 → 新实例撞 SingletonLock → 永远拉不起来」，
-      而且日志里看起来一切正常（只是反复「已启动浏览器」但端口不通）。
-    """
+    """按当前浏览器进程名和 profile 选择旧实例，避免重启时争用同一目录。"""
     key = profile.replace("\\", "/").lower()
     return [pid for pid, cmd in _main_procs(_proc_name(env)) if key in cmd.replace("\\", "/").lower()]
 
@@ -345,23 +251,21 @@ _TAB_SWEEP_MARK = DATA / ".tab_sweep_last"
 TAB_SWEEP_INTERVAL = 900.0      # 15 分钟内最多巡检一次，8 路都会调进来
 
 
+def _debug_json(endpoint, timeout):
+    url = "http://127.0.0.1:%d/json/%s" % (DEBUG_PORT, endpoint)
+    with urllib.request.urlopen(url, timeout=timeout) as response:
+        return json.loads(response.read().decode("utf-8", "replace"))
+
+
 def _list_pages() -> list:
     try:
-        with urllib.request.urlopen(
-                "http://127.0.0.1:%d/json/list" % DEBUG_PORT, timeout=3) as r:
-            return [t for t in json.loads(r.read().decode("utf-8", "replace"))
-                    if t.get("type") == "page"]
+        return [t for t in _debug_json("list", 3) if t.get("type") == "page"]
     except Exception:
         return []
 
 
 def sweep_duplicate_tabs(min_gap: float = TAB_SWEEP_INTERVAL) -> int:
-    """关掉 URL 完全相同的多余标签页，顺便把当前 tab 数写进日志。
-
-    这是「浏览器越跑越大」的兜底，不是主力修复（主力是 capture_stream 抓完就关）。
-    只关**同一个 URL** 的重复项 —— 8 路同时开播时本来就该有 8 个不同的直播间 tab，
-    那种不能动；而同一个直播间出现 2 个页面，一定是漏下来的孤儿。
-    """
+    """只清理同一 URL 的重复页，保留不同直播间并记录标签页数量。"""
     with suppress(Exception):
         now = time.time()
         if _TAB_SWEEP_MARK.exists() and now - _TAB_SWEEP_MARK.stat().st_mtime < min_gap:
@@ -410,14 +314,7 @@ def port_alive_with_grace(tries: int = PORT_PROBE_TRIES,
 
 
 def minimize_windows_of(pid: int) -> int:
-    """把该进程的可见顶层窗口最小化，返回最小化个数（2026-10-27）。
-
-    老大要「有头」（headless 会触发抖音风控）但不想被窗口打扰。Chrome 没有
-    `--start-minimized`，只能在起来之后用 Win32 收起来。只在 ensure_browser
-    拉**新**浏览器时调一次，不是每次开播都调。
-
-    ⚠️ 64 位下必须声明 argtypes，否则 HWND 会被截成 32 位导致最小化错窗口。
-    """
+    """仅最小化本次新启动进程的可见顶层窗口。声明 argtypes 防止 64 位 HWND 截断。"""
     if os.name != "nt":
         return 0
     import ctypes
@@ -469,21 +366,14 @@ _MISMATCH_WARN_TS = 0.0
 
 
 def _warn_browser_mismatch(env: Optional[Dict[str, str]] = None) -> None:
-    """端口通、但上面跑的不是配置的那个浏览器时喊一声（30 分钟最多一次）。
-
-    2026-10-28：`ensure_browser` 只要 `port_alive()` 就直接复用，于是
-    「配置写成 edge、实际连的还是 Chrome」这种状态**完全没有痕迹** ——
-    老大把浏览器跑回 32 位 Chrome 后，日志里一句提示都没有。这里补一句。
-    """
+    """复用非预期浏览器时每 30 分钟至多提示一次。"""
     global _MISMATCH_WARN_TS
     now = time.time()
     if now - _MISMATCH_WARN_TS < 1800:
         return
     want = browser_name(env)
     try:
-        with urllib.request.urlopen("http://127.0.0.1:%d/json/version" % DEBUG_PORT,
-                                    timeout=4) as r:
-            v = json.loads(r.read().decode("utf-8", "replace"))
+        v = _debug_json("version", 4)
         ua = "%s %s" % (v.get("Browser") or "", v.get("User-Agent") or "")
     except Exception:
         return
@@ -501,21 +391,36 @@ def _warn_browser_mismatch(env: Optional[Dict[str, str]] = None) -> None:
         % (DEBUG_PORT, got, want, got))
 
 
-def ensure_browser(env: Optional[Dict[str, str]] = None) -> bool:
-    """确保带调试端口的浏览器在跑；不在则启动。返回是否可用。
+def _browser_command(chrome, profile, env):
+    # Chromium 只接受一组 --disable-features。关掉遮挡降频及 Edge 睡眠标签页。
+    features = ["CalculateNativeWinOcclusion"]
+    if browser_name(env) == "edge":
+        features += ["msSleepingTabs", "msEdgeSidebarV2", "msImplicitSignin",
+                     "msEdgeIdentityFeature"]
+    cmd = [chrome,
+           "--remote-debugging-port=%d" % DEBUG_PORT,
+           "--user-data-dir=%s" % profile,
+           "--no-first-run", "--no-default-browser-check",
+           "--hide-crash-restore-bubble", "--disable-session-crashed-bubble",
+           "--no-proxy-server", "--disable-hang-monitor",
+           "--disable-backgrounding-occluded-windows",
+           "--disable-renderer-backgrounding", "--disable-background-timer-throttling",
+           "--disable-features=" + ",".join(features),
+           "--disable-ipc-flooding-protection", "--mute-audio",
+           "--autoplay-policy=document-user-activation-required",
+           "https://www.douyin.com"]
+    if (env or os.environ).get("WATCH_HEADLESS") == "1":
+        cmd.insert(1, "--headless=new")
+    return cmd
 
-    2026-10-23 加两道闸（那天任务栏堆了六个「未响应」框）：
-    1. 全局启动锁：八路同时发现端口不通时，只让一个去拉，其余等。
-    2. 先清残留：端口不通但同 profile 的浏览器还在 = 卡死的旧实例，
-       不清掉就再拉只会撞 profile 锁，越拉越多个窗口。
-    """
+
+def ensure_browser(env: Optional[Dict[str, str]] = None) -> bool:
+    """复用现有浏览器。仅独立部署可在持锁并通过新进程宽限与端口复查后重启。"""
     if CUSTOMER:
         # The application owns one shared browser. Roles never adopt, launch,
         # enumerate, kill, or sweep a browser merely because a port responds.
         return browser_owner_valid(CUSTOMER) and port_alive()
     if port_alive():
-        # 浏览器已在跑：顺手做一次低频巡检（15 分钟一次），清掉重复的孤儿标签页。
-        # 放在这里是因为八路每轮都会走到，天然形成节流，不需要额外定时器。
         try:
             sweep_duplicate_tabs()
         except Exception as e:      # 巡检永远不能影响主流程
@@ -537,16 +442,13 @@ def ensure_browser(env: Optional[Dict[str, str]] = None) -> bool:
         if port_alive():
             return True                      # 等锁期间别人已经拉好了
         if _recent_launch():
-            # 刚刚才起过浏览器：它可能还在初始化（登录态/首屏很慢）。这时把"还没
-            # 就绪"当成"卡死"去杀，八路就会互相把对方刚拉起来的 Chrome 掐掉，
-            # 于是屏幕上不断弹新的抖音窗口（2026-10-25 13:48 就是这么滚起来的）。
+            # 初始化期间禁止把其他路刚启动的浏览器当成卡死进程。
             if _wait_for_port(int(NEWBORN_GRACE)):
                 return True
             log("浏览器起了 %.0fs 仍不通，按卡死处理" % NEWBORN_GRACE)
         stale = _profile_pids(profile, env)
         if stale:
-            # ★ 杀之前先确认是真的死：CDP 在内存吃紧时会短暂无响应
-            #   （2026-10-27 整机可用内存只剩 2.2 GB，17:35 把正常浏览器清掉了）
+            # 内存紧张时 CDP 可能短暂超时，必须再次连续探测。
             if port_alive_with_grace():
                 log("调试端口短暂无响应但已恢复，不清浏览器")
                 return True
@@ -557,43 +459,8 @@ def ensure_browser(env: Optional[Dict[str, str]] = None) -> bool:
                                capture_output=True)
             time.sleep(3)
         clear_crash_flag(profile)
-        # ★ 2026-10-27：杀完旧实例后把会话快照也清掉，否则新浏览器一启动就把
-        #   上一轮那堆标签页全恢复回来 —— 内存立刻又从高位起步，很快再被判定
-        #   卡死，形成「占满→重启→又占满」的死循环（老大反馈的就是这个）。
         clear_session_files(profile)
-        # --disable-features 只能传一条（多条会互相覆盖），所以按浏览器拼起来
-        features = ["CalculateNativeWinOcclusion"]
-        if browser_name(env) == "edge":
-            # Edge 的「睡眠标签页」会把后台页冻住 → CDP evaluate 直接超时，
-            # 表现得和「端口卡死」一模一样。侧边栏 / 首次登录引导也会抢焦点。
-            features += ["msSleepingTabs", "msEdgeSidebarV2", "msImplicitSignin",
-                         "msEdgeIdentityFeature"]
-        cmd = [chrome,
-               "--remote-debugging-port=%d" % DEBUG_PORT,
-               "--user-data-dir=%s" % profile,
-               "--no-first-run", "--no-default-browser-check",
-               "--hide-crash-restore-bubble", "--disable-session-crashed-bubble",
-               # 免疫系统代理（2026-10-07 真机坑）：老大开 Clash 系统代理后，Chrome 把
-               # douyin 流量也绕进代理，代理一抖全监控转圈。抖音是国内站，恒直连。
-               "--no-proxy-server",
-               # 2026-10-23：八路共用一个 Chrome，任一标签卡住都会让浏览器主线程停下，
-               # 弹「Google Chrome 未响应，是否立即重新启动？」。关掉挂起监视。
-               "--disable-hang-monitor",
-               # 后台标签不要被降频：降频会让 CDP 调用偶尔超时，很像「卡死」。
-               "--disable-backgrounding-occluded-windows",
-               "--disable-renderer-backgrounding",
-               # 2026-10-27：窗口最小化后 Chrome 会把定时器降到 1 次/分钟
-               # （最小化 = occluded），页面里的轮询就停了 —— 这是「最小化后漏数据」
-               # 的经典成因。三个参数一起关掉节流与遮挡检测。
-               "--disable-background-timer-throttling",
-               "--disable-features=" + ",".join(features),
-               "--disable-ipc-flooding-protection",
-               # 直播页自动播放视频是主要卡顿来源；我们只要 DOM/接口，不要画面和声音。
-               "--mute-audio",
-               "--autoplay-policy=document-user-activation-required",
-               "https://www.douyin.com"]
-        if (env or os.environ).get("WATCH_HEADLESS") == "1":
-            cmd.insert(1, "--headless=new")
+        cmd = _browser_command(chrome, profile, env)
         try:
             # detach：浏览器独立于本进程存活
             proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL,
@@ -607,9 +474,7 @@ def ensure_browser(env: Optional[Dict[str, str]] = None) -> bool:
         if not _wait_for_port(15):            # 最多等 15s
             log("浏览器已启动但 %d 端口未就绪" % DEBUG_PORT)
             return False
-        # 端口就绪说明窗口已建好，收起来别打扰老大（只有拉新浏览器时才走这里）。
-        # ★ 人工过验证码时例外：WATCH_NO_MINIMIZE=1 保留窗口给老大操作，
-        #   否则他按提示去点浏览器，看到的只有任务栏一个最小化图标。
+        # 人工验证时保留可见窗口。
         if (env or os.environ).get("WATCH_NO_MINIMIZE") == "1":
             log("窗口保持可见（WATCH_NO_MINIMIZE=1，等人工过验证码）")
             return True
@@ -641,24 +506,9 @@ BROWSER_ALERT_THRESHOLD = 3       # 窗口内第 N 次掉线才喊人
 
 
 def _alert_browser_drop(env: Dict[str, str], tag: str = "") -> bool:
-    """浏览器掉线告警：只在「窗口内反复掉线」时喊一次，八路共享计数。
-
-    为什么不能直接 notify（2026-10-29 老大截图：飞书群连刷「浏览器掉线」）：
-    八路 watchdog 是**八个进程**，而 notify 的 cooldown 是进程内字典 →
-    同一件事每路各报一条，看起来像八台机器同时崩。而且偶发掉线自动重拉成功，
-    本来就不该叫人，报了只会让人去关告警。
-
-    判据：窗口内累计次数 >= BROWSER_ALERT_THRESHOLD 才发；发完清零。
-    跨进程共享一个 json（小竞态最多多报一条，比每条都报好得多）。
-    """
+    """跨进程共享窗口计数，达到阈值且冷却期结束才告警并清零。文件并发可能重复计数。"""
     now = time.time()
-    try:
-        st = json.loads(_BROWSER_ALERT_FILE.read_text(encoding="utf-8"))
-        if not isinstance(st, dict):
-            st = {}
-    except (OSError, ValueError):
-        st = {}
-
+    st = read_object(_BROWSER_ALERT_FILE)
     window_start = float(st.get("window_start") or 0)
     if now - window_start > BROWSER_ALERT_WINDOW:
         window_start, count = now, 0
@@ -667,33 +517,48 @@ def _alert_browser_drop(env: Dict[str, str], tag: str = "") -> bool:
     count += 1
 
     last_alert = float(st.get("last_alert") or 0)
-    fired = count >= BROWSER_ALERT_THRESHOLD and now - last_alert > BROWSER_ALERT_WINDOW
-    if fired:
+    # 失败也限频，避免各路轮流重发。last_alert 只记录已确认送达的时间。
+    last_attempt = float(st.get("last_attempt") or last_alert)
+    delivered = False
+    if count >= BROWSER_ALERT_THRESHOLD and now - last_attempt > BROWSER_ALERT_WINDOW:
         bname = "Edge" if browser_name(env) == "edge" else "Chrome"
-        _notify(
+        delivered = _notify(
             "[竞品监控][需人工查看] 浏览器 %d 分钟内掉线 %d 次，看门狗每次都自动重拉，"
             "但这个频率不正常（%s）。常见原因：内存吃紧被系统结束、标签页泄漏。"
             % (round(BROWSER_ALERT_WINDOW / 60), count, bname),
             key="browser-restart", cooldown=BROWSER_ALERT_WINDOW)
-        window_start, count, last_alert = now, 0, now
+        window_start, count, last_attempt = now, 0, now
+        if delivered:
+            last_alert = now
+        else:
+            log("浏览器反复掉线，告警未确认送达")
 
     with suppress(OSError):
         _BROWSER_ALERT_FILE.write_text(
             json.dumps({"window_start": window_start, "count": count,
-                        "last_alert": last_alert, "ts": now, "tag": tag}),
+                        "last_alert": last_alert, "last_attempt": last_attempt, "ts": now, "tag": tag}),
             encoding="utf-8")
-    return fired
+    return bool(delivered)
+
+
+_BACKOFF = object()
+
+
+def _check_browser(env, running_tag=_BACKOFF):
+    """独立部署在运行期和退避期都恢复端口，只有运行中掉线才计入跨进程告警。"""
+    if CUSTOMER or port_alive():
+        return
+    running = running_tag is not _BACKOFF
+    log("浏览器掉线（子进程运行中体检），尝试重新拉起" if running else "浏览器掉线，尝试重新拉起")
+    ensure_browser(env)
+    if running and _alert_browser_drop(env, running_tag):
+        log("已推送「浏览器反复掉线」告警（窗口内第 %d 次）" % BROWSER_ALERT_THRESHOLD)
 
 
 def _wait_with_port_check(proc: subprocess.Popen, env: Dict[str, str],
                           check_seconds: float = PORT_CHECK_SECONDS,
                           tag: str = "") -> int:
-    """等子进程退出，期间每隔 check_seconds 体检浏览器端口（2026-10-05 补缺口）。
-
-    原实现只在子进程退出后的退避等待期体检——watch 子进程「不放弃重试」意味着它
-    几乎不退出，浏览器死了没人重拉，六实例只会干等喊人（10-05 真机踩过）。
-    返回子进程退出码；体检是附带动作，不影响等待。
-    """
+    """等待子进程退出，运行期间也要检查端口。客户角色始终由应用恢复浏览器。"""
     next_browser_check = time.monotonic() + check_seconds
     while True:
         if CUSTOMER and customer_stop_requested(CUSTOMER, _CUSTOMER_IDENTITY):
@@ -704,34 +569,18 @@ def _wait_with_port_check(proc: subprocess.Popen, env: Dict[str, str],
             return proc.returncode
         with suppress(subprocess.TimeoutExpired):
             return proc.wait(timeout=min(check_seconds, .5) if CUSTOMER else check_seconds)
-        if CUSTOMER:
-            if time.monotonic() >= next_browser_check:
-                # The application restores its browser. The existing watch
-                # remains contained and its CDP boundary rejects unknown owners.
-                ensure_browser(env)
-                next_browser_check = time.monotonic() + check_seconds
-        elif not port_alive():
-            log("浏览器掉线（子进程运行中体检），尝试重新拉起")
+        if not CUSTOMER:
+            _check_browser(env, tag)
+        elif time.monotonic() >= next_browser_check:
+            # 客户浏览器由应用恢复。现有 watcher 仍需验证 CDP 归属。
             ensure_browser(env)
-            # 不每路都发：八进程各报一条等于刷屏（见 _alert_browser_drop）
-            if _alert_browser_drop(env, tag):
-                log("已推送「浏览器反复掉线」告警（窗口内第 %d 次）"
-                    % BROWSER_ALERT_THRESHOLD)
+            next_browser_check = time.monotonic() + check_seconds
 
 
 def plan_backoff(backoff_idx: int, alive_seconds: float,
                  table: Optional[List[int]] = None,
                  healthy_seconds: Optional[float] = None) -> tuple:
-    """子进程退出后该等多久再拉起（纯函数，零 IO，供单测）。
-
-    ★ 为什么要有「健康就归零」（2026-11-01 审计 P0）：原实现 ``backoff_idx``
-      只增不减 —— 一天里子进程退 5 次（浏览器被顶掉 / 机器休眠 / 手滑 kill），
-      之后就**永远**停在 900 秒档，哪怕它随后健康跑了 8 小时。八个实例同时处在这
-      状态时，一场直播白丢一刻钟。判据与 ``fast_exits`` 对齐：存活 ≥
-      FAST_EXIT_SECONDS 就算健康，退避回到第一档。
-
-    :return: (等待秒数, 下一轮的 backoff_idx)
-    """
+    """返回 (等待秒数, 下轮索引)，健康运行后回到首档，避免长期滞留最大退避。"""
     table = RESTART_BACKOFF if table is None else table
     healthy = FAST_EXIT_SECONDS if healthy_seconds is None else healthy_seconds
     if alive_seconds >= healthy:
@@ -850,9 +699,7 @@ def _run_owned_watchdog(args, data_dir: Path, pidfile: Path) -> int:
     # 排查靠 data/watchdog_<tag>.log；防双开由外层全生命周期 FileLock 负责）
     global _LOG_PATH
     _LOG_PATH = data_dir / ("watchdog_%s.log" % args.tag)
-    with suppress(Exception):               # 日志超 5MB 轮转成 .old，防止无限膨胀
-        if _LOG_PATH.exists() and _LOG_PATH.stat().st_size > 5 * 1024 * 1024:
-            _LOG_PATH.replace(_LOG_PATH.with_suffix(".log.old"))
+    rotate_log(_LOG_PATH)
     pidfile.write_text(str(os.getpid()), encoding="utf-8")
     protocol_path = pidfile.with_suffix(".protocol.json")
 
@@ -886,19 +733,14 @@ def _run_owned_watchdog(args, data_dir: Path, pidfile: Path) -> int:
             alive = time.time() - started_at
             log("子进程退出 rc=%s（存活 %.0fs）" % (rc, alive))
 
-            if alive < FAST_EXIT_SECONDS:
-                fast_exits += 1
-                if fast_exits >= FAST_EXIT_LIMIT:
-                    log("⛔ 连续 %d 次秒退，判定为配置类故障（sec_uid 错 / 参数错 / "
-                        "python 环境坏），停止重启。请人工排查后重新运行。"
-                        % fast_exits)
-                    _notify("[竞品监控][需人工处理] 看门狗熔断：%s 连续 %d 次"
-                                     "秒退（配置类故障），已停止重启，请人工排查"
-                                     % (args.tag, fast_exits),
-                                     key="fuse-%s" % args.tag, cooldown=3600.0)
-                    return 2
-            else:
-                fast_exits = 0
+            fast_exits = fast_exits + 1 if alive < FAST_EXIT_SECONDS else 0
+            if fast_exits >= FAST_EXIT_LIMIT:
+                log("⛔ 连续 %d 次秒退，判定为配置类故障（sec_uid 错 / 参数错 / "
+                    "python 环境坏），停止重启。请人工排查后重新运行。" % fast_exits)
+                _notify("[竞品监控][需人工处理] 看门狗熔断：%s 连续 %d 次"
+                        "秒退（配置类故障），已停止重启，请人工排查" % (args.tag, fast_exits),
+                        key="fuse-%s" % args.tag, cooldown=3600.0)
+                return 2
 
             wait, backoff_idx = plan_backoff(backoff_idx, alive)
             log("%.0fs 后重启（第 %d 次退避）" % (wait, backoff_idx))
@@ -907,9 +749,7 @@ def _run_owned_watchdog(args, data_dir: Path, pidfile: Path) -> int:
                 continue
             for _ in range(int(wait // PORT_CHECK_SECONDS)):
                 time.sleep(PORT_CHECK_SECONDS)
-                if not port_alive():
-                    log("浏览器掉线，尝试重新拉起")
-                    ensure_browser(env)
+                _check_browser(env)
             time.sleep(wait % PORT_CHECK_SECONDS)
     except KeyboardInterrupt:
         log("收到退出信号，回收 watch 进程树并退出")
@@ -922,8 +762,7 @@ def _run_owned_watchdog(args, data_dir: Path, pidfile: Path) -> int:
             with suppress(Exception):
                 pidfile.unlink(missing_ok=True)     # 防双开 pidfile：退出即清
             with suppress(OSError, ValueError, AttributeError):
-                marker = json.loads(protocol_path.read_text(encoding="utf-8"))
-                if marker.get("pid") == os.getpid():
+                if read_object(protocol_path).get("pid") == os.getpid():
                     protocol_path.unlink()
 
 

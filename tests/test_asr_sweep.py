@@ -50,6 +50,19 @@ def pump(engine, clock, predicate, maximum=100, advance=1):
     assert predicate(), engine.snapshot()
 
 
+@pytest.mark.parametrize("mode", ["busy", "idle"])
+@pytest.mark.parametrize("write_time, remaining", [(1.5, 0.5), (2, 0), (3, 0)])
+def test_wait_includes_time_spent_publishing_status(tmp_path, mode, write_time, remaining):
+    clock = Clock()
+    engine = make(tmp_path, clock, publish=lambda summary: clock.advance(write_time))
+    if mode == "busy":
+        engine._busy_until = clock.mono + 2
+    else:
+        engine._root_done, engine._partial = True, False
+        engine._next_scan = clock.mono + 2
+    assert engine.step() == remaining
+
+
 def test_busy_preserves_two_sources_and_no_later_offline_event_is_needed(tmp_path):
     first, second = closed(tmp_path, "A"), closed(tmp_path, "B")
     clock, calls = Clock(), []

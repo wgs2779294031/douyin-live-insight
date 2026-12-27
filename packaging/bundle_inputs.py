@@ -1,6 +1,7 @@
 """Read-only validation shared by the public desktop and archive builders."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -9,6 +10,8 @@ import re
 import stat
 import zipfile
 
+CLIENT_NAME = "安装直播监控.exe"
+MANIFEST_TOKEN = "__BUNDLE_MANIFEST_SHA256__"
 BLOCK = 1024 * 1024
 MAX_MANIFEST = 8 * BLOCK
 MAX_FILE = 2 * 1024 * BLOCK
@@ -26,6 +29,15 @@ class PackagingError(ValueError):
 def require(condition, code):
     if not condition:
         raise PackagingError(code)
+
+
+def command_result(command, args, fallback, extra_error):
+    try:
+        result = command(**vars(args))
+    except (OSError, ValueError, KeyError, zipfile.BadZipFile, extra_error) as error:
+        result = {"ok": False, "code": str(error) if isinstance(error, PackagingError) else fallback}
+    print(json.dumps(result, ensure_ascii=True))
+    return 0 if result["ok"] else 1
 
 
 def hex_digest(value):
@@ -84,35 +96,34 @@ def verify_members(archive, expected, scope):
         require(digest == row["sha256"], scope + "_sha256_mismatch")
 
 
-def digest_file(path, *, allow_hardlinks=False):
+@contextmanager
+def checked_input(path, *, limit=None, allow_hardlinks=False):
     path = ordinary(path, allow_hardlinks=allow_hardlinks)
     before = signature(path.stat())
+    if limit is not None:
+        require(before[2] <= limit, "input_capacity")
     with path.open("rb") as stream:
         require(signature(os.fstat(stream.fileno())) == before, "input_changed")
-        _, digest = hash_stream(stream)
+        yield stream, before[2]
         require(signature(os.fstat(stream.fileno())) == before, "input_changed")
     require(signature(path.stat()) == before, "input_changed")
-    return digest
+
+
+def digest_file(path, *, allow_hardlinks=False):
+    with checked_input(path, allow_hardlinks=allow_hardlinks) as (stream, _):
+        return hash_stream(stream)[1]
 
 
 def read_file(path, *, limit=MAX_MANIFEST):
-    path = ordinary(path)
-    before = signature(path.stat())
-    require(before[2] <= limit, "input_capacity")
-    with path.open("rb") as stream:
-        require(signature(os.fstat(stream.fileno())) == before, "input_changed")
+    with checked_input(path, limit=limit) as (stream, size):
         raw = stream.read(limit + 1)
-        require(len(raw) == before[2]
-                and signature(os.fstat(stream.fileno())) == before, "input_changed")
-    require(signature(path.stat()) == before, "input_changed")
-    return raw
+        require(len(raw) == size, "input_changed")
+        return raw
 
 
 def unique_pairs(pairs):
-    value = {}
-    for key, item in pairs:
-        require(key not in value, "duplicate_json_key")
-        value[key] = item
+    value = dict(pairs)
+    require(len(value) == len(pairs), "duplicate_json_key")
     return value
 
 
@@ -138,6 +149,20 @@ def relative_name(name):
 
 def json_bytes(value):
     return (json.dumps(value, ensure_ascii=True, sort_keys=True, indent=2, allow_nan=False) + "\n").encode("utf-8")
+
+
+def _component(name):
+    if name.startswith("payload/") and (name.split("/")[1] in {"app", "runtime", "assets", "notices"}
+            or name in {"payload/installation.json", "payload/payload-manifest.json"}):
+        return "product"
+    if name.startswith("manager/python/") or name in {
+            "manager/code/customer_bundle.py", "manager/code/customer_install.py",
+            "manager/code/local_doctor.py", "manager/code/customer_upgrade.py", "manager/code/customer_upgrade_gate.py"}:
+        return "manager"
+    if name in {"entry/CustomerLauncher.exe", "entry/CustomerLauncherW.exe"}:
+        return "entry"
+    require(name in {"CustomerSetup.exe", "AGENT_INSTALL.md"}, "invalid_manifest_component")
+    return "bootstrap" if name == "CustomerSetup.exe" else "guide"
 
 
 class ValidatedBundle:
@@ -219,21 +244,7 @@ class ValidatedBundle:
             require(isinstance(row, dict) and set(row) == {"path", "bytes", "sha256", "component"},
                     "invalid_manifest_row")
             name = relative_name(row["path"])
-            component = row["component"]
-            valid_component = (
-                (component == "product" and name.startswith("payload/")
-                 and (name.split("/")[1] in {"app", "runtime", "assets", "notices"}
-                      or name in {"payload/installation.json", "payload/payload-manifest.json"}))
-                or (component == "manager" and (name.startswith("manager/python/") or name in {
-                    "manager/code/customer_bundle.py", "manager/code/customer_install.py",
-                    "manager/code/local_doctor.py", "manager/code/customer_upgrade.py",
-                    "manager/code/customer_upgrade_gate.py"}))
-                or (component == "entry" and name in {
-                    "entry/CustomerLauncher.exe", "entry/CustomerLauncherW.exe"})
-                or (component == "bootstrap" and name == "CustomerSetup.exe")
-                or (component == "guide" and name == "AGENT_INSTALL.md")
-            )
-            require(valid_component, "invalid_manifest_component")
+            require(row["component"] == _component(name), "invalid_manifest_component")
             require(name != "bundle.manifest.json" and name.casefold() not in aliases, "duplicate_manifest_path")
             aliases.add(name.casefold())
             require(type(row["bytes"]) is int and 0 <= row["bytes"] <= MAX_FILE, "invalid_manifest_row")

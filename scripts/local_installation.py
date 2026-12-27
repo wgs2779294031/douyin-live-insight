@@ -1,6 +1,7 @@
 """Read-only installed layout and per-process binding; absent layout is legacy."""
 from __future__ import annotations
 
+from contextlib import suppress
 import hashlib
 import json
 import os
@@ -56,11 +57,9 @@ def _same(left, right):
 
 def _decode(raw):
     def unique(pairs):
-        result = {}
-        for key, value in pairs:
-            if key in result:
-                raise InstallationError("installation_invalid")
-            result[key] = value
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise InstallationError("installation_invalid")
         return result
     try:
         return json.loads(raw.decode("utf-8"), object_pairs_hook=unique,
@@ -140,18 +139,38 @@ def load_installation(app_root=None):
             raise InstallationError("installation_path_unavailable")
         dlls.append(directory)
     state = paths["state"]
-    layout = dict(paths, install=install, root=root, descriptor=descriptor,
+    return dict(paths, install=install, root=root, descriptor=descriptor,
         config=_absolute(state / "config.json"), roster=_absolute(state / "anchors.json"),
         data=_absolute(state / "data"), dist=_absolute(root / "web/dist"),
         profile=_absolute(state / "data/.local_app/browser-profile"),
         context_file=_absolute(state / "data/.local_app/context.json"),
         port=ports["board"], cdp_port=ports["cdp"], dll_directories=tuple(dlls),
         browser_executable=_browser(value["browser"]))
-    return layout
 
 
 def installed_layout():
     return _ACTIVE if _ACTIVE is not None else load_installation()
+
+
+def launcher_arguments(context):
+    """The native and legacy logon commands carry the same ordered context flags."""
+    args = []
+    for name in (*_CLI_PATHS, *_PORTS):
+        args.extend(["--" + name.replace("_", "-"), str(context[name])])
+    return args
+
+
+def instance_digest(paths, canonical=str):
+    identity = {key: os.path.normcase(canonical(paths[key])) for key in ("root", "data", "config")}
+    raw = json.dumps(identity, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return hashlib.sha256(raw.encode("ascii")).hexdigest()
+
+
+def _matches_context(context, layout, *, full=False):
+    keys = _CONTEXT_PATHS if full else _CLI_PATHS
+    return (all(key in context and (not full or isinstance(context[key], str))
+                and _same(context[key], layout[key]) for key in keys)
+            and all(type(context.get(key)) is int and context[key] == layout[key] for key in _PORTS))
 
 
 def installed_launcher_command(context, action="run", *, windowed=True):
@@ -159,35 +178,23 @@ def installed_launcher_command(context, action="run", *, windowed=True):
     layout = installed_layout()
     if layout is None:
         return None
-    if action != "run" or not isinstance(context, dict):
-        raise InstallationError("installation_context_mismatch")
-    for name in _CLI_PATHS:
-        if name not in context or not _same(context[name], layout[name]):
-            raise InstallationError("installation_context_mismatch")
-    if any(type(context.get(name)) is not int or context[name] != layout[name] for name in _PORTS):
+    if action != "run" or not isinstance(context, dict) or not _matches_context(context, layout):
         raise InstallationError("installation_context_mismatch")
     executable = _absolute(layout["install"] / "entry" /
                            ("CustomerLauncherW.exe" if windowed else "CustomerLauncher.exe"))
-    command = [str(executable), action, "--target", str(layout["install"])]
-    for name in (*_CLI_PATHS, *_PORTS):
-        command.extend(["--" + name.replace("_", "-"), str(context[name])])
-    return command
+    return [str(executable), action, "--target", str(layout["install"]), *launcher_arguments(context)]
 
 
 def _expected_context(layout):
     paths = {key: str(layout[key]) for key in _CONTEXT_PATHS}
-    identity = {key: os.path.normcase(paths[key]) for key in ("root", "data", "config")}
-    instance = hashlib.sha256(json.dumps(identity, sort_keys=True, separators=(",", ":"),
-        ensure_ascii=True).encode("ascii")).hexdigest()
-    return dict(paths, schema=1, instance_id=instance, port=layout["port"], cdp_port=layout["cdp_port"])
+    return dict(paths, schema=1, instance_id=instance_digest(paths), port=layout["port"], cdp_port=layout["cdp_port"])
 
 
 def _context_valid(context, layout):
     expected = _expected_context(layout)
     return (isinstance(context, dict) and set(context) == set(expected)
         and type(context.get("schema")) is int and context["schema"] == 1
-        and all(isinstance(context.get(key), str) and _same(context[key], expected[key]) for key in _CONTEXT_PATHS)
-        and all(type(context.get(key)) is int and context[key] == expected[key] for key in _PORTS)
+        and _matches_context(context, expected, full=True)
         and context.get("instance_id") == expected["instance_id"])
 
 
@@ -221,11 +228,9 @@ def _environment(layout, base):
     sources = {value for key, value in base.items() if key.upper() == "DY_CUSTOMER_CONTEXT"}
     source = next(iter(sources)) if len(sources) == 1 else None
     if source:
-        try:
+        with suppress(OSError, ValueError):
             if _same(source, layout["context_file"]) and _context_valid(_read(layout["context_file"]), layout):
                 owned["DY_CUSTOMER_CONTEXT"] = str(layout["context_file"])
-        except (OSError, ValueError):
-            pass
     remove.update(owned)
     return {key: value for key, value in base.items() if key.upper() not in remove} | owned
 
@@ -291,10 +296,8 @@ def bootstrap_entry():
     try:
         return bootstrap_installed()
     except (InstallationError, OSError):
-        try:
+        with suppress(OSError):
             os.write(2, b"installed_runtime_unavailable\n")
-        except OSError:
-            pass
         raise SystemExit(78) from None
 
 

@@ -7,7 +7,6 @@ an unverified PID or deleting their durable work.
 from __future__ import annotations
 
 import argparse
-import copy
 import importlib.util
 import json
 import os
@@ -19,23 +18,26 @@ import subprocess
 import sys
 import threading
 import time
-import urllib.request
+from contextlib import closing
+from functools import partial
+from http.client import HTTPConnection
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 from scripts.local_installation import (bootstrap_installed, bootstrap_entry, installed_child_environment,
-    validate_installed_context, bind_customer_context, installed_launcher_command)
+    validate_installed_context, bind_customer_context, installed_launcher_command, launcher_arguments, _CLI_PATHS)
 bootstrap_entry()
 from scripts import asr_capacity
-from file_lock import FileLock
-from backfill_tasks import process_identity, process_parent_pid
+from file_lock import FileLock, atomic_stream
+from scripts.process_info import process_identity, process_parent_pid
+from scripts.record_io import observed_by
 from local_autostart import instance_id, manage as autostart_manage
 from local_process import OwnedProcess, listener_pid, same_identity
 
 
 BROWSER_START_TIMEOUT_SECONDS = 60
-_CLI_PATHS = ("root", "config", "data", "roster", "dist", "python")
+_ROLE_KINDS = ("watch", "record")
 
 
 class AppError(ValueError):
@@ -47,28 +49,23 @@ def atomic_json(path, value):
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.parent.is_symlink():
         raise AppError("runtime_path_unavailable")
-    temporary = path.with_name(path.name + "." + secrets.token_hex(8) + ".tmp")
-    try:
-        with temporary.open("x", encoding="utf-8", newline="\n") as handle:
-            json.dump(value, handle, ensure_ascii=False, allow_nan=False)
-            handle.flush()
-            os.fsync(handle.fileno())
-        with FileLock(path):
-            if path.is_symlink():
+
+    def replace(temporary, target):
+        with FileLock(target):
+            if target.is_symlink():
                 raise AppError("runtime_path_unavailable")
+            # An outside Windows reader can briefly deny delete sharing.
             deadline = time.monotonic() + 2.0
             while True:
                 try:
-                    os.replace(temporary, path)
-                    break
+                    return os.replace(temporary, target)
                 except PermissionError:
-                    # Windows readers outside this protocol may briefly hold a
-                    # non-delete-sharing handle. A status read must not crash us.
                     if time.monotonic() >= deadline:
                         raise
                     time.sleep(.02)
-    finally:
-        temporary.unlink(missing_ok=True)
+
+    with atomic_stream(path, "w", encoding="utf-8", newline="\n", replace=replace) as handle:
+        json.dump(value, handle, ensure_ascii=False, allow_nan=False)
 
 
 def read_json(path, default=None):
@@ -172,49 +169,62 @@ def process_fact(receipt):
     return "alive" if same_identity(receipt, actual) else "reused"
 
 
+def _verify_board(context, owner):
+    port = context["port"]
+    endpoint = listener_pid(port)
+    if endpoint["state"] != "listening" or endpoint["pids"] != [owner["pid"]]:
+        return "board_identity_unavailable"
+    # Direct loopback only. HTTPConnection never follows a proxy or a redirect.
+    try:
+        with closing(HTTPConnection("127.0.0.1", port, timeout=.8)) as conn:
+            conn.request("GET", "/api/health")
+            with conn.getresponse() as response:
+                if 200 <= response.status < 300:
+                    health = json.loads(response.read(16384))
+                    if health.get("instance_id") == context["instance_id"] and health.get("owner") == owner:
+                        return ""
+    except Exception:
+        pass
+    return "board_unavailable"
+
+
 def status(context, *, probe=True):
-    value = read_json(runtime_dir(context) / "instance.json")
-    if value is None:
+    # read_json decodes a private snapshot on every read. It is safe to redact it in place.
+    result = read_json(runtime_dir(context) / "instance.json")
+    if result is None:
         return {"ok": True, "state": "stopped", "instance_id": context["instance_id"]}
-    if value.get("instance_id") != context["instance_id"]:
+    if result.get("instance_id") != context["instance_id"]:
         return {"ok": False, "state": "instance_conflict"}
-    if value.get("context") != context:
+    if result.get("context") != context:
         return {"ok": False, "state": "instance_context_conflict"}
-    fact = process_fact(value.get("owner"))
-    result = copy.deepcopy(value)
+    fact = process_fact(result.get("owner"))
     result["process_state"] = fact
-    stopped = value.get("state") == "stopped"
-    exited = fact == "dead" or fact == "reused" and stopped
-    updated = value.get("updated_at")
-    has_clock = fact == "alive" and type(updated) in (int, float)
-    if not has_clock or time.time() - updated > 10:
+    updated = result.get("updated_at")
+    stopped = result.get("state") == "stopped"
+
+    def fresh():
+        now = time.time()
+        return observed_by(updated, now) and now - updated <= 10
+
+    if fact == "alive" and fresh():
+        if not (probe and result.get("board_ready")):
+            return result
+        error = _verify_board(context, result["owner"])
+        if error:
+            result.update(ok=False, state=error)
+        if fresh():  # Looking up the listener and checking health can outlast a valid ASR snapshot.
+            return result
+    else:
+        exited = fact == "dead" or fact == "reused" and stopped
         if exited:
             result.update(ok=stopped, state="stopped" if stopped else "exited")
         else:
             result.update(ok=False, state="identity_unknown" if fact == "unknown" else "stale_instance")
         for role in result.get("roles", {}).values():
             role.update(state="stopped" if exited and stopped else "unknown", running=False)
-    elif probe and value.get("board_ready"):
-        endpoint = listener_pid(context["port"])
-        if endpoint["state"] != "listening" or endpoint["pids"] != [value["owner"]["pid"]]:
-            result.update(ok=False, state="board_identity_unavailable")
-        else:
-            try:
-                # A local service must never redirect this identity probe elsewhere.
-                class NoRedirect(urllib.request.HTTPRedirectHandler):
-                    def redirect_request(self, *unused):
-                        return None
-                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
-                with opener.open("http://127.0.0.1:%s/api/health" % context["port"], timeout=.8) as response:
-                    health = json.loads(response.read(16384))
-                if health.get("instance_id") != context["instance_id"] or health.get("owner") != value["owner"]:
-                    raise ValueError
-            except Exception:
-                result.update(ok=False, state="board_unavailable")
     asr = result.get("asr")
-    if isinstance(asr, dict) and (not has_clock or not 0 <= time.time() - updated <= 10):
-        asr.update(state="stopped" if stopped else "snapshot_unconfirmed",
-                   verified=False, stale=True)
+    if isinstance(asr, dict):
+        asr.update(state="stopped" if stopped else "snapshot_unconfirmed", verified=False, stale=True)
         if isinstance(asr.get("counts"), dict):
             asr["counts"] = dict.fromkeys(asr["counts"], None)
         asr.pop("parallel", None)
@@ -277,9 +287,9 @@ class RoleManager:
     def command(self, kind, entry):
         if self.command_builder:
             return self.command_builder(kind, entry)
-        root = Path(self.context["root"])
-        command = [self.context["python"], "-B", str(root / "scripts" / (
-            "run_watchdog.py" if kind == "watch" else "stream_recorder.py")), "--tag", entry["tag"]]
+        script = "run_watchdog.py" if kind == "watch" else "stream_recorder.py"
+        command = [self.context["python"], "-B", str(Path(self.context["root"]) / "scripts" / script),
+                   "--tag", entry["tag"]]
         if kind == "watch":
             command += ["--sec-uid", entry["sec_uid"], "--start", "--python", self.context["python"]]
             if entry.get("llm"):
@@ -299,7 +309,7 @@ class RoleManager:
                 return {"ok": False, "state": "stopping"}
             if self.intent_error:
                 return {"ok": False, "state": "role_intent_unavailable"}
-            if kind not in ("watch", "record") or not entry.get("enabled") or not entry.get(kind):
+            if kind not in _ROLE_KINDS or not entry.get("enabled") or not entry.get(kind):
                 return {"ok": False, "state": "disabled"}
             if explicit and key in self.suppressed:
                 self.suppressed.remove(key)
@@ -363,7 +373,7 @@ class RoleManager:
 
     def stop_role(self, kind, tag, *, suppress=True):
         from local_context import validate_role_tag
-        if kind not in ("watch", "record"):
+        if kind not in _ROLE_KINDS:
             return {"ok": False, "state": "invalid_role"}
         validate_role_tag(tag)
         with self.lock:
@@ -578,7 +588,7 @@ class RoleManager:
         self.asr.tick()
         with self.lock:
             desired = {(kind, entry["tag"]): entry for entry in roster["anchors"]
-                if entry.get("enabled") for kind in ("watch", "record")
+                if entry.get("enabled") for kind in _ROLE_KINDS
                 if entry.get(kind) and kind + ":" + entry["tag"] not in self.suppressed and not self.intent_error}
             for role in list(self.roles.values()):
                 if self.stopping or (role["kind"], role["tag"]) not in desired:
@@ -653,16 +663,14 @@ def create_board(context, manager, owner):
     from http.server import ThreadingHTTPServer
     from backfill_tasks import TaskStore
     from local_access import LocalAccess
-    from scripts.local_material_api import MaterialAPI, MAX_BODY_BYTES
+    from scripts.local_material_api import MaterialAPI, MAX_BODY_BYTES, ROUTES, error_body
     from scripts.notification_settings import NotificationSettingsAPI
     anchor_roster.ROSTER_PATH = Path(context["roster"])
     anchor_manager.DATA, anchor_manager.ROOT = Path(context["data"]), Path(context["root"])
     anchor_manager.PY = Path(context["python"])
     anchor_manager.configure_customer(manager)
     class LocalStore(board.Store):
-        def _live_roster(self):
-            with anchor_roster.transaction(context["roster"]):
-                return super()._live_roster()
+        _live_roster = board._roster_transaction(board.Store._live_roster)
     store = LocalStore(context["data"], roster_path=context["roster"])
     access = LocalAccess(context["instance_id"] + ":" + str(context["port"]))
     materials = MaterialAPI(context, stopping=lambda: manager.stopping)
@@ -680,18 +688,9 @@ def create_board(context, manager, owner):
         auth_db = None
         throttle = None
 
-        def _send(self, code, ctype, body, extra_headers=None):
-            headers = {"X-Frame-Options": "DENY", "Content-Security-Policy": "frame-ancestors 'none'",
-                       "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer"}
-            headers.update(extra_headers or {})
-            return super()._send(code, ctype, body, headers)
-
-        def _reject_json(self, code, obj):
-            if (code == 503 and self.path.split("?", 1)[0] == "/api/materials/refresh"
-                    and manager.stopping and isinstance(obj, dict) and set(obj) == {"error"}):
-                from scripts.local_material_api import error_body
-                obj = error_body("materials_stopping")
-            return super()._reject_json(code, obj)
+        require_dist = True
+        response_headers = {"X-Frame-Options": "DENY", "Content-Security-Policy": "frame-ancestors 'none'",
+                            "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer"}
 
         def _auth_user(self):
             return "本机用户" if access.authenticated(self) else None
@@ -699,61 +698,48 @@ def create_board(context, manager, owner):
         def _csrf_ok(self):
             return access.source_ok(self) and access.write_allowed(self)
 
-        def _serve_index(self):
-            # A missing dist must never fall back to the legacy password page.
-            try:
-                path = self._dist_index()
-                if not path:
-                    raise FileNotFoundError
-                return self._send(200, "text/html; charset=utf-8", Path(path).read_bytes())
-            except OSError:
-                return self._json(503, {"error": "本地看板前端不可用，请检查应用安装。"})
+        def _bootstrap(self):
+            self._request_body()  # Keep the existing bounded body/transport rules.
+            body, cookie = access.bootstrap(self)
+            return self._json(200, body, {"Set-Cookie": cookie})
 
-        def _local_request(self, callback, *, mutation=False):
+        def _local_request(self):
             if not access.source_ok(self):
                 return self._reject_json(403, {"code": "local_origin", "error": "仅允许本机同源访问。"})
             path = self.path.split("?", 1)[0]
+            get = self.command == "GET"
             if path == "/legacy" or path.startswith("/legacy/"):
                 return self._reject_json(410, {"error": "本地模式请使用新版看板。"})
             if path in ("/api/login", "/api/logout", "/api/passwd"):
                 return self._reject_json(404, {"error": "本地模式无需看板账号密码。"})
-            if path == "/api/access" and self.command == "GET":
+            if path == "/api/access" and get:
                 return self._json(200, {"mode": "local"})
             if path == "/api/local/session" and self.command == "POST":
-                def bootstrap():
-                    try:
-                        self._request_body()  # Keep the existing bounded body/transport rules.
-                    except board.RequestBodyError as error:
-                        return self._reject_json(error.code, {"error": error.message})
-                    body, cookie = access.bootstrap(self)
-                    return self._json(200, body, {"Set-Cookie": cookie})
-                return self._mutation(bootstrap)
-            if self.command == "GET" and (path == "/api/health" or
-                    not (path.startswith("/api/") or path in ("/snapshot", "/sse"))):
-                if path == "/api/health" or path.startswith(board.STATIC_PREFIXES) or path == "/favicon.ico":
-                    return callback()
-                return self._serve_index()
+                return self._mutation(self._bootstrap)
+            dispatch = getattr(super(), "do_" + self.command, self._unsupported)
+            if get and (path == "/api/health" or not board.api_path(path)):
+                return dispatch() if path == "/api/health" or board.static_path(path) else self._serve_index()
+            # Even a GET can reconcile a durable task. Never hold the shutdown
+            # counter for the long-lived SSE reader.
+            mutation = not get or path == "/api/review/backfill"
             if not access.authenticated(self):
                 return self._reject_json(401, {"code": "local_session_required", "error": "本地会话已失效，请重新连接。"})
             if mutation and not access.write_allowed(self):
                 return self._reject_json(403, {"code": "local_token_required", "error": "操作凭证已失效，请重新连接后再次操作。"})
-            if path == "/api/me" and self.command == "GET":
+            if path == "/api/me" and get:
                 return self._json(200, {"mode": "local", "user": "本机用户", "role": "local"})
             if path in self._operations:
                 handler, rejected = self._operations[path]
-                if self.command == "GET":
-                    return handler(self)
-                if self.command == "POST":
-                    return self._mutation(lambda: handler(self))
-                return self._reject_json(405, rejected)
-            if path == "/api/materials" or path.startswith("/api/materials/"):
-                if path == "/api/materials/refresh" and self.command == "POST":
-                    return self._mutation(self._materials)
-                return self._materials()
-            return self._mutation(callback) if mutation else callback()
+                if not get and self.command != "POST":
+                    return self._reject_json(405, rejected)
+                dispatch = partial(handler, self)
+            elif path == "/api/materials" or path.startswith("/api/materials/"):
+                if path != "/api/materials/refresh" or self.command != "POST":
+                    return self._materials()
+                dispatch = self._materials
+            return self._mutation(dispatch) if mutation else dispatch()
 
         def _materials(self):
-            from scripts.local_material_api import ROUTES, error_body
             path, _, query = self.path.partition("?")
             if path not in ROUTES:
                 return self._reject_json(404, error_body("material_route_not_found"))
@@ -761,36 +747,30 @@ def create_board(context, manager, owner):
                 return self._json(*materials.get(path, query))
             if self.command != "POST" or path != "/api/materials/refresh":
                 return self._reject_json(405, error_body("material_method_not_allowed"))
-            try:
-                if self._declared_length() > MAX_BODY_BYTES:
-                    return self._reject_json(413, error_body("invalid_refresh_request"))
-                raw = self._request_body()
-            except board.RequestBodyError as error:
-                return self._reject_json(error.code, error_body("invalid_refresh_request"))
-            return self._json(*materials.post(query, raw))
+            return self._bounded_post(MAX_BODY_BYTES, self._request_body, partial(materials.post, query),
+                                      error_body("invalid_refresh_request"))
 
         def _notifications(self):
             if self.command == "GET":
                 return self._json(*notifications.get())
-            invalid = {"ok": False, "code": "invalid_request", "delivered": False}
+            return self._bounded_post(16384, self._read_json, notifications.post,
+                                      {"ok": False, "code": "invalid_request", "delivered": False}, 400)
+
+        def _bounded_post(self, limit, read, post, invalid, transport_error=None):
             try:
-                if self._declared_length() > 16384:
+                if self._declared_length() > limit:
                     return self._reject_json(413, invalid)
-                body = self._read_json()
-            except board.RequestBodyError:
-                return self._reject_json(400, invalid)
-            return self._json(*notifications.post(body))
+                body = read()
+            except board.RequestBodyError as error:
+                return self._reject_json(transport_error or error.code, invalid)
+            return self._json(*post(body))
 
         def _status_action(self, service, unavailable, action):
             if service is None:
                 return self._reject_json(503, unavailable)
             if self.command == "GET":
                 return self._json(200, {"ok": True, "status": service.snapshot()})
-            try:
-                body = self._read_json()
-            except board.RequestBodyError as error:
-                return self._reject_json(error.code, {"error": error.message})
-            return action(service, body)
+            return action(service, self._read_json())
 
         def _asr_action(self, lane, body):
             if body == {"action": "retry"}:
@@ -845,40 +825,29 @@ def create_board(context, manager, owner):
             return board.board_llm.test_provider_connection(context["config"], context["data"], body,
                 application_guard=lambda: not manager.stopping)
 
+        @board._roster_transaction
         def _roster(self):
-            with anchor_roster.transaction(context["roster"]):
-                return anchor_roster.load(context["roster"])
+            return anchor_roster.load(self.roster_path)
 
         def _mutation(self, callback):
             with manager.lock:
                 if manager.stopping:
+                    if self.path.partition("?")[0] == "/api/materials/refresh":
+                        return self._reject_json(503, error_body("materials_stopping"))
                     return self._reject_json(503, {"error": "应用正在停止，请等待写入任务收尾。"})
                 manager.inflight += 1
             try:
                 return callback()
+            except board.RequestBodyError as error:
+                return self._reject_json(error.code, {"error": error.message})
             finally:
                 with manager.lock:
                     manager.inflight -= 1
 
-        def do_POST(self):
-            return self._local_request(super().do_POST, mutation=True)
+        def _unsupported(self):
+            return self._json(405, {"error": "method not allowed"})
 
-        def do_PATCH(self):
-            return self._local_request(super().do_PATCH, mutation=True)
-
-        def do_DELETE(self):
-            return self._local_request(super().do_DELETE, mutation=True)
-
-        def do_GET(self):
-            # This GET may reconcile its durable task receipt. SSE remains an
-            # unbounded read stream and must not hold the shutdown counter.
-            return self._local_request(super().do_GET,
-                mutation=self.path.split("?", 1)[0] == "/api/review/backfill")
-
-        def do_HEAD(self):
-            return self._local_request(lambda: self._json(405, {"error": "method not allowed"}), mutation=True)
-
-        do_OPTIONS = do_HEAD
+        do_GET = do_POST = do_PATCH = do_DELETE = do_HEAD = do_OPTIONS = _local_request
 
     Handler.store, Handler.broadcaster = store, broadcaster
 
@@ -925,8 +894,18 @@ def supervise(context):
         if broadcaster is not None:
             broadcaster.stop()
 
-    def publish(state, error="", error_type="", dependency=""):
-        atomic_json(directory / "instance.json", dict(manager.snapshot(), schema=1, owner=owner,
+    def publish(state=None, error="", error_type="", dependency=""):
+        snapshot = manager.snapshot()
+        if state is None:
+            unhealthy = {"failed", "draining", "restart_limited", "identity_unknown"}
+            if snapshot["stopping"]:
+                state = "stopping"
+            elif (snapshot["intent_error"] or snapshot["last_error"]
+                  or any(role["state"] in unhealthy for role in snapshot["roles"].values())):
+                state = "degraded"
+            else:
+                state = "running" if snapshot["roles"] else "waiting"
+        atomic_json(directory / "instance.json", dict(snapshot, schema=1, owner=owner,
             instance_id=context["instance_id"], context=context, launch_nonce=nonce, updated_at=time.time(),
             state=state, ok=state in ("waiting", "running", "stopped"), error=error, error_type=error_type,
             dependency=dependency, board_ready=server is not None))
@@ -960,15 +939,10 @@ def supervise(context):
                 thread.join(2)
                 publish("stopped")
                 return 0
-            snapshot = manager.snapshot()
-            state = "stopping" if manager.stopping else "waiting" if not snapshot["roles"] else "running"
-            if not manager.stopping and (manager.intent_error or manager.last_error or any(r["state"] in ("failed", "draining", "restart_limited", "identity_unknown") for r in snapshot["roles"].values())):
-                state = "degraded"
             if not thread.is_alive():
                 manager.begin_stop()
                 manager.last_error = "board_thread_exited"
-                state = "stopping"
-            publish(state)
+            publish()
             time.sleep(.2)
     except (KeyboardInterrupt, Exception) as error:
         manager.begin_stop()
@@ -1023,9 +997,7 @@ def start(context, *, wait=15.0):
         nonce = secrets.token_hex(24)
         command = installed_launcher_command(context)
         if command is None:
-            command = [context["python"], "-B", str(ROOT / "scripts/local_app.py"), "run"]
-            for name in (*_CLI_PATHS, "port", "cdp_port"):
-                command += ["--" + name.replace("_", "-"), str(context[name])]
+            command = [context["python"], "-B", str(ROOT / "scripts/local_app.py"), "run", *launcher_arguments(context)]
         env = dict(installed_child_environment(context), DY_LOCAL_LAUNCH_NONCE=nonce, PYTHONUTF8="1", PYTHONDONTWRITEBYTECODE="1")
         with (directory / "app.log").open("ab", buffering=0) as output:
             try:

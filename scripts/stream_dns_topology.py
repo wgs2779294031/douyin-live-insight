@@ -1,6 +1,7 @@
 """Identify DNS servers on connected physical Windows default uplinks (no DNS I/O)."""
 
 import ctypes as ct
+from functools import cache
 import ipaddress
 import sys
 import sysconfig
@@ -157,6 +158,28 @@ def _default_family(prefix):
 
 
 def _uplinks(api):
+    # Route snapshots often contain multiple gateways per adapter. Cache only
+    # within this snapshot and keep family-specific metrics separate.
+    @cache
+    def physical(luid):
+        interface = _Interface(luid=luid)
+        # MibIfEntryNormalWithoutStatistics. The lowest BOOLEAN bit
+        # is HardwareInterface. IfOperStatusUp is 1.
+        _check_status(api.GetIfEntry2Ex(2, ct.byref(interface)), "GetIfEntry2Ex")
+        if interface.luid != luid:
+            raise ValueError("default route interface changed")
+        return bool(interface.operational_flags & 1) and interface.operational_status == 1
+
+    @cache
+    def connected_metric(family, luid):
+        ip = _IpInterface()
+        api.InitializeIpInterfaceEntry(ct.byref(ip))
+        ip.family, ip.luid = family, luid
+        _check_status(api.GetIpInterfaceEntry(ct.byref(ip)), "GetIpInterfaceEntry")
+        if (ip.family, ip.luid) != (family, luid):
+            raise ValueError("default route IP interface changed")
+        return ip.metric if ip.connected else None
+
     table = _PTR()
     try:
         status = api.GetIpForwardTable2(_AF_UNSPEC, ct.byref(table))
@@ -165,44 +188,25 @@ def _uplinks(api):
         _check_status(status, "GetIpForwardTable2")
         if not table.value or table.value % ct.alignment(_RouteTable):
             raise ValueError("invalid default route table")
-        header = _RouteTable.from_address(table.value)
-        count = header.count
+        count = _RouteTable.from_address(table.value).count
         if count > _MAX_RECORDS:
             raise ValueError("default route table exceeds the record limit")
         routes = (_Route * count).from_address(table.value + _RouteTable.rows.offset)
-        paths = []
-        physical = {}
-        connected = {}
+        paths = {}
         for route in routes:
             family = _default_family(route.destination)
             if family is None:
                 continue
-            if not route.luid or not route.index:
+            luid = route.luid
+            if not luid or not route.index:
                 raise ValueError("invalid default route interface")
-            if route.luid not in physical:
-                interface = _Interface()
-                interface.luid = route.luid
-                # MibIfEntryNormalWithoutStatistics. The lowest BOOLEAN bit
-                # is HardwareInterface. IfOperStatusUp is 1.
-                _check_status(api.GetIfEntry2Ex(2, ct.byref(interface)), "GetIfEntry2Ex")
-                if interface.luid != route.luid:
-                    raise ValueError("default route interface changed")
-                physical[route.luid] = bool(interface.operational_flags & 1) and interface.operational_status == 1
-            if not physical[route.luid]:
+            if not physical(luid):
                 continue
-            key = (family, route.luid)
-            if key not in connected:
-                ip = _IpInterface()
-                api.InitializeIpInterfaceEntry(ct.byref(ip))
-                ip.family, ip.luid = key
-                _check_status(api.GetIpInterfaceEntry(ct.byref(ip)), "GetIpInterfaceEntry")
-                if (ip.family, ip.luid) != key:
-                    raise ValueError("default route IP interface changed")
-                connected[key] = ip.metric if ip.connected else None
-            metric = connected[key]
+            metric = connected_metric(family, luid)
             if metric is not None:
-                paths.append((route.metric + metric, route.index, route.luid))
-        return list(dict.fromkeys(luid for _, _, luid in sorted(paths)))
+                candidate = (route.metric + metric, route.index, luid)
+                paths[luid] = min(candidate, paths.get(luid, candidate))
+        return sorted(paths, key=paths.__getitem__)
     finally:
         if table.value:
             api.FreeMibTable(table)
@@ -268,23 +272,19 @@ def configured_uplink_dns():
     """Return only the configured DNS endpoints of connected physical default uplinks."""
     api = _ip_helper()
     uplinks = _uplinks(api)
-    if not uplinks:
-        return []
-    buffer = _adapters_buffer(api)
+    buffer = _adapters_buffer(api) if uplinks else None
     if buffer is None:
         return []
-    qualifying = set(uplinks)
-    adapters = {}
+    adapters = dict.fromkeys(uplinks)
     for adapter in _linked(buffer, ct.addressof(buffer), _Adapter):
-        if adapter.luid in qualifying:
-            if adapter.luid in adapters:
+        if adapter.luid in adapters:
+            if adapters[adapter.luid] is not None:
                 raise ValueError("duplicate default uplink adapter")
             adapters[adapter.luid] = adapter
-    if qualifying != adapters.keys():
+    if None in adapters.values():
         raise ValueError("default uplink adapters changed during enumeration")
     resolvers = {}
-    for luid in uplinks:
-        adapter = adapters[luid]
+    for adapter in adapters.values():
         configured = {}
         for node in _linked(buffer, adapter.first_dns, _DnsNode):
             family, address = _resolver_address(buffer, adapter, node)

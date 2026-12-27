@@ -47,6 +47,24 @@ def ready(day, text="generation-A"):
     return name, outcome
 
 
+@pytest.mark.parametrize("part, reason", [
+    ("result", "result_invalid"), ("attempt", "attempt_invalid"), ("receipt", "projection_invalid"),
+])
+def test_generation_identity_is_never_a_decimal_number(day, part, reason):
+    name, _ = ready(day)
+    speech, receipt, _ = results.projection_paths(*day)
+    before = speech.read_bytes()
+    path = {"result": results.result_path(*day, name),
+            "attempt": results.attempt_path(*day, name), "receipt": receipt}[part]
+    record = json.loads(path.read_bytes())
+    target = next(iter(record["coverage"].values())) if part == "receipt" else record
+    target["generation"] = int("1" * 32)
+    write_sealed(path, record)
+    status = results.validate_success(*day, name)
+    assert not status["cleanup_eligible"] and status["reason"] == reason
+    assert speech.read_bytes() == before and (day[1] / name).is_file()
+
+
 def test_incomplete_projection_write_preserves_previous_text(day, monkeypatch):
     name, _ = ready(day)
     speech, receipt, pending = results.projection_paths(*day)

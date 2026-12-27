@@ -38,6 +38,7 @@ import notify                          # noqa: E402
 from board_alert import read_alert_state, write_alert_json as _save_json, _fmt_age  # noqa: E402
 from record_io import observed_by as _usable_ts  # noqa: E402
 from watch_records import committed_rows, recent_rows  # noqa: E402
+from scripts.monitoring_alerts import BUSINESS_TYPES, business_timestamps  # noqa: E402
 from watch_anchor_live import classify_env_failure, is_confirmed_offline  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -173,20 +174,11 @@ def probe_invalid(roster: dict, now: float):
     return unknown, sustained
 
 
-BUSINESS_TYPES = {"stats": {"room_stats", "room_user_seq"}, "danmu": {"danmaku", "like", "enter", "gift"}}
-
-
 def _business_age(tag, stream, now):
-    days = {time.strftime("%Y-%m-%d", time.localtime(t)) for t in (now, now - SILENT_SEC)}
-    newest = None
-    for day in days:
-        path = DATA / f"{stream}_douyin_{tag}_{day}.jsonl"
-        for row in _tail_records(path, 16384):
-            if (row and row.get("platform", "douyin") == "douyin"
-                    and row.get("tag", tag) == tag and row.get("room_tag", tag) == tag
-                    and isinstance(row.get("type"), str) and row["type"] in BUSINESS_TYPES[stream]
-                    and _usable_ts(row.get("ts"), now)):
-                newest = max(newest or 0, row["ts"])
+    # 计划探针限定原始 tag，钉住读取时的 EOF，并保留超龄的时间戳用于解释诊断。
+    times = business_timestamps(DATA, tag, stream, now, SILENT_SEC,
+                                lambda path: _tail_records(path, 16384), labels=(tag,))
+    newest = max(times, default=None)
     return None if newest is None else now - newest
 
 
@@ -301,10 +293,10 @@ def _handle_probe_incident(tags, state, now, send=None, *, scope_trusted=True):
     failed = state.get("alert_failed") or {}
     # Carry forward actual legacy send successes, even if the new 10-minute test
     # has not accumulated yet. Do not infer delivery from a watcher retry counter.
-    legacy_sent = {tag for tag in legacy if sent.get("invalid:" + tag)}
     if legacy and not incident:
-        incident = {"affected": sorted(legacy), "notified": bool(legacy_sent),
-                    "last_failed_at": max((failed.get("invalid:" + tag, 0) for tag in legacy), default=0)}
+        keys = ["invalid:" + tag for tag in legacy]
+        incident = {"affected": sorted(legacy), "notified": any(sent.get(key) for key in keys),
+                    "last_failed_at": max(failed.get(key, 0) for key in keys)}
     for table in (sent, failed):
         for key in list(table):
             if key.startswith("invalid:"):
@@ -343,30 +335,29 @@ def _handle_probe_incident(tags, state, now, send=None, *, scope_trusted=True):
     incident["unresolved"] = unresolved
     state["probe_incident"] = incident
 
-    if not unresolved:
-        if removed or not incident["notified"]:
-            state.pop("probe_incident")
-            return {"status": "scope_changed", **scope} if removed else {"status": "clear"}
-        action = "recovery"
-    elif risk and (not incident["notified"] or escalation):
-        action = "warning"
-    else:
-        return {"status": "open", "unresolved": unresolved, "notified": incident["notified"], **scope}
+    if not unresolved and (removed or not incident["notified"]):
+        state.pop("probe_incident")
+        return {"status": "scope_changed", **scope} if removed else {"status": "clear"}
 
+    notified = incident["notified"]
+    if unresolved and (not risk or (notified and not escalation)):
+        return {"status": "open", "unresolved": unresolved, "notified": notified, **scope}
+    action = "warning" if unresolved else "recovery"
     pending = {"status": "delivery_pending", "action": action, "unresolved": unresolved, **scope}
     if now - incident.get("last_failed_at", 0) < ALERT_RETRY_SEC:
         return pending
-    if action == "recovery":
-        message_tags = affected
-        live = sorted(tag for tag in affected if tags[tag]["probe"] == "live")
-        offline = sorted(tag for tag in affected if tags[tag]["probe"] == "offline")
-        data_only = sorted(affected - confirmed)
-        details = [label + "：" + "、".join(names) for label, names in
-                   (("已确认在播", live), ("已确认下播", offline), ("已有新业务数据，直播状态待确认", data_only)) if names]
-        text = "[竞品监控][监控状态更新] " + "；".join(details)
-    else:
-        message_tags = escalation if incident["notified"] else risk
+    if unresolved:
+        message_tags = escalation if notified else risk
         text = _coverage_warning(message_tags)
+    else:
+        message_tags = affected
+        groups = {
+            "已确认在播": [tag for tag in affected if tags[tag]["probe"] == "live"],
+            "已确认下播": [tag for tag in affected if tags[tag]["probe"] == "offline"],
+            "已有新业务数据，直播状态待确认": affected - confirmed,
+        }
+        details = [label + "：" + "、".join(sorted(names)) for label, names in groups.items() if names]
+        text = "[竞品监控][监控状态更新] " + "；".join(details)
     if not _deliver(state, now, text, "probe_coverage_" + action, message_tags, send):
         incident["last_failed_at"] = now
         return pending

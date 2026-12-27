@@ -9,12 +9,13 @@ import copy
 from datetime import date as _date, datetime, timedelta
 import hashlib
 import hmac
+import io
 import re
 
-try:
-    from . import material_common as common
-except ImportError:
-    import material_common as common
+from scripts import material_common as common
+from scripts.local_data.build_index import STREAMS
+from scripts.local_data.export_records import NUMERIC, TEXT
+from scripts.record_io import valid_hex as _is_digest
 
 
 CHUNK_BYTES = common.CHUNK_BYTES
@@ -24,19 +25,15 @@ MAX_SCAN_FILES = 64
 MAX_LINE_BYTES = common.MAX_LINE_BYTES
 MAX_MANIFEST_BYTES = common.MAX_MANIFEST_BYTES
 MAX_CURSOR_BYTES = 2048
-STREAMS = ("watch", "room_meta", "stats", "danmu", "events", "speech")
 FRESHNESS = common.FRESHNESS
-_SHA = re.compile(r"[0-9a-f]{64}\Z")
-_TOKEN = re.compile(r"[A-Za-z0-9_-]{1,128}\Z")
 _IDENTITY = {"dev", "ino", "size", "mtime_ns", "nlink"}
 _GROUP_SOURCE_KEYS = {"version", "generated_at", "verified_at", "data_refs", "time_basis", "tag_is_speaker"}
 _CANONICAL_KEYS = {"stream", "platform", "tag", "ts", "time", "text", "dur", "seg", "off", "view", "redaction", "source"}
-_SHARED_KEYS = set(("stream platform tag ts type text room_id seg dur off state method sides products listed_rank_entries "
-                    "online total_pv popularity is_hidden display_type display_long content toast prize_name box_name "
-                    "status action share_type follow_count roommessagetype fan_type total update_timestamp msg_type "
-                    "left_score right_score match_status display_status current_goal_stage final_goal_stage ticket_count "
-                    "candidate_num start_time end_time duration winner_count total_score score outer_status side_count "
-                    "live_status room_status fans user_count title").split())
+# Keep the exporter's scalar fields and explicitly allow its derived fields.
+_SHARED_KEYS = {"stream", "platform", "tag", "ts", "type", "room_id", "seg", "state",
+                "method", "sides", "products", "listed_rank_entries"}
+for fields in (*NUMERIC.values(), *TEXT.values()):
+    _SHARED_KEYS.update(fields.split())
 
 
 class MaterialQueryError(common.RecordError):
@@ -44,8 +41,7 @@ class MaterialQueryError(common.RecordError):
 
 
 def _require(condition, reason="material_corrupt"):
-    if not condition:
-        raise MaterialQueryError(reason)
+    MaterialQueryError.require(condition, reason)
 
 
 def _checked_fields(value, validators, *, schema_order=False):
@@ -138,8 +134,7 @@ def _boolean(value):
     return type(value) is bool
 
 
-_is_digest = _matches(_SHA)
-_is_token = _matches(_TOKEN)
+_is_token = _matches(r"[A-Za-z0-9_-]{1,128}")
 
 
 def _nonnegative(value):
@@ -159,11 +154,16 @@ _SOURCE_FIELDS = {
     "result_ref": _relative, "data_refs": lambda refs: isinstance(refs, list) and all(map(_relative, refs)),
     "version": _is_token, "source_id": _is_digest, "result_sha256": _is_digest,
     "generation": _matches(r"[0-9a-f]{32}"), "json_pointer": _matches(r"/rows/(?:0|[1-9][0-9]{0,12})"),
-    "cleanup_state": _matches(r"[a-z][a-z0-9_]{0,63}"), "tag_is_speaker": lambda value: value is False,
+    "cleanup_state": common.safe_token, "tag_is_speaker": lambda value: value is False,
     "time_basis": lambda value: value == "view_dependent_unverified" or value in common.TIME_BASIS.values(),
     "audio_state": lambda value: value in ("cleaned", "present", "missing_unconfirmed", "unconfirmed"),
     "original_line": lambda value: False,  # Only unknown/null is supported; never infer raw line numbers.
 }
+
+
+def valid_window(start, end):
+    return (all(t is None or common.finite(t) for t in (start, end))
+            and (start is None or end is None or start < end))
 
 
 def _filters(view, room, date, platform, stream=None, time_from=None, time_until=None):
@@ -177,8 +177,7 @@ def _filters(view, room, date, platform, stream=None, time_from=None, time_until
         _require(isinstance(stream, (list, tuple)) and 1 <= len(stream) <= 6
                  and all(isinstance(item, str) and item in STREAMS for item in stream), "invalid_filter")
         stream = sorted(set(stream))
-    _require(all(t is None or common.finite(t) for t in (time_from, time_until)), "invalid_filter")
-    _require(time_from is None or time_until is None or time_from < time_until, "invalid_filter")
+    _require(valid_window(time_from, time_until), "invalid_filter")
     return {"view": view, "room": room, "date": date, "platform": platform,
             "stream": stream, "time_from": time_from, "time_until": time_until}
 
@@ -190,8 +189,7 @@ def _limit(value):
 
 def _manifest(snapshot):
     """Validate and return the original manifest for local storage callers."""
-    manifest, _, _ = _checked_views(snapshot)
-    return manifest
+    return _checked_views(snapshot)[0]
 
 
 def _checked_views(snapshot):
@@ -247,9 +245,9 @@ def _checked_views(snapshot):
                  and all(map(_is_digest, entry["chunks"])))
         _require("records" not in entry or _integer(entry["records"]))
         group = groups.get(entry["group_id"])
-        _require(group is not None and all(group[key] == entry[key] for key in ("tag", "date", "platform")))
+        _require(group is not None and all(group[key] == entry[key] for key in common.GROUP_KEYS))
         entry = entry.copy()
-        entry["source"] = _group_source(entry.get("source", {}))
+        entry["source"] = group["source"] | _group_source(entry.get("source", {}))
         entry["completeness"] = _completeness(entry["completeness"]) if "completeness" in entry else group["completeness"]
         if "redaction" in entry:
             _redaction(entry["view"], entry["redaction"])
@@ -271,32 +269,32 @@ def _encode_cursor(snapshot, kind, filters, position):
     return (encoded + b"." + mac).decode("ascii")
 
 
+def cursor_shape(token):
+    return (isinstance(token, str) and len(token) <= MAX_CURSOR_BYTES
+            and re.fullmatch(r"[A-Za-z0-9_-]+\.[0-9a-f]{64}", token) is not None)
+
+
 def _cursor(snapshot, token, kind, filters):
+    initial = {"file": 0, "offset": 0} if kind == "query" else {"index": 0}
     if token is None:
-        return {"file": 0, "offset": 0} if kind == "query" else {"index": 0}
+        return initial
     try:
-        _require(isinstance(token, str) and len(token.encode("utf-8")) <= MAX_CURSOR_BYTES, "invalid_cursor")
+        _require(cursor_shape(token), "invalid_cursor")
         encoded, mac = token.encode("ascii").split(b".")
-        _require(re.fullmatch(rb"[A-Za-z0-9_-]+", encoded) and re.fullmatch(rb"[0-9a-f]{64}", mac), "invalid_cursor")
         raw = base64.urlsafe_b64decode(encoded + b"=" * (-len(encoded) % 4))
         _require(base64.urlsafe_b64encode(raw).rstrip(b"=") == encoded, "invalid_cursor")
         expected = hmac.new(snapshot.cursor_key, raw, hashlib.sha256).hexdigest().encode("ascii")
         _require(hmac.compare_digest(mac, expected), "invalid_cursor")
-        value = _decode(raw)
+        value = common.decode(raw)
         _require(common.has_schema(value, kind) and set(value) == {"schema", "kind", "version", "filters", "position"}
                  and value["filters"] == _filter_digest(filters), "invalid_cursor")
-        _require(value["version"] == snapshot.manifest["version"], "cursor_expired")
-        position = value["position"]
-        keys = {"file", "offset"} if kind == "query" else {"index"}
-        _require(isinstance(position, dict) and set(position) == keys
-                 and all(_integer(n) for n in position.values()), "invalid_cursor")
-        return position
-    except MaterialQueryError as error:
-        if error.reason in {"cursor_expired", "invalid_cursor"}:
-            raise
+    except (ValueError, TypeError, UnicodeError, RecursionError):
         raise MaterialQueryError("invalid_cursor")
-    except (ValueError, TypeError, UnicodeError):
-        raise MaterialQueryError("invalid_cursor")
+    _require(value["version"] == snapshot.manifest["version"], "cursor_expired")
+    position = value["position"]
+    _require(isinstance(position, dict) and position.keys() == initial.keys()
+             and all(map(_integer, position.values())), "invalid_cursor")
+    return position
 
 
 def _matches_group(entry, filters):
@@ -306,49 +304,39 @@ def _matches_group(entry, filters):
 
 class _Budget:
     def __init__(self):
-        self.bytes = 0
-        self.lines = 0
-        self.files = 0
+        self.bytes = self.lines = self.files = 0
 
     def room_for_line(self):
         # A boundary check plus a maximum-size line spans at most three chunks.
-        return self.bytes <= MAX_DATA_BYTES - 3 * CHUNK_BYTES
+        return self.lines < MAX_SCAN_LINES and self.bytes <= MAX_DATA_BYTES - 3 * CHUNK_BYTES
 
 
-class _Reader:
-    def __init__(self, stream, entry, budget):
-        self.stream, self.entry, self.budget = stream, entry, budget
-        self.cache = {}
-
-    def chunk(self, index):
-        if index not in self.cache:
-            length = min(CHUNK_BYTES, self.entry["bytes"] - index * CHUNK_BYTES)
-            _require(length > 0)
-            _require(self.budget.bytes + length <= MAX_DATA_BYTES, "query_budget")
-            self.stream.seek(index * CHUNK_BYTES)
-            raw = self.stream.read(length)
-            self.budget.bytes += len(raw)
-            _require(len(raw) == length and hashlib.sha256(raw).hexdigest() == self.entry["chunks"][index],
-                     "material_changed")
-            self.cache[index] = raw
-        return self.cache[index]
-
-    def boundary(self, offset):
-        if offset:
-            index, within = divmod(offset - 1, CHUNK_BYTES)
-            _require(self.chunk(index)[within] == 10, "invalid_cursor")
-
-    def line(self, offset):
-        line = bytearray()
-        while offset + len(line) < self.entry["bytes"]:
-            index, within = divmod(offset + len(line), CHUNK_BYTES)
-            chunk = self.chunk(index)
-            end = chunk.find(b"\n", within)
-            line.extend(chunk[within:] if end < 0 else chunk[within:end + 1])
-            _require(len(line) <= MAX_LINE_BYTES, "material_line_too_large")
-            if end >= 0:
-                return bytes(line), offset + len(line)
-        raise MaterialQueryError("material_corrupt")  # Published JSONL always terminates with LF.
+def _verified_lines(stream, entry, offset, budget):
+    """Start with the byte before the cursor. Keep just one verified block and a partial line."""
+    first = max(0, offset - 1) // CHUNK_BYTES
+    stream.seek(first * CHUNK_BYTES)
+    pending = b""
+    for index in range(first, len(entry["chunks"])):
+        length = min(CHUNK_BYTES, entry["bytes"] - index * CHUNK_BYTES)
+        _require(budget.bytes + length <= MAX_DATA_BYTES, "query_budget")
+        block = stream.read(length)
+        budget.bytes += len(block)
+        _require(len(block) == length and hashlib.sha256(block).hexdigest() == entry["chunks"][index],
+                 "material_changed")
+        if index == first and offset:
+            within = offset - first * CHUNK_BYTES
+            _require(block[within - 1] == 10, "invalid_cursor")
+            block = block[within:]
+        for part in io.BytesIO(block):
+            pending += part
+            _require(len(pending) <= MAX_LINE_BYTES, "material_line_too_large")
+            if pending.endswith(b"\n"):
+                budget.lines += 1
+                yield pending
+                pending = b""
+                if not budget.room_for_line():
+                    return
+    _require(not pending)  # Published JSONL always terminates with LF.
 
 
 def _row(raw, entry):
@@ -369,11 +357,30 @@ def _row(raw, entry):
     return value
 
 
+def _project(raw, entry, filters, version, at):
+    """Check the full record before filtering, including its manifest boundary."""
+    value = _row(raw, entry)
+    if value is None:
+        _require(at + len(raw) == entry["bytes"])
+        return None
+    view = entry["view"]
+    start, end, streams = filters["time_from"], filters["time_until"], filters["stream"]
+    if (streams is not None and value["stream"] not in streams
+            or start is not None and value["ts"] < start or end is not None and value["ts"] >= end):
+        return None
+    source = copy.deepcopy(entry["source"] | value.get("source", {}))
+    source.update(time_basis=common.TIME_BASIS[view],
+                  material={"version": version, "path": entry["path"], "sha256": entry["sha256"], "byte_offset": at},
+                  freshness=FRESHNESS)
+    value.update(source=source, view=view, completeness=copy.deepcopy(entry["completeness"]),
+                 redaction=dict(common.REDACTION[view]), window_is_session=False, tag_is_speaker=False)
+    return value
+
+
 def _response(snapshot, items, cursor, budget, limited):
     # This is deliberately last: a switch/GC/change discards the entire page.
     snapshot.finish()
-    refresh = {key: copy.deepcopy(snapshot.status[key]) for key in
-               ("state", "version", "updated_at", "last_success_at", "error", "snapshot_stale")
+    refresh = {key: copy.deepcopy(snapshot.status[key]) for key in (*common.REFRESH_FIELDS, "snapshot_stale")
                if key in snapshot.status}
     return {"version": snapshot.manifest["version"], "items": items, "refresh": refresh,
             "next_cursor": cursor, "scan": {"bytes": budget.bytes, "lines": budget.lines,
@@ -388,83 +395,55 @@ def query(snapshot, *, view="canonical", room=None, date=None, platform=None,
           stream=None, time_from=None, time_until=None, cursor=None, limit=50):
     """Return one bounded page; an empty limited page may have next_cursor."""
     filters = _filters(view, room, date, platform, stream, time_from, time_until)
-    limit = _limit(limit)
-    manifest, groups, files = _checked_views(snapshot)
-    position = _cursor(snapshot, cursor, "query", filters)
-    index, offset = position["file"], position["offset"]
-    _require(index < len(files) or index == len(files) and not offset, "invalid_cursor")
-    items, budget = [], _Budget()
-    limited = False
-    while index < len(files):
-        entry = files[index]
-        matches = entry["view"] == view and _matches_group(entry, filters)
-        _require(offset <= entry["bytes"] and (not offset or matches), "invalid_cursor")
-        if not matches or offset == entry["bytes"]:
-            index, offset = index + 1, 0
-            continue
-        if budget.files >= MAX_SCAN_FILES or budget.lines >= MAX_SCAN_LINES or not budget.room_for_line():
-            limited = True
-            break
-        budget.files += 1
-        with common.open_file(snapshot.root, entry["path"], expected=entry["identity"]) as handle:
-            reader = _Reader(handle, entry, budget)
-            reader.boundary(offset)
-            while offset < entry["bytes"]:
-                if budget.lines >= MAX_SCAN_LINES or not budget.room_for_line():
-                    limited = True
-                    break
-                start = offset
-                raw, offset = reader.line(offset)
-                budget.lines += 1
-                item = _row(raw, entry)
-                if item is None:
-                    _require(offset == entry["bytes"])
-                    continue
-                if (filters["stream"] is not None and item["stream"] not in filters["stream"]
-                        or time_from is not None and item["ts"] < time_from
-                        or time_until is not None and item["ts"] >= time_until):
-                    continue
-                group = groups[entry["group_id"]]
-                source = copy.deepcopy(group["source"] | entry["source"])
-                if view == "canonical":
-                    source.update(item["source"])
-                source["time_basis"] = common.TIME_BASIS[view]
-                source["material"] = {"version": manifest["version"], "path": entry["path"],
-                                      "sha256": entry["sha256"], "byte_offset": start}
-                source["freshness"] = FRESHNESS
-                item.update(source=source, view=view, completeness=copy.deepcopy(entry["completeness"]),
-                            redaction=dict(common.REDACTION[view]), window_is_session=False, tag_is_speaker=False)
-                items.append(item)
-                if len(items) == limit:
-                    break
-        if offset == entry["bytes"]:
-            index, offset = index + 1, 0
-        if limited or len(items) == limit:
-            break
-    following = (_encode_cursor(snapshot, "query", filters, {"file": index, "offset": offset})
-                 if index < len(files) else None)
-    return _response(snapshot, items, following, budget, limited)
+    return _page(snapshot, "query", filters, cursor, limit)
 
 
 def list_groups(snapshot, *, view="canonical", room=None, date=None, platform=None,
                 cursor=None, limit=50):
     """List bounded manifest groups without opening any payload file."""
-    filters = _filters(view, room, date, platform)
+    return _page(snapshot, "groups", _filters(view, room, date, platform), cursor, limit)
+
+
+def _page(snapshot, kind, filters, cursor, limit):
+    """Both scans advance the cursor only past consumed records, even for empty pages."""
     limit = _limit(limit)
-    _, by_id, _ = _checked_views(snapshot)
-    position = _cursor(snapshot, cursor, "groups", filters)
-    index = position["index"]
-    groups = list(by_id.values())
-    _require(index <= len(groups), "invalid_cursor")
+    manifest, groups, files = _checked_views(snapshot)
+    position = _cursor(snapshot, cursor, kind, filters)
+    listing = kind == "groups"
+    view = filters["view"]
+    entries = list(groups.values()) if listing else files
+    index = position["index" if listing else "file"]
+    offset = position.get("offset", 0)
+    _require(index < len(entries) or index == len(entries) and not offset, "invalid_cursor")
     items, budget = [], _Budget()
-    while index < len(groups) and budget.lines < MAX_SCAN_LINES and len(items) < limit:
-        group = groups[index]
-        index += 1
-        budget.lines += 1
-        if _matches_group(group, filters):
-            item = group.copy()
-            item.update(view=view, view_info=item.pop("views")[view],
-                        source_freshness=FRESHNESS, tag_is_speaker=False)
-            items.append(item)
-    following = (_encode_cursor(snapshot, "groups", filters, {"index": index}) if index < len(groups) else None)
+    while index < len(entries) and len(items) < limit:
+        entry = entries[index]
+        if listing:
+            if budget.lines >= MAX_SCAN_LINES:
+                break
+            budget.lines += 1
+            if _matches_group(entry, filters):
+                entry.update(view=view, view_info=entry.pop("views")[view],
+                             source_freshness=FRESHNESS, tag_is_speaker=False)
+                items.append(entry)
+        else:
+            matches = entry["view"] == view and _matches_group(entry, filters)
+            _require(offset <= entry["bytes"] and (not offset or matches), "invalid_cursor")
+            if matches and offset < entry["bytes"]:
+                if budget.files >= MAX_SCAN_FILES or not budget.room_for_line():
+                    break
+                budget.files += 1
+                with common.open_file(snapshot.root, entry["path"], expected=entry["identity"]) as handle:
+                    for raw in _verified_lines(handle, entry, offset, budget):
+                        item = _project(raw, entry, filters, manifest["version"], offset)
+                        offset += len(raw)
+                        if item is not None:
+                            items.append(item)
+                            if len(items) == limit:
+                                break
+                if offset < entry["bytes"]:  # Page full or scan budget reached within this file.
+                    break
+        index, offset = index + 1, 0
+    position = {"index": index} if listing else {"file": index, "offset": offset}
+    following = _encode_cursor(snapshot, kind, filters, position) if index < len(entries) else None
     return _response(snapshot, items, following, budget, following is not None and len(items) < limit)

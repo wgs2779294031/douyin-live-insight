@@ -93,12 +93,10 @@ def _tasklist(pid):
 def _is_pid_alive(pid):
     """跨平台进程存活检查。"""
     if os.name == "nt":
-        # Windows: os.kill(pid,0) 在部分版本异常，用 tasklist 判断
-        try:
-            # 进程存在时输出形如 "name","pid",...；不存在时输出 "INFO: 没有..."
+        # Windows 不能依靠 os.kill(pid, 0)。进程存在时 tasklist 的 CSV 包含 PID。
+        with suppress(Exception):
             return str(pid) in _tasklist(pid)
-        except Exception:
-            return False
+        return False
     try:
         os.kill(pid, 0)
         return True
@@ -111,14 +109,13 @@ def _get_pid_memory_kb(pid):
     with suppress(Exception):
         if os.name == "nt":
             # CSV 行："imagename","pid","session","session#","mem usage"
-            parts = [p.strip('"') for p in _tasklist(pid).strip().split(",")]
+            parts = _tasklist(pid).strip().split(",")
             if len(parts) >= 5:
-                return _safe_int(parts[-1].replace(",", "").replace(" K", "").strip())
+                return _safe_int(parts[-1].strip('"').replace(" K", "").strip())
         else:
             with open(f"/proc/{pid}/status", encoding="utf-8") as f:
-                for line in f:
-                    if line.startswith("VmRSS:"):
-                        return _safe_int(line.split()[1])
+                rss = next(line for line in f if line.startswith("VmRSS:"))
+                return _safe_int(rss.split()[1])
     return 0
 
 
@@ -147,20 +144,16 @@ def _find_collector_process():
 # ------------------------------------------------------------ 检查 2：今日弹幕
 def check_danmu(data_dir):
     today = _today()
-    files = [f for f in os.listdir(data_dir)
-             if f.startswith("danmu_") and f.endswith(f"_{today}.jsonl")]
+    files = [name for name in os.listdir(data_dir) if name.startswith("danmu_") and name.endswith(f"_{today}.jsonl")]
     if not files:
         return _result(STATUS_FAIL, f"今日（{today}）无弹幕 JSONL 文件", lines=0, last_write=None)
-    total_lines = 0
-    latest_mtime = 0
-    latest_file = ""
-    for fn in files:
-        path = os.path.join(data_dir, fn)
+    total_lines, latest_mtime, latest_file = 0, 0, ""
+    for name in files:
+        path = os.path.join(data_dir, name)
         with suppress(Exception):
             total_lines += _line_count(path)
-            mt = os.path.getmtime(path)
-            if mt > latest_mtime:
-                latest_mtime, latest_file = mt, fn
+            if (mtime := os.path.getmtime(path)) > latest_mtime:
+                latest_mtime, latest_file = mtime, name
     age_sec = time.time() - latest_mtime if latest_mtime else 0
     # 5 分钟内有写入=正常；5~30 分钟=WARN；>30 分钟=FAIL
     status = STATUS_OK if age_sec < 300 else STATUS_WARN if age_sec < 1800 else STATUS_FAIL
@@ -181,14 +174,11 @@ def check_reconnect(data_dir):
     disconnect_count = 0
     last_reconnect_ok = None
     for fn in log_files:
-        path = os.path.join(data_dir, fn)
-        with suppress(Exception):
-            with open(path, encoding="utf-8", errors="ignore") as f:
-                for line in f:
-                    if any(p in line for p in RECONNECT_PATTERNS):
-                        disconnect_count += 1
-                    if any(p in line for p in CONNECT_OK_PATTERNS):
-                        last_reconnect_ok = line.strip()[:120]
+        with suppress(Exception), open(os.path.join(data_dir, fn), encoding="utf-8", errors="ignore") as log:
+            for line in log:
+                disconnect_count += any(p in line for p in RECONNECT_PATTERNS)
+                if any(p in line for p in CONNECT_OK_PATTERNS):
+                    last_reconnect_ok = line.strip()[:120]
     status = STATUS_WARN if disconnect_count and not last_reconnect_ok else STATUS_OK
     reconnect = f"最近重连成功：{last_reconnect_ok}" if last_reconnect_ok else "未在日志中找到重连成功记录"
     detail = f"断线 {disconnect_count} 次，{reconnect}" if disconnect_count else "无断线记录"
@@ -214,13 +204,12 @@ def check_llm_outputs(data_dir):
 
 # ------------------------------------------------------------ 检查 5：磁盘占用
 def check_disk_usage(data_dir):
-    total = 0
-    file_count = 0
+    total = file_count = 0
     try:
         for root, _, files in os.walk(data_dir):
-            for fn in files:
+            for name in files:
                 with suppress(OSError):
-                    total += os.path.getsize(os.path.join(root, fn))
+                    total += os.path.getsize(os.path.join(root, name))
                     file_count += 1
     except Exception:
         return _result(STATUS_FAIL, f"无法访问 data 目录: {data_dir}", size_mb=0, file_count=0)

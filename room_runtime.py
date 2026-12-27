@@ -45,6 +45,7 @@ from analyzer import run_analyzer
 from config import RoomConfig
 from feishu_sink import FeishuSink, run_feishu_worker
 from file_lock import atomic_json
+from llm_client import application_control, customer_block_reason, _provider_fields
 from llm_service import DailyJsonlWriter, SharedState, run_llm_worker
 from sources import build_adapter
 from sources.base import offer_record
@@ -62,17 +63,10 @@ def _worker_thread(name, target, *args, **kwargs):
 
 def _process_created_at():
     """An OS process identity; missing identity is never evidence of a live worker."""
-    try:
-        if os.name == "nt":
-            from scripts.process_info import windows_identity
-            return windows_identity(os.getpid(), handle=-1)["created"]
-        with open("/proc/self/stat", encoding="ascii") as source:
-            ticks = int(source.read().rsplit(")", 1)[1].split()[19])
-        with open("/proc/stat", encoding="ascii") as source:
-            boot = next(int(line.split()[1]) for line in source if line.startswith("btime "))
-        return boot + ticks / os.sysconf("SC_CLK_TCK")
-    except Exception:
-        return None
+    from scripts.process_info import process_identity, windows_identity
+    pid = os.getpid()
+    identity = windows_identity(pid, handle=-1) if os.name == "nt" else process_identity(pid)
+    return identity["created"]
 
 
 class ColdEventLog:
@@ -117,49 +111,42 @@ class ColdEventLog:
     def __call__(self, event: Dict[str, Any]) -> None:
         name = event.get("event")
         ts = int(event.get("ts") or time.time())
-        rec: Dict[str, Any] = {
-            "ts": ts,
-            "event": name,
-            "room_tag": self._room_tag,
-            "room_id": self._room_id,
-            "count": event.get("count"),
-            "threshold": event.get("threshold"),
-        }
-        if name == "cold_start":
-            # 上一段没闭合就又来一段 → 先收掉它的定时器。否则回填（一天几千段）
-            # 会堆出几千个待触发的线程，而且旧 timer 醒来还会把新段当成自己那段。
-            self._cancel_timer()
-            with self._lock:
-                # 先暂存：要等 cold_end 算出时长才知道这段够不够长
-                self._pending = rec
-                self._pending_persisted = False
-            # ★ 达到最小持续时长就立刻落盘，不等 cold_end（见类文档 §修法 1）
-            if self._min_duration <= 0:
-                self._flush_pending()          # 阈值关掉 → 当场就是一段有效冷场
-            else:
-                self._arm_timer(self._min_duration)
-            return
-        if name == "cold_end":
-            self._cancel_timer()
-            with self._lock:
-                pending = self._pending
-                persisted = self._pending_persisted
-                self._pending = None
-                self._pending_persisted = False
-            if pending is None:
-                return          # 没有对应的 start（进程中途启动），丢弃
-            duration = ts - pending["ts"]
-            if duration < self._min_duration and not persisted:
-                return          # 未落盘的短段照旧过滤；已写 start 则必须闭合
-            rec["duration"] = max(0, duration)
-            # 提前落过盘的 start 不再写第二遍（否则复盘页冷场次数翻倍）
-            if not persisted:
-                self._write(pending)
-        self._write(rec)
+        rec = {"ts": ts, "event": name, "room_tag": self._room_tag, "room_id": self._room_id,
+               "count": event.get("count"), "threshold": event.get("threshold")}
+        with self._lock:
+            if name in ("cold_start", "cold_end"):
+                # 上一段没闭合就又来一段也先收掉计时器，避免回填时堆积线程。
+                self._cancel_timer()
+            if name == "cold_start":
+                self._pending, self._pending_persisted = rec, False
+                # 达到最小持续时长就立刻落盘，不等 cold_end。
+                if self._min_duration:
+                    self._arm_timer(self._min_duration)
+                else:
+                    self._flush_pending()
+                return
+            if name == "cold_end":
+                pending, persisted = self._pending, self._pending_persisted
+                self._pending, self._pending_persisted = None, False
+                if pending is None:
+                    return  # 进程中途启动，没有对应的 start。
+                duration = ts - pending["ts"]
+                if not persisted:
+                    if duration < self._min_duration:
+                        return
+                    self._write(pending)
+                # 已写 start 必须闭合，即使事件时间略短于墙钟阈值。
+                rec["duration"] = max(0, duration)
+            self._write(rec)
 
     # ------------------------------------------------------------ 提前落盘
     def _arm_timer(self, seconds: float) -> None:
-        t = threading.Timer(seconds, self._flush_pending)
+        def expire():
+            with self._lock:
+                if self._timer is t:  # cancel() may race a callback already waiting for the lock.
+                    self._flush_pending()
+
+        t = threading.Timer(seconds, expire)
         # daemon：绝不能让一个待触发的定时器把进程退出挂住（pythonw 形态尤其致命）
         t.daemon = True
         self._timer = t
@@ -178,13 +165,9 @@ class ColdEventLog:
             pending = self._pending
             if pending is None or self._pending_persisted:
                 return False
-            rec = dict(pending)
-            if mark_incomplete:
-                rec["incomplete"] = True
-            if not self._write(rec):
-                return False        # 落盘失败就当没写过，close 还有一次机会
-            self._pending_persisted = True
-            return True
+            rec = dict(pending, incomplete=True) if mark_incomplete else dict(pending)
+            self._pending_persisted = self._write(rec)  # 落盘失败时 close 还有一次机会。
+            return self._pending_persisted
 
     def _write(self, rec: Dict[str, Any]) -> bool:
         """落盘单条记录。
@@ -205,13 +188,11 @@ class ColdEventLog:
                 return False
 
     def close(self) -> None:
-        self._cancel_timer()
-        # ★ 未闭合的冷场补写一条，标 incomplete：有记录、能计数，
-        #   不会在复盘页伪装成「这段一直有人说话」（2026-11-01 审计 P0）
-        self._flush_pending(mark_incomplete=True)
         with self._lock:
-            self._pending = None
-            self._pending_persisted = False
+            self._cancel_timer()
+            # ★ 未闭合的冷场补写一条并标 incomplete，不伪装成一直有人说话（2026-11-01 审计 P0）。
+            self._flush_pending(mark_incomplete=True)
+            self._pending, self._pending_persisted = None, False
             # 关句柄也放进锁里：否则某个 Timer 线程刚拿到锁在写、这边已经把文件关了
             with suppress(Exception):
                 self._writer.close()
@@ -333,27 +314,14 @@ class RoomRuntime:
             if event.get("event") == "cold_start":
                 self._push_llm({"kind": "event", "event": event})
 
-        def _llm_on_snapshot(snapshot: dict) -> None:
-            self._push_llm({"kind": "snapshot", "snapshot": snapshot})
-
         self._event_fanout.append(_llm_on_event)
-        self._snapshot_fanout.append(_llm_on_snapshot)
+        self._snapshot_fanout.append(lambda snapshot: self._push_llm({"kind": "snapshot", "snapshot": snapshot}))
         self._snapshot_intervals.append(self._llm_cfg.portrait_interval_seconds)
 
     def _customer_stopping(self):
-        if not os.environ.get("DY_CUSTOMER_CONTEXT"):
-            return False
-        try:
-            from scripts.local_context import load_customer_context, customer_stop_requested
-            from pathlib import Path
-            context = load_customer_context()
-            source = getattr(getattr(self, "_llm_cfg", None), "_source_path", "")
-            if (not source or Path(source).resolve() != Path(context["config"]).resolve()
-                    or Path(self.cfg.output_dir).resolve() != Path(context["data"]).resolve()):
-                return True
-            return customer_stop_requested(context, allow_parent=True, strict=True)
-        except (OSError, ValueError, TypeError):
-            return True  # An unreadable application boundary cannot admit AI work.
+        # An unreadable application boundary cannot admit AI work.
+        source = getattr(getattr(self, "_llm_cfg", None), "_source_path", "")
+        return bool(customer_block_reason(source, self.cfg.output_dir))
 
     def _llm_control(self):
         if self._customer_stopping():
@@ -361,7 +329,6 @@ class RoomRuntime:
         if not self._llm_cfg._source_path:
             # Explicit in-memory integrations keep the old static contract.
             return {"allowed": self.llm_enabled, "reason": "legacy_memory_config", "epoch": None}
-        from llm_client import application_control
         return application_control(config_path=self._llm_cfg._source_path,
                                    data_dir=self.cfg.output_dir, tag=self.tag, automatic=True)
 
@@ -402,14 +369,12 @@ class RoomRuntime:
         record = {
             "pid": os.getpid(), "process_created_at": self._process_created_at,
             "observed_at": time.time(), "room_tag": self.tag,
-            "generation": self._llm_generation, "epoch": self._llm_epoch,
+            **self.llm_status(), "epoch": self._llm_epoch,
             "live_ready": live["ready"], "live_generation": live["generation"],
             "worker_live_generation": self._llm_live_generation,
             "thread_ident": thread.ident if thread else None,
             "thread_native_id": thread.native_id if thread else None,
-            "worker_alive": bool(thread and thread.is_alive()),
             "collector_alive": self.is_alive() and not self._collection_done,
-            "state": self._llm_state, "reason": self._llm_reason,
         }
         try:
             os.makedirs(self.cfg.output_dir, exist_ok=True)
@@ -431,50 +396,45 @@ class RoomRuntime:
         config_error = False
         try:
             fresh = load_llm_config(self._llm_cfg._source_path) if self._llm_cfg._source_path else self._llm_cfg
-            ready = any(all(str(row.get(key) or "").strip() for key in ("api_key", "base_url", "model"))
-                        for row in fresh.providers.values())
+            ready = any(_provider_fields(row) for row in fresh.providers.values())
         except Exception:
             fresh, ready, config_error = None, False, True
         with self._llm_lock:
             alive = bool(self._llm_thread and self._llm_thread.is_alive())
             collecting = self._started and not self._stopped and self.is_alive() and not self._collection_done
-            if alive:
-                if not collecting:
-                    self._stop_llm_locked("collection_stopped")
-                elif not control["allowed"]:
-                    self._stop_llm_locked(control["reason"])
-                elif not ready:
-                    self._stop_llm_locked("configuration_unavailable" if config_error else "no_credentials")
-                elif not live["ready"]:
-                    self._stop_llm_locked(live["reason"])
-                elif live["generation"] != self._llm_live_generation:
-                    self._stop_llm_locked("live_generation_changed")
-                elif control["epoch"] != self._llm_epoch:
-                    self._stop_llm_locked("control_epoch_changed")
-                self._publish_llm_locked()
-                return  # No second generation while the first still owns resources.
-            self._llm_thread = None
-            self._llm_queue = None
-            self._llm_stop_event = None
+            # A retiring generation owns its queue until it exits. Never start a replacement here.
+            if not alive:
+                self._llm_thread = self._llm_queue = self._llm_stop_event = None
             if not collecting:
-                if self._llm_state != "error":
-                    self._llm_state = "stopped" if self._stopped else "waiting_collector"
-                    self._llm_reason = "collection_stopped" if self._stopped else "collector_not_running"
-            elif config_error or control["reason"] == "control_unavailable":
-                self._llm_state, self._llm_reason = "error", "configuration_unavailable"
+                state = "stopped" if self._stopped else "waiting_collector"
+                reason = "collection_stopped" if alive or self._stopped else "collector_not_running"
+            elif not alive and (config_error or control["reason"] == "control_unavailable"):
+                state, reason = "error", "configuration_unavailable"
             elif not control["allowed"]:
-                if self._llm_state != "error":
-                    self._llm_state, self._llm_reason = "waiting_permission", control["reason"]
+                state, reason = "waiting_permission", control["reason"]
+            elif not ready:
+                state, reason = "no_key", "configuration_unavailable" if config_error else "no_credentials"
+            elif not live["ready"]:
+                state, reason = "waiting_live", live["reason"]
+            elif alive and live["generation"] != self._llm_live_generation:
+                state, reason = "stopping", "live_generation_changed"
+            elif alive and control["epoch"] != self._llm_epoch:
+                state, reason = "stopping", "control_epoch_changed"
+            else:
+                state = reason = None
+
+            if alive:
+                if reason:
+                    self._stop_llm_locked(reason)
+            elif state:
+                # A stop or pause must not mask a failed cleanup receipt.
+                if self._llm_state != "error" or state not in ("waiting_permission", "stopped", "waiting_collector"):
+                    self._llm_state, self._llm_reason = state, reason
+            elif time.monotonic() < self._llm_next_start_at:
+                self._llm_state, self._llm_reason = "error", "worker_retry_wait"
             else:
                 try:
-                    if not ready:
-                        self._llm_state, self._llm_reason = "no_key", "no_credentials"
-                    elif not live["ready"]:
-                        self._llm_state, self._llm_reason = "waiting_live", live["reason"]
-                    elif time.monotonic() < self._llm_next_start_at:
-                        self._llm_state, self._llm_reason = "error", "worker_retry_wait"
-                    else:
-                        self._start_llm_locked(fresh, load_products(fresh.products_file), control, live)
+                    self._start_llm_locked(fresh, load_products(fresh.products_file), control, live)
                 except Exception:
                     self._llm_state, self._llm_reason = "error", "configuration_unavailable"
                     self._llm_next_start_at = time.monotonic() + 5.0
@@ -528,10 +488,7 @@ class RoomRuntime:
         """为「竞品数据落盘」挂上飞书下游（对外房间）。"""
         self._feishu_queue = queue.Queue(maxsize=self._feishu_cfg.queue_maxsize)
 
-        def _push_feishu(snapshot: dict) -> None:
-            offer_record(self._feishu_queue, snapshot)
-
-        self._snapshot_fanout.append(_push_feishu)
+        self._snapshot_fanout.append(lambda snapshot: offer_record(self._feishu_queue, snapshot))
         self._snapshot_intervals.append(self._feishu_cfg.snapshot_interval_seconds)
 
         # ★ 在**主线程**构造 sink（而不是让 worker 线程内部懒构造）：
@@ -556,21 +513,17 @@ class RoomRuntime:
         与 v2 的差别（2026-10-26）：**冷场事件始终有下游**（规则层落盘），
         所以 on_event 不再可能为 None；快照仍然无下游时给 None（省一次序列化）。
         """
-        def dispatch(callbacks, value, warning):
-            for fn in callbacks:
-                try:
-                    fn(value)
-                except Exception as e:
-                    logger.warning(warning, self.tag, e)
+        def fanout(callbacks, warning):
+            def dispatch(value):
+                for fn in callbacks:
+                    try:
+                        fn(value)
+                    except Exception as e:
+                        logger.warning(warning, self.tag, e)
+            return dispatch if callbacks else None
 
-        def _on_event(event: dict) -> None:
-            dispatch(self._event_fanout, event, "[房间 %s] 冷场事件下游回调异常，已忽略: %s")
-
-        def _on_snapshot(snapshot: dict) -> None:
-            dispatch(self._snapshot_fanout, snapshot, "[房间 %s] 周期快照下游回调异常，已忽略: %s")
-
-        return (_on_event if self._event_fanout else None,
-                _on_snapshot if self._snapshot_fanout else None)
+        return (fanout(self._event_fanout, "[房间 %s] 冷场事件下游回调异常，已忽略: %s"),
+                fanout(self._snapshot_fanout, "[房间 %s] 周期快照下游回调异常，已忽略: %s"))
 
     def snapshot_interval(self) -> int:
         """规则层推送快照的间隔 = 所有约束的**最小值**（保证每个下游都够用）。
@@ -578,10 +531,8 @@ class RoomRuntime:
         房间级 `snapshot_interval_seconds` 只是再加一条约束；下游各自的节流
         （LLM 在途判定 / 飞书 min_interval）仍在各自线程里做。
         """
-        candidates = [i for i in self._snapshot_intervals if i and i > 0]
-        if self.room.snapshot_interval_seconds > 0:
-            candidates.append(self.room.snapshot_interval_seconds)
-        return min(candidates, default=DEFAULT_SNAPSHOT_INTERVAL)
+        intervals = (*self._snapshot_intervals, self.room.snapshot_interval_seconds)
+        return min((i for i in intervals if i and i > 0), default=DEFAULT_SNAPSHOT_INTERVAL)
 
     # ============================================================ 启动
     def start(self) -> None:

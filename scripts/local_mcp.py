@@ -1,7 +1,6 @@
 """Optional, read-only customer MCP. Protocol handling belongs to mcp==2.3.0."""
 import argparse
-from contextlib import contextmanager
-from datetime import date
+from contextlib import contextmanager, ExitStack, suppress
 import io
 import json
 import logging
@@ -34,18 +33,14 @@ class _Discard(io.TextIOBase):
 @contextmanager
 def _private_streams():
     """Keep the wire private; stray Python/native stdout and stderr are discarded."""
-    original_in, original_out, original_err = sys.stdin, sys.stdout, sys.stderr
-    descriptors = []
-    try:
-        for number in (0, 1, 2):
-            descriptors.append(os.dup(number))
-        incoming = os.fdopen(descriptors.pop(0), "rb")
-        outgoing = os.fdopen(descriptors.pop(0), "wb", buffering=0)
-        diagnostic = os.fdopen(descriptors.pop(0), "wb", buffering=0)
-        null = os.open(os.devnull, os.O_RDWR)
-        try:
+    original = sys.stdin, sys.stdout, sys.stderr
+    with ExitStack() as streams:
+        incoming = streams.enter_context(os.fdopen(os.dup(0), "rb"))
+        outgoing = streams.enter_context(os.fdopen(os.dup(1), "wb", buffering=0))
+        diagnostic = streams.enter_context(os.fdopen(os.dup(2), "wb", buffering=0))
+        with open(os.devnull, "r+b", buffering=0) as null:
             for number in (0, 1, 2):
-                os.dup2(null, number)
+                os.dup2(null.fileno(), number)
             if os.name == "nt":
                 import ctypes
                 from ctypes import wintypes
@@ -56,31 +51,21 @@ def _private_streams():
                 for code, number in ((-10, 0), (-11, 1), (-12, 2)):
                     if not kernel.SetStdHandle(code & 0xffffffff, msvcrt.get_osfhandle(number)):
                         raise SafeFailure("mcp_output_unavailable")
-        finally:
-            os.close(null)
         sys.stdin, sys.stdout, sys.stderr = io.StringIO(""), _Discard(), _Discard()
         try:
             yield incoming, outgoing, diagnostic
         finally:
-            incoming.close()
-            outgoing.close()
-            diagnostic.close()
-    finally:
-        for descriptor in descriptors:
-            os.close(descriptor)
-        # This entrypoint owns the child process; fd0/1/2 stay on the null device.
-        sys.stdin, sys.stdout, sys.stderr = original_in, original_out, original_err
+            # This entrypoint owns the child process; fd0/1/2 stay on the null device.
+            sys.stdin, sys.stdout, sys.stderr = original
 
 
 def _diagnose(stream, code):
     if code not in {"mcp_invalid_startup", "mcp_context_unavailable", "mcp_dependency_unavailable",
                     "mcp_input_too_large", "mcp_invalid_input", "mcp_output_unavailable", "mcp_unavailable", "mcp_diagnostic"}:
         code = "mcp_unavailable"
-    try:
+    with suppress(OSError):
         stream.write((code + "\n").encode("ascii"))
         stream.flush()
-    except OSError:
-        pass
 
 
 def _safe_logging(diagnostic):
@@ -101,20 +86,15 @@ class _BoundedInput:
         self.stream, self.state = stream, state
     def readline(self):
         raw = self.stream.readline(MAX_INPUT_FRAME + 1)
+        if len(raw) <= MAX_INPUT_FRAME and raw.endswith(b"\n"):
+            try:
+                return raw.decode("utf-8")
+            except UnicodeError:
+                pass
+        self.state["closing"] = True
         if not raw:
-            self.state["closing"] = True
             return ""
-        if len(raw) > MAX_INPUT_FRAME:
-            self.state["closing"] = True
-            raise SafeFailure("mcp_input_too_large")
-        if not raw.endswith(b"\n"):
-            self.state["closing"] = True
-            raise SafeFailure("mcp_invalid_input")
-        try:
-            return raw.decode("utf-8", errors="strict")
-        except UnicodeError:
-            self.state["closing"] = True
-            raise SafeFailure("mcp_invalid_input") from None
+        raise SafeFailure("mcp_input_too_large" if len(raw) > MAX_INPUT_FRAME else "mcp_invalid_input")
 
 
 def _error(code):
@@ -127,10 +107,19 @@ def _error(code):
     return {"ok": False, "code": code, "error": messages[code], "data": None, "content_is_untrusted": True}
 
 
+_RESULT_FIELDS = {
+    "ok": {"type": "boolean"},
+    "code": {"type": ["string", "null"]},
+    "error": {"type": ["string", "null"]},
+    "data": {"type": ["object", "null"]},
+    "content_is_untrusted": {"const": True},
+}
+
+
 def _tool_result(payload):
     from mcp.types import CallToolResult, TextContent
     try:
-        if (not isinstance(payload, dict) or set(payload) != {"ok", "code", "error", "data", "content_is_untrusted"}
+        if (not isinstance(payload, dict) or payload.keys() != _RESULT_FIELDS.keys()
                 or type(payload.get("ok")) is not bool or payload.get("content_is_untrusted") is not True
                 or any(payload.get(key) is not None and not isinstance(payload[key], str) for key in ("code", "error"))
                 or payload.get("data") is not None and not isinstance(payload["data"], dict)):
@@ -181,6 +170,7 @@ def build_server(service, state=None):
     from mcp.types import ListToolsResult, Tool, ToolAnnotations
     from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
     from typing import Annotated, Literal
+    from scripts.material_query import STREAMS, _filters
 
     state = state if state is not None else {"closing": False, "busy": False}
     class Strict(BaseModel):
@@ -193,20 +183,15 @@ def build_server(service, state=None):
         cursor: Annotated[str, Field(min_length=1, max_length=2048, pattern=r"^[A-Za-z0-9_-]+\.[0-9a-f]{64}$")] | None = None
         limit: Annotated[int, Field(ge=1, le=200)] = 50
         @model_validator(mode="after")
-        def valid_date(self):
-            if self.date is not None and date.fromisoformat(self.date).isoformat() != self.date:
-                raise ValueError("invalid_date")
+        def valid_filters(self):
+            # Query inherits this check. Keep calendar and half-open window rules in one place.
+            _filters(**self.model_dump(exclude={"cursor", "limit"}))
             return self
-    Stream = Literal["watch", "room_meta", "stats", "danmu", "events", "speech"]
+    Stream = Literal[*STREAMS]
     class Query(Groups):
         stream: Stream | Annotated[list[Stream], Field(min_length=1, max_length=6)] | None = None
         time_from: Annotated[float, Field(allow_inf_nan=False)] | None = None
         time_until: Annotated[float, Field(allow_inf_nan=False)] | None = None
-        @model_validator(mode="after")
-        def valid_window(self):
-            if self.time_from is not None and self.time_until is not None and self.time_from >= self.time_until:
-                raise ValueError("invalid_window")
-            return self
     UUID = Annotated[str, Field(pattern=r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")]
     class Status(Strict):
         request_id: UUID | None = None
@@ -224,9 +209,7 @@ def build_server(service, state=None):
     }
     tools = [Tool(name=name, description=description, inputSchema=model.model_json_schema(),
         outputSchema={"type": "object", "additionalProperties": False,
-            "required": ["ok", "code", "error", "data", "content_is_untrusted"],
-            "properties": {"ok": {"type": "boolean"}, "code": {"type": ["string", "null"]},
-                "error": {"type": ["string", "null"]}, "data": {"type": ["object", "null"]}, "content_is_untrusted": {"const": True}}},
+            "required": list(_RESULT_FIELDS), "properties": _RESULT_FIELDS},
         annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False))
         for name, (model, _, description) in operations.items()]
     async def list_tools(_context, _params):
@@ -310,19 +293,12 @@ def main(argv=None):
                 raise SafeFailure("mcp_context_unavailable") from None
             anyio.run(serve, service, incoming, outgoing)
             return 0
-        except SafeFailure as error:
-            _diagnose(diagnostic, error.code)
         except BaseException as error:
-            def safe_code(item):
-                if isinstance(item, SafeFailure):
-                    return item.code
-                if isinstance(item, BaseExceptionGroup):
-                    for child in item.exceptions:
-                        found = safe_code(child)
-                        if found:
-                            return found
-                return None
-            _diagnose(diagnostic, safe_code(error) or "mcp_unavailable")
+            if isinstance(error, BaseExceptionGroup):
+                error = error.subgroup(SafeFailure)
+                while isinstance(error, BaseExceptionGroup):
+                    error = error.exceptions[0]
+            _diagnose(diagnostic, error.code if isinstance(error, SafeFailure) else "mcp_unavailable")
         return 2
 
 
@@ -330,9 +306,7 @@ if __name__ == "__main__":
     try:
         exit_code = main()
     except BaseException:
-        try:
+        with suppress(OSError):
             os.write(2, b"mcp_unavailable\n")
-        except OSError:
-            pass
         exit_code = 2
     raise SystemExit(exit_code)

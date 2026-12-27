@@ -40,6 +40,7 @@ sys.path.insert(0, _ROOT)
 
 from analyzer import load_analyzer_config, run_analyzer  # noqa: E402
 from feishu_sink import FeishuSink, load_feishu_config  # noqa: E402
+from report_utils import iter_jsonl  # noqa: E402
 
 DEFAULT_DATA = "data/danmu_douyin_2026-09-17.jsonl"
 OUT = "data/_check_feishu"
@@ -70,18 +71,38 @@ def replay_snapshots(data_path, cfg, on_snapshot, *, name, maxsize, interval, ti
         name=name, daemon=True,
     )
     th.start()
-    count = 0
-    with open(data_path, encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
-            if line:
-                q.put(json.loads(line))
-                count += 1
-                if chunk and count % chunk == 0:
-                    time.sleep(pause)
+    # 自检必须暴露坏行，不能像正式报表一样容错跳过。
+    for count, record in enumerate(iter_jsonl(data_path, skip_errors=()), 1):
+        q.put(record)
+        if chunk and count % chunk == 0:
+            time.sleep(pause)
     q.put(None)
     th.join(timeout=timeout)
     return th
+
+
+def dry_run_sink(cfg, room_id, output_dir):
+    """回放入口只生成本地行，始终沿用规则层真实的截断上限。"""
+    settings = load_feishu_config("config.json")
+    settings.enabled = True
+    settings.backend = "dry_run"
+    settings.output_dir = output_dir
+    settings.min_interval_seconds = 0.0
+    return FeishuSink(settings, room_id=room_id, platform="douyin", active_top_cap=cfg.active_top_n)
+
+
+def replay_rows(path, cfg, sink, *, limit=None, write=False, **options):
+    rows = []
+
+    def on_snapshot(snap):
+        if limit is None or len(rows) < limit:
+            row = sink.row_from_snapshot(snap)
+            rows.append(row)
+            if write:
+                sink.send(row)
+
+    thread = replay_snapshots(path, cfg, on_snapshot, **options)
+    return rows, thread
 
 
 def main(data_path: str = DEFAULT_DATA, keep: bool = False) -> int:
@@ -99,28 +120,13 @@ def main(data_path: str = DEFAULT_DATA, keep: bool = False) -> int:
     analyzer_cfg = load_analyzer_config("config.json")
 
     # 刻意把控频与窗口间隔都设为 0，让每一条 record 都产一行，最大化样本数
-    fcfg = load_feishu_config("config.json")
-    fcfg.enabled = True
-    fcfg.backend = "dry_run"
-    fcfg.output_dir = OUT
-    fcfg.min_interval_seconds = 0.0
+    sink = dry_run_sink(analyzer_cfg, "e2e-room", OUT)
+    fcfg = sink.cfg
     print(f"飞书配置：enabled={fcfg.enabled} backend={fcfg.backend} "
           f"output_dir={fcfg.output_dir} min_interval={fcfg.min_interval_seconds}")
-
-    # 与 main.py 一致：把规则层的 active_top_n 作为截断上限透传给 sink
-    sink = FeishuSink(fcfg, room_id="e2e-room", platform="douyin",
-                      active_top_cap=analyzer_cfg.active_top_n)
-    print(f"规则层 active_top_n={analyzer_cfg.active_top_n}"
-          f"（> 透传给 sink 作为 active_top 的截断上限）")
-    rows: list = []
-
-    def on_snapshot(snap: dict) -> None:
-        row = sink.row_from_snapshot(snap)
-        rows.append(row)
-        sink.send(row)          # 走完 main.py 里 _push_feishu 之后的整条发送链路
-
-    th = replay_snapshots(data_path, analyzer_cfg, on_snapshot, name="e2e-analyzer",
-                          maxsize=2000, interval=0, timeout=60)
+    print(f"规则层 active_top_n={analyzer_cfg.active_top_n}（> 透传给 sink 作为 active_top 的截断上限）")
+    rows, th = replay_rows(data_path, analyzer_cfg, sink, name="e2e-analyzer", write=True,
+                           maxsize=2000, interval=0, timeout=60)
     assert not th.is_alive(), "analyzer 线程未在超时内退出"
 
     # ---- 校验 1：条数与字段 ----
@@ -131,24 +137,19 @@ def main(data_path: str = DEFAULT_DATA, keep: bool = False) -> int:
     print(f"[2] 字段集合与预期一致：{'OK' if not bad_keys else f'FAIL @ {bad_keys[:5]}'}")
     assert not bad_keys, f"字段集合不符，首例：{rows[bad_keys[0]]}"
 
-    bad_type = [
-        (i, k, type(r[k]).__name__)
-        for i, r in enumerate(rows) for k in INT_KEYS
-        if not isinstance(r[k], int)
-    ]
-    print(f"[3] {len(INT_KEYS)} 个整数字段类型正确：{'OK' if not bad_type else f'FAIL {bad_type[:5]}'}")
-    assert not bad_type
+    def verify(label, failures):
+        print(f"{label}：{'FAIL ' + str(failures[:5]) if failures else 'OK'}")
+        assert not failures
 
-    # ---- 校验 2：值域 ----
-    neg = [
+    verify(f"[3] {len(INT_KEYS)} 个整数字段类型正确", [
+        (i, k, type(r[k]).__name__) for i, r in enumerate(rows) for k in INT_KEYS if not isinstance(r[k], int)
+    ])
+    verify("[4] 非负字段无负值", [
         (i, k, r[k]) for i, r in enumerate(rows) for k in NONNEG_KEYS if r[k] < 0
-    ]
-    print(f"[4] 非负字段无负值：{'OK' if not neg else f'FAIL {neg[:5]}'}")
-    assert not neg
-
-    bad_cold = [i for i, r in enumerate(rows) if r["is_cold"] not in (0, 1)]
-    print(f"[5] is_cold ∈ {{0,1}}：{'OK' if not bad_cold else 'FAIL'}")
-    assert not bad_cold
+    ])
+    cold_ok = all(r["is_cold"] in (0, 1) for r in rows)
+    print(f"[5] is_cold ∈ {{0,1}}：{'OK' if cold_ok else 'FAIL'}")
+    assert cold_ok
 
     # ---- 校验 3：★ delta 的守恒性（最能证明口径改对了）
     #      首行 _cum + 后续各行 _delta 之和 == 末行 _cum（无重置时）

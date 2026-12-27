@@ -73,7 +73,9 @@ _BACKENDS_RESERVED: tuple = ()
 
 # ---- 飞书开放平台（自建应用）路径 ----
 _TOKEN_PATH = "/open-apis/auth/v3/tenant_access_token/internal"
-_RECORD_PATH = "/open-apis/bitable/v1/apps/{app_token}/tables/{table_id}/records"
+_TABLE_PATH = "/open-apis/bitable/v1/apps/{app_token}/tables/{table_id}"
+_RECORD_PATH = _TABLE_PATH + "/records"
+
 
 # ---- 飞书错误码（只列本模块需要区别对待的）----
 # 配额用尽：当月 API 调用量已超上限 → 重试无用，必须显式失败 + 告警
@@ -109,6 +111,26 @@ class FeishuApiError(RuntimeError):
         self.retryable = retryable
 
 
+def _check_api(status, body, *, fetching_token=False):
+    """开放平台须同时确认 HTTP 和业务码，只有可恢复的写入异常才参与外层退避。"""
+    code = body.get("code")
+    if status == 200 and code == 0:
+        return
+    detail = f"HTTP {status} code={code} msg={body.get('msg')!r}"
+    retryable = False
+    if fetching_token:
+        message = f"获取 tenant_access_token 失败：{detail}（检查 app_id / app_secret）"
+    elif status == 429 or code == _ERR_QUOTA_EXHAUSTED:
+        message = (f"飞书当月 API 调用量已用尽（{detail}）。"
+                   "基础免费版上限约 10,000 次/月，需等次月 1 号刷新或升级版本。"
+                   "★ 落盘会持续失败，建议先调大 feishu.min_interval_seconds 或关闭该层")
+    else:
+        message = f"新增记录失败：{detail}"
+        retryable = code in (_ERR_WRITE_CONFLICT, _ERR_TOO_MANY_REQUEST, _ERR_TIMEOUT) or status >= 500
+    raise FeishuApiError(message, code=code if isinstance(code, int) else None,
+                         http_status=status, retryable=retryable)
+
+
 # ================================================================ 按表串行锁
 # ★ 飞书 1254291 明确写着「同一个数据表(table) 不支持并发调用写接口」。
 #   多房间下每个房间一套 FeishuSink + 独立线程，若它们指向同一张表就会撞。
@@ -133,20 +155,13 @@ class FeishuSinkConfig:
     """飞书落盘配置（config.json 的 feishu 节）。默认关闭，开启前零影响。"""
 
     enabled: bool = False
-    # dry_run | webhook（app 预留未实现）
-    backend: str = "dry_run"
-    # 多维表格自动化 webhook 地址（backend=webhook 时必填）
-    webhook_url: str = ""
-    # webhook 流程若开了「凭证校验(Bearer token)」则填这里；未开留空
-    bearer_token: str = ""
-    # dry_run 落盘目录（与采集数据同目录，便于一起归档）
+    backend: str = "dry_run"  # dry_run | webhook | app
+    webhook_url: str = ""  # 多维表格自动化地址
+    bearer_token: str = ""  # webhook 开启凭证校验时填
     output_dir: str = "data"
-    # 单次 HTTP 超时（秒）
     timeout_seconds: float = 5.0
-    # 失败重试次数（不含首次）
-    max_retries: int = 2
-    # 重试退避基数（秒），第 n 次重试等待 backoff * n
-    retry_backoff_seconds: float = 1.5
+    max_retries: int = 2  # 不含首次
+    retry_backoff_seconds: float = 1.5  # 第 n 次重试等待 backoff * n
     # ★ 控频：两次实际发送之间的最小间隔（秒）。
     # 默认 300s（5 分钟一行），对应「基础版 200 次/月」这类额度很紧的套餐；
     # 走自建应用 API 或更高套餐时可调小。
@@ -154,9 +169,7 @@ class FeishuSinkConfig:
     # 仅当 LLM 层未启用时，规则层推送快照的间隔（秒）。
     # LLM 层启用时取两者较小值，保证两边都够用。
     snapshot_interval_seconds: int = 60
-    # 旁路队列容量：满即丢弃（保证不阻塞上游）
-    queue_maxsize: int = 200
-    # 聚合进指标行的条数
+    queue_maxsize: int = 200  # 满即丢弃，不阻塞上游
     top_words_n: int = 10
     active_top_n: int = 5
 
@@ -235,20 +248,18 @@ def load_feishu_config(path: str = DEFAULT_CONFIG_PATH) -> FeishuSinkConfig:
     raw: Dict[str, Any] = {}
     if os.path.exists(path):
         try:
-            with open(path, "r", encoding="utf-8") as f:
-                data = json.load(f) or {}
-            section = data.get("feishu")
+            with open(path, encoding="utf-8") as f:
+                section = (json.load(f) or {}).get("feishu")
             if isinstance(section, dict):
-                raw = dict(section)
+                raw = section
             elif section is not None:
                 logger.warning("config 的 feishu 节不是对象，已忽略（用默认值）")
         except (OSError, ValueError) as e:
             logger.warning("读取 feishu 配置失败，用默认值: %s", e)
 
-    for field_name in _APP_FIELDS:
-        env_val = os.environ.get("FEISHU_" + field_name.upper())
-        if env_val:
-            raw[field_name] = env_val
+    for name in _APP_FIELDS:
+        if value := os.environ.get("FEISHU_" + name.upper()):
+            raw[name] = value
 
     # table_id_map 必须是 str→str；脏数据只告警不炸（多写键不报错是本节的风格）
     mapping = raw.pop("table_id_map", None)
@@ -307,12 +318,9 @@ def build_row(
     dist = snapshot.get("type_distribution") or {}
     win = snapshot.get("window") or {}
     cold = snapshot.get("cold_window") or {}
-    cold_events = snapshot.get("cold_events") or []
-    top_words = snapshot.get("top_words") or []
     active_top = snapshot.get("active_top") or []
-
     ts = int(snapshot.get("ts") or 0)
-    cold_times = [int(e.get("ts", 0)) for e in cold_events if isinstance(e, dict)]
+    cold_times = [int(e.get("ts", 0)) for e in snapshot.get("cold_events") or [] if isinstance(e, dict)]
     latest_cold_ts = max(cold_times, default=0)
     new_cold_events = sum(t > int(prev_cold_watermark) for t in cold_times)
 
@@ -363,16 +371,23 @@ def build_row(
         "active_users_visible": n_active,
         "active_top_cap": cap,
         "active_users_capped": 1 if (cap > 0 and n_active >= cap) else 0,
-        "active_top": " | ".join(
-            str(u.get("uname") or "") for u in active_top[:active_top_n]
-        ),
-        # —— 高频词（文本化，避免多维表格多值字段类型限制）
-        "top_words": " | ".join(
-            f"{w.get('word')}({w.get('count')})"
-            for w in top_words[:top_words_n]
-            if isinstance(w, dict)
-        ),
+        "active_top": " | ".join(str(u.get("uname") or "") for u in active_top[:active_top_n]),
+        # 高频词文本化，避免多维表格多值字段类型限制
+        "top_words": " | ".join(f"{w.get('word')}({w.get('count')})"
+                                for w in (snapshot.get("top_words") or [])[:top_words_n] if isinstance(w, dict)),
     }
+
+
+def field_type_code(value):
+    """建表和自检共用类型码。布尔值要在整数之前识别。"""
+    if isinstance(value, bool):
+        return 7
+    return 2 if isinstance(value, (int, float)) else 1
+
+
+def table_url(cfg, table_id, suffix="records"):
+    path = _TABLE_PATH.format(app_token=cfg.app_token, table_id=table_id)
+    return f"{cfg.api_base.rstrip('/')}{path}/{suffix}"
 
 
 # ================================================================ 发送
@@ -471,20 +486,11 @@ class TenantTokenProvider:
         headers = {"Content-Type": _JSON_CONTENT_TYPE}
         payload = {"app_id": self.app_id, "app_secret": self.app_secret}
         status, body = self._transport(url, headers, payload, self.timeout)
-        code = body.get("code")
-        if status != 200 or code != 0:
-            # 凭证错误是配置问题，重试无用 → retryable=False
-            raise FeishuApiError(
-                f"获取 tenant_access_token 失败：HTTP {status} code={code} "
-                f"msg={body.get('msg')!r}（检查 app_id / app_secret）",
-                code=code if isinstance(code, int) else None,
-                http_status=status,
-                retryable=False,
-            )
+        _check_api(status, body, fetching_token=True)
         token = str(body.get("tenant_access_token") or "")
         if not token:
             raise FeishuApiError("获取 tenant_access_token 成功但响应里没有 token",
-                                 code=code, http_status=status, retryable=False)
+                                 code=body.get("code"), http_status=status, retryable=False)
         # expire 是「多少秒后过期」（通常 7200）
         expire_in = body.get("expire")
         try:
@@ -607,9 +613,7 @@ class FeishuSink:
             self.table_id = resolve_table_id(self.cfg, self.room_tag)
             self._tokens = TenantTokenProvider.from_config(self.cfg, self._api_transport)
         # 统计（收盘时可读）
-        self.sent = 0
-        self.failed = 0
-        self.skipped = 0
+        self.sent = self.failed = self.skipped = 0
 
     # ---------- 聚合入口 ----------
     def row_from_snapshot(self, snapshot: Dict[str, Any]) -> Dict[str, Any]:
@@ -619,15 +623,10 @@ class FeishuSink:
         `*_delta` 是「相对上一行」的增量。
         """
         row = build_row(
-            snapshot,
-            room_id=self.room_id,
-            platform=self.platform,
-            top_words_n=self.cfg.top_words_n,
-            active_top_n=self.cfg.active_top_n,
-            prev_cold_watermark=self._cold_watermark,
-            prev_cum=self._prev_cum,
-            prev_ts=self._prev_ts,
-            active_top_cap=self.active_top_cap,
+            snapshot, room_id=self.room_id, platform=self.platform,
+            top_words_n=self.cfg.top_words_n, active_top_n=self.cfg.active_top_n,
+            prev_cold_watermark=self._cold_watermark, prev_cum=self._prev_cum,
+            prev_ts=self._prev_ts, active_top_cap=self.active_top_cap,
         )
         self._cold_watermark = max(self._cold_watermark, row["latest_cold_ts"])
         self._prev_cum = {k: row[f"{k}_cum"] for k in _CUM_KEYS}
@@ -681,25 +680,20 @@ class FeishuSink:
 
     def _deliver(self, row: Dict[str, Any],
                  client_token: Optional[str] = None) -> None:
-        backend = str(self.cfg.backend).strip()
+        cfg = self.cfg
+        backend = str(cfg.backend).strip()
         if backend == "dry_run":
             self._write_dry_run(row)
-            return
-        if backend == "webhook":
-            headers = {"Content-Type": _JSON_CONTENT_TYPE}
-            token = str(self.cfg.bearer_token).strip()
-            if token:
-                headers["Authorization"] = f"Bearer {token}"
-            status = self._transport(
-                self.cfg.webhook_url, headers, {"row": row}, self.cfg.timeout_seconds
-            )
-            if not (200 <= int(status) < 300):
-                raise RuntimeError(f"webhook 返回非 2xx：HTTP {status}")
-            return
-        if backend == "app":
+        elif backend == "app":
             self._deliver_app(row, client_token=client_token)
-            return
-        raise RuntimeError(f"未实现的 backend：{self.cfg.backend!r}")
+        elif backend == "webhook":
+            token = str(cfg.bearer_token).strip()
+            headers = _auth_headers(token) if token else {"Content-Type": _JSON_CONTENT_TYPE}
+            status = self._transport(cfg.webhook_url, headers, {"row": row}, cfg.timeout_seconds)
+            if not 200 <= int(status) < 300:
+                raise RuntimeError(f"webhook 返回非 2xx：HTTP {status}")
+        else:
+            raise RuntimeError(f"未实现的 backend：{cfg.backend!r}")
 
     # ---------- app 后端：自建应用直写多维表格 ----------
     def _deliver_app(self, row: Dict[str, Any],
@@ -714,37 +708,20 @@ class FeishuSink:
         """
         if self._tokens is None:  # pragma: no cover - 构造期已保证
             raise FeishuApiError("app 后端未初始化令牌提供者", retryable=False)
-        url = f"{self.cfg.api_base.rstrip('/')}{_RECORD_PATH.format(app_token=self.cfg.app_token, table_id=self.table_id)}"
+        url = table_url(self.cfg, self.table_id)
         payload = build_record_payload(row, client_token=client_token)
 
+        def write():
+            return self._api_transport(url, _auth_headers(self._tokens.get()), payload, self.cfg.timeout_seconds)
+
         with table_lock(self.cfg.app_token, self.table_id):
-            for token_attempt in range(2):   # 最多因令牌失效重取一次
-                token = self._tokens.get()
-                status, body = self._api_transport(
-                    url, _auth_headers(token), payload, self.cfg.timeout_seconds
-                )
-                code = body.get("code")
-                if status == 200 and code == 0:
-                    return
-                msg = body.get("msg")
-                if code in _ERR_TOKEN_INVALID and token_attempt == 0:
-                    logger.warning("飞书令牌失效（code=%s），作废缓存后重试一次", code)
-                    self._tokens.invalidate()
-                    continue
-                # 配额用尽：重试无意义 → 标记不可重试
-                if code == _ERR_QUOTA_EXHAUSTED or status == 429:
-                    message = (
-                        f"飞书当月 API 调用量已用尽（HTTP {status} code={code} msg={msg!r}）。"
-                        f"基础免费版上限约 10,000 次/月，需等次月 1 号刷新或升级版本。"
-                        f"★ 落盘会持续失败，建议先调大 feishu.min_interval_seconds 或关闭该层"
-                    )
-                    retryable = False
-                else:
-                    message = f"新增记录失败：HTTP {status} code={code} msg={msg!r}"
-                    retryable = code in (_ERR_WRITE_CONFLICT, _ERR_TOO_MANY_REQUEST, _ERR_TIMEOUT) or status >= 500
-                raise FeishuApiError(message, code=code if isinstance(code, int) else None,
-                                     http_status=status, retryable=retryable)
-        raise FeishuApiError("新增记录失败：令牌连续失效", retryable=False)
+            status, body = write()
+            code = body.get("code")
+            if code in _ERR_TOKEN_INVALID:
+                logger.warning("飞书令牌失效（code=%s），作废缓存后重试一次", code)
+                self._tokens.invalidate()
+                status, body = write()  # 原载荷、原幂等键，最多因令牌失效重取一次
+            _check_api(status, body)
 
     def _write_dry_run(self, row: Dict[str, Any]) -> None:
         today = time.strftime("%Y-%m-%d", time.localtime())

@@ -1,18 +1,6 @@
 # -*- coding: utf-8 -*-
-"""黑窗探针：抓「到底是哪个 node 进程弹了控制台窗口」。
-
-背景
-----
-老大反复看到 `...\\node.exe` 的黑框闪一下又关。已修 stream_recorder 的 capture_stream
-（漏了 CREATE_NO_WINDOW），但还偶发。当前所有 node 进程 MainWindowHandle 都是 0，
-说明窗口是瞬时的 —— 必须蹲守抓现场。
-
-做法
-----
-每 2 秒枚举一次 node.exe：谁有可见窗口，就把 PID / 父进程 / 完整命令行 / 窗口标题
-写进日志。抓到的行直接指出是哪个脚本起的。
-
-    python scripts/find_black_window.py --minutes 30
+"""Windows 控制台闪现诊断。按可见窗口而非单一 node 进程定位，兼顾 conhost。
+示例 python scripts/find_black_window.py --minutes 30
 """
 from __future__ import annotations
 
@@ -30,45 +18,31 @@ OUT = ROOT / "data" / "_cap" / "blackwin.log"
 u32 = ctypes.windll.user32
 
 
-def windows_of(pid: int):
-    out = []
+def _visible_windows(target, capacity):
+    result = []
 
     @ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
-    def cb(h, _):
-        p = ctypes.c_ulong()
-        u32.GetWindowThreadProcessId(h, ctypes.byref(p))
-        if p.value == pid and u32.IsWindowVisible(h):
-            buf = ctypes.create_unicode_buffer(260)
-            u32.GetWindowTextW(h, buf, 260)
-            out.append(buf.value)
+    def collect(handle, _):
+        if not u32.IsWindowVisible(handle):
+            return True
+        pid = ctypes.c_ulong()
+        u32.GetWindowThreadProcessId(handle, ctypes.byref(pid))
+        if target is None or target == pid.value:
+            title = ctypes.create_unicode_buffer(capacity)
+            u32.GetWindowTextW(handle, title, capacity)
+            result.append((int(handle), pid.value, title.value))
         return True
 
-    u32.EnumWindows(cb, 0)
-    return out
+    u32.EnumWindows(collect, 0)
+    return result
+
+
+def windows_of(pid: int):
+    return [] if pid is None else [title for _, _, title in _visible_windows(pid, 260)]
 
 
 def all_visible_windows():
-    """枚举**所有**可见顶层窗口：返回 (hwnd, pid, title)。
-
-    为什么不只查 node 进程：控制台窗口的归属有时挂在 conhost 上，
-    按 node 的 PID 查会漏（2026-10-20 实测：25 分钟一次都没抓到，但人确实看见了）。
-    -> 改成先扫全部窗口，再按标题里是否含 node.exe / cmd.exe 来筛。
-    """
-    out = []
-
-    @ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
-    def cb(h, _):
-        if not u32.IsWindowVisible(h):
-            return True
-        pid = ctypes.c_ulong()
-        u32.GetWindowThreadProcessId(h, ctypes.byref(pid))
-        buf = ctypes.create_unicode_buffer(300)
-        u32.GetWindowTextW(h, buf, 300)
-        out.append((int(h), pid.value, buf.value))
-        return True
-
-    u32.EnumWindows(cb, 0)
-    return out
+    return _visible_windows(None, 300)
 
 
 def node_pids():

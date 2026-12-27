@@ -75,11 +75,15 @@ def signature(info):
 
 
 def unique_pairs(pairs):
-    result = {}
-    for key, value in pairs:
-        require(key not in result, 'duplicate_json_key')
-        result[key] = value
+    result = dict(pairs)
+    require(len(result) == len(pairs), 'duplicate_json_key')
     return result
+
+
+def claim(names, name, error):
+    folded = name.casefold()
+    require(folded not in names, error)
+    names.add(folded)
 
 
 def load_lock(path):
@@ -101,8 +105,7 @@ def load_lock(path):
         require(isinstance(key, str) and re.fullmatch(r'[a-z][a-z0-9_]{0,63}', key), 'invalid_input_id')
         exact(item, ('cache_path', 'url', 'bytes', 'sha256'))
         relative(item['cache_path'])
-        require(item['cache_path'].casefold() not in cache_paths, 'duplicate_cache_path')
-        cache_paths.add(item['cache_path'].casefold())
+        claim(cache_paths, item['cache_path'], 'duplicate_cache_path')
         require(integer(item['bytes'], 1, 512 * BLOCK), 'invalid_input_size')
         require(isinstance(item['sha256'], str) and re.fullmatch(r'[0-9a-f]{64}', item['sha256']), 'invalid_input_digest')
         # Provenance only: no URL is ever requested by this program.
@@ -139,8 +142,7 @@ def load_lock(path):
     for item in lock['notices']:
         exact(item, ('source', 'target', 'bytes', 'sha256'))
         relative(item['target'])
-        require(item['target'].casefold() not in targets, 'duplicate_notice_target')
-        targets.add(item['target'].casefold())
+        claim(targets, item['target'], 'duplicate_notice_target')
         require(integer(item['bytes'], 1, 16 * BLOCK) and isinstance(item['sha256'], str) and
                 re.fullmatch(r'[0-9a-f]{64}', item['sha256']), 'invalid_notice_identity')
         source = item['source']
@@ -191,6 +193,10 @@ class CachedInput:
         return raw
 
 
+def encoded(value):
+    return (json.dumps(value, ensure_ascii=False, sort_keys=True, indent=2) + '\n').encode('utf-8')
+
+
 def prepare(lock_path, cache_dir, output):
     lock, lock_digest = load_lock(Path(lock_path))
     cache = directory_chain(Path(cache_dir))
@@ -217,17 +223,13 @@ def prepare(lock_path, cache_dir, output):
             directories.add(current.relative_to(output).as_posix())
         return current
 
-    def target(name):
-        parts = relative(name).parts
-        parent = make_directory('/'.join(parts[:-1])) if len(parts) > 1 else output
-        no_link(parent, directory=True)
-        return parent / parts[-1]
-
     def write_stream(name, source, size, expected=None):
         require(name.casefold() not in manifest, 'duplicate_output_path')
-        dest = target(name)
-        count = 0
-        digest = hashlib.sha256()
+        path = relative(name)
+        parent = make_directory(path.parent.as_posix()) if len(path.parts) > 1 else output
+        no_link(parent, directory=True)
+        dest = parent / path.name
+        digest, count = hashlib.sha256(), 0
         with dest.open('xb') as out:
             while block := source.read(BLOCK):
                 count += len(block)
@@ -250,19 +252,13 @@ def prepare(lock_path, cache_dir, output):
         with zipfile.ZipFile(io.BytesIO(raw)) as archive:
             entries = archive.infolist()
             require(len(entries) <= spec['max_entries'], 'archive_entry_cap')
-            total = 0
-            planned = []
-            planned_directories = set()
-            member_names = set()
-            file_targets = set()
-            directory_targets = set()
+            total, planned, planned_directories = 0, [], set()
+            member_names, file_targets, directory_targets = set(), set(), set()
             for entry in entries:
                 raw_name = entry.filename[:-1] if entry.is_dir() else entry.filename
                 parts = relative(raw_name).parts
                 require(parts[0] == spec['zip_prefix'], 'unexpected_zip_prefix')
-                member = raw_name.casefold()
-                require(member not in member_names, 'duplicate_archive_member')
-                member_names.add(member)
+                claim(member_names, raw_name, 'duplicate_archive_member')
                 mode = entry.external_attr >> 16
                 require(stat.S_IFMT(mode) in (0, stat.S_IFREG, stat.S_IFDIR) and
                         not (entry.flag_bits & 1), 'special_or_encrypted_archive_member')
@@ -281,12 +277,12 @@ def prepare(lock_path, cache_dir, output):
                     tail = tail[1:]
                 name = '/'.join((kind, *tail))
                 folded = name.casefold()
-                for parent in PurePosixPath(folded).parents:
-                    require(parent.as_posix() not in file_targets, 'file_directory_conflict')
-                    directory_targets.add(parent.as_posix())
+                parents = {parent.as_posix() for parent in PurePosixPath(folded).parents}
                 if entry.is_dir():
-                    require(folded not in file_targets, 'file_directory_conflict')
-                    directory_targets.add(folded)
+                    parents.add(folded)
+                require(parents.isdisjoint(file_targets), 'file_directory_conflict')
+                directory_targets.update(parents)
+                if entry.is_dir():
                     planned_directories.add(name)
                     continue
                 require(folded not in file_targets and folded not in directory_targets, 'output_alias_conflict')
@@ -329,14 +325,14 @@ def prepare(lock_path, cache_dir, output):
         for cached in inputs.values():
             cached.stable()
         origin = {'schema': 1, 'kind': 'offline_asset_origins', 'lock_sha256': lock_digest,
-                  'inputs': lock['inputs'], 'layouts': {'node': lock['node'], 'ffmpeg': lock['ffmpeg'],
-                  'model': lock['model']}, 'notices': lock['notices']}
-        write_bytes('origin.json', (json.dumps(origin, ensure_ascii=False, sort_keys=True, indent=2) + '\n').encode('utf-8'))
+                  'inputs': lock['inputs'], 'layouts': {key: lock[key] for key in ('node', 'ffmpeg', 'model')},
+                  'notices': lock['notices']}
+        write_bytes('origin.json', encoded(origin))
         result = {'schema': 1, 'kind': 'prepared_runtime_assets', 'lock_sha256': lock_digest,
                   'directories': sorted(directories),
                   'files': sorted(manifest.values(), key=lambda item: item['path'])}
         # The manifest excludes itself to avoid a circular digest. It is written last.
-        raw = (json.dumps(result, ensure_ascii=False, sort_keys=True, indent=2) + '\n').encode('utf-8')
+        raw = encoded(result)
         with (output / 'manifest.json').open('xb') as handle:
             handle.write(raw)
         return {'files': len(result['files']), 'directories': len(result['directories']),

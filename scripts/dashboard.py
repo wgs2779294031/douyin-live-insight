@@ -19,13 +19,14 @@ import argparse
 from contextlib import suppress
 import json
 import os
+from pathlib import Path
 import re
 import socket
 import sys
 import threading
 import time
 import webbrowser
-from collections import Counter
+from collections import Counter, deque
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
@@ -69,17 +70,24 @@ _cache = {}
 _cache_lock = threading.Lock()
 
 
+def file_signature(path):
+    """实时看板和复盘缓存都要求文件大小和纳秒修改时间同时命中。"""
+    try:
+        info = os.stat(path)
+        return info.st_mtime_ns, info.st_size
+    except OSError:
+        return None
+
+
 def read_jsonl(path):
     """共享读模式读取 JSONL。
 
     容错：文件不存在/打不开 -> None；空行跳过；单行解析失败（含采集进程
     正在写入的末尾半行）-> 跳过该行。绝不锁文件、绝不写文件。
     """
-    try:
-        st = os.stat(path)
-    except OSError:
+    sig = file_signature(path)
+    if sig is None:
         return None
-    sig = (st.st_mtime_ns, st.st_size)
     cached = _cache.get(path)
     if cached is not None and cached[:2] == sig:
         return cached[2]
@@ -88,7 +96,7 @@ def read_jsonl(path):
     except OSError:
         return cached[2] if cached is not None else None
     with _cache_lock:
-        _cache[path] = (sig[0], sig[1], rows)
+        _cache[path] = (*sig, rows)
     return rows
 
 
@@ -115,15 +123,15 @@ def merge_capabilities(platforms):
     - 无数据平台/能力查询不可用/未知 platform → 返回 {}，前端按原口径显示
       数字（缺省即支持，绝不打挂看板）。
     """
-    active = [p for p, c in (platforms or {}).items() if c]
-    if not active or get_capabilities_by_platform is None:
+    if get_capabilities_by_platform is None:
         return {}
     merged = {}
-    for plat in active:
+    for plat, count in (platforms or {}).items():
+        if not count:
+            continue
         try:
             caps = get_capabilities_by_platform(plat)
-        except ValueError:
-            # 未知 platform（如历史/外来文件）：不参与降级判定
+        except ValueError:  # 未知 platform（如历史/外来文件）：不参与降级判定
             continue
         for event_type, supported in caps.items():
             merged[event_type] = merged.get(event_type, False) or bool(supported)
@@ -137,15 +145,25 @@ def public_danmu(rows):
             for r in rows]
 
 
+def danmu_summary(rows, limit, *, platforms=None, permin=None):
+    """实时页按平台聚合，复盘页额外保留互动消息与每分钟计数。"""
+    counts = dict(Counter(row.get("type") or "" for row in rows))
+    latest = public_danmu(rows[-limit:])
+    if permin is None:
+        return {"total": len(rows), "counts": counts, "platforms": dict(platforms), "latest": latest}
+    interactive = (r for r in rows if r.get("type") in ("danmaku", "gift"))
+    return {"total": len(rows), "danmaku_count": counts.get("danmaku", 0), "counts": counts,
+            "permin": permin(rows), "latest": latest,
+            "latest_interactive": public_danmu(deque(interactive, maxlen=limit))}
+
+
 def build_danmu(data_dir, date):
     """合并抖音/B站弹幕文件（如有），按 ts 升序；输出时不带 user_id。
 
     v2.6：同时按文件名/记录字段统计各平台条数（platforms），供 hero 区显示
     平台标识；total/counts 数字口径不变。
     """
-    merged = []
-    metas = []
-    platforms = Counter()
+    merged, metas, platforms = [], [], Counter()
     for tpl, plat in DANMU_FILES:
         path = os.path.join(data_dir, tpl.format(date=date))
         metas.append(file_meta(path))
@@ -153,15 +171,10 @@ def build_danmu(data_dir, date):
         merged.extend(rows)
         platforms.update(r.get("platform") or plat for r in rows)
     merged.sort(key=lambda r: _num(r.get("ts")))
-    return {
-        "total": len(merged),
-        "counts": dict(Counter(r.get("type") or "" for r in merged)),
-        "platforms": dict(platforms),
-        "latest": public_danmu(merged[-50:]),
-    }, metas
+    return danmu_summary(merged, 50, platforms=platforms), metas
 
 
-def portrait_history(rows, limit):
+def portrait_history(rows, limit, *, normalize_empty=False):
     if not rows:
         return {"latest": None, "series": []}
 
@@ -173,6 +186,8 @@ def portrait_history(rows, limit):
 
     last = rows[-1]
     latest = {"ts": last.get("ts"), "room_id": last.get("room_id", ""), "portrait": last.get("portrait", {})}
+    if normalize_empty and not latest["portrait"]:
+        latest["portrait"] = {}
     return {"latest": latest, "series": [point(row) for row in rows[-limit:]]}
 
 
@@ -244,10 +259,28 @@ def build_state(data_dir, date):
     }
 
 
+class BoardHTTPHandler(BaseHTTPRequestHandler):
+    """两个看板统一按 UTF-8 实际字节数发包，保留各自的响应头次序。"""
+    disconnects = (BrokenPipeError, ConnectionResetError)
+
+    def _send_body(self, code, body, headers, extra_headers=None):
+        if isinstance(body, str):
+            body = body.encode("utf-8")
+        self.send_response(code)
+        for name, value in headers.items():
+            self.send_header(name, value)
+        self.send_header("Content-Length", str(len(body)))
+        for name, value in extra_headers or ():
+            self.send_header(name, value)
+        self.end_headers()
+        with suppress(*self.disconnects):
+            self.wfile.write(body)
+
+
 def make_handler(data_dir, fixed_date):
     """生成绑定数据目录/日期的请求处理器。"""
 
-    class DashboardHandler(BaseHTTPRequestHandler):
+    class DashboardHandler(BoardHTTPHandler):
         server_version = "DashBoard/2.5"
 
         def log_message(self, fmt, *args):
@@ -259,15 +292,7 @@ def make_handler(data_dir, fixed_date):
             if isinstance(body, dict):
                 body = json.dumps(body, ensure_ascii=False)
                 content_type = "application/json"
-            if isinstance(body, str):
-                body = body.encode("utf-8")
-            self.send_response(code)
-            self.send_header("Content-Type", content_type + "; charset=utf-8")
-            self.send_header("Cache-Control", "no-store")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            with suppress(BrokenPipeError, ConnectionResetError):
-                self.wfile.write(body)
+            self._send_body(code, body, {"Content-Type": content_type + "; charset=utf-8", "Cache-Control": "no-store"})
 
         def do_GET(self):
             parsed = urlparse(self.path)
@@ -349,10 +374,8 @@ def main():
 
     # 页面为纯静态文件，仅替换一个日期占位符（空串=实时模式按当天读取）
     try:
-        with open(os.path.join(ASSETS_DIR, "index.html"), "rb") as f:
-            index_tpl = f.read()
-        httpd.index_page = index_tpl.replace(
-            b"__DASHBOARD_DATE__", fixed_date.encode("ascii"))
+        index_tpl = (Path(ASSETS_DIR) / "index.html").read_bytes()
+        httpd.index_page = index_tpl.replace(b"__DASHBOARD_DATE__", fixed_date.encode("ascii"))
     except OSError as e:
         httpd.server_close()
         raise SystemExit("无法读取 dashboard_assets/index.html：%s" % e)
@@ -370,15 +393,13 @@ def main():
     if not args.no_browser:
         threading.Timer(0.8, lambda: webbrowser.open(url)).start()
 
-    try:
-        httpd.serve_forever(poll_interval=0.5)
-    except KeyboardInterrupt:
-        print("\n收到 Ctrl+C，正在退出…")
-    finally:
+    with httpd:
         try:
-            httpd.shutdown()
+            httpd.serve_forever(poll_interval=0.5)
+        except KeyboardInterrupt:
+            print("\n收到 Ctrl+C，正在退出…")
         finally:
-            httpd.server_close()
+            httpd.shutdown()
     print("已退出，端口已释放。")
 
 

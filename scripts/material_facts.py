@@ -1,6 +1,6 @@
 """Explicit local material build; never query, repair, transcribe or clean DATA."""
 from collections import OrderedDict
-from contextlib import ExitStack, redirect_stdout
+from contextlib import ExitStack, closing, redirect_stdout, suppress
 from datetime import date, datetime, time, timedelta
 import io
 import json
@@ -8,7 +8,7 @@ import os
 from pathlib import Path
 import re
 
-from scripts import audio_segments as audio
+from scripts import audio_cleanup, audio_segments as audio
 from scripts.audio_segments import DAY_FOLDER as _DAY
 from scripts import material_common as common
 from scripts import transcript_results as results
@@ -28,7 +28,7 @@ _SUCCESS = {"current_speech", "current_no_speech", "cleaned_speech", "cleaned_no
 
 
 def _safe_reason(value, fallback="evidence_unconfirmed"):
-    return value if isinstance(value, str) and re.fullmatch(r"[a-z][a-z0-9_]{0,63}", value) else fallback
+    return common.safe_token(value, fallback)
 
 
 def _day(stamp):
@@ -66,6 +66,14 @@ class _Inputs:
         self.records += amount
         _require(self.records <= MAX_INPUT_RECORDS, "discovery_capacity")
 
+    def observe(self, before, current, raw=True):
+        if current == before:
+            return
+        # Only growth of the same single-link raw file is recoverable.
+        _require(raw and current["size"] > before["size"] and current["nlink"] == 1
+                 and all(current[key] == before[key] for key in ("dev", "ino")), "source_changed_during_build")
+        self.appended = True
+
     def finish(self):
         for path, (before, raw, sound) in self.files.items():
             if sound:
@@ -74,13 +82,29 @@ class _Inputs:
                 current = common.identity(path)
             except (ValueError, OSError) as error:
                 raise common.MaterialError("source_changed_during_build") from error
-            if current == before:
+            self.observe(before, current, raw)
+
+    def segment_names(self, folder):
+        """Count all recognized evidence, even when the audio was already removed."""
+        names = set()
+        for path in _entries(folder, self):
+            if audio.SEGMENT_FILE.fullmatch(path.name):
+                self.add(path, sound=True)
+                names.add(path.name)
+        for dirname in (".segments", ".results", ".cleanup"):
+            directory = folder / dirname
+            if not directory.exists() and not audio._linked(directory):
                 continue
-            if (raw and current["dev"] == before["dev"] and current["ino"] == before["ino"]
-                    and current["nlink"] == 1 and current["size"] > before["size"]):
-                self.appended = True
-                continue
-            raise common.MaterialError("source_changed_during_build")
+            common.local_path(directory)
+            for path in _entries(directory, self):
+                if match := _SEGMENT.fullmatch(path.name):
+                    self.add(path)
+                    names.add(match[1] + ".flv")
+        for name in (".speech-projection.json", ".speech-projection.pending.json", ".transcribed.json", ".transcribed.json.rebuild.pending"):
+            path = folder / name
+            if path.exists():
+                self.add(path)
+        return sorted(names, key=lambda item: int(item[4:-4]))
 
 
 def _entries(path, inputs):
@@ -101,12 +125,7 @@ def _raw_rows(path, is_json, inputs):
         inputs.charge(before["size"])
     inputs.raw_reads.add(path)
     with path.open("rb") as stream:
-        current = common.identity(stream.fileno())
-        if current != before:
-            if (current["dev"] != before["dev"] or current["ino"] != before["ino"]
-                    or current["size"] <= before["size"]):
-                raise common.MaterialError("source_changed_during_build")
-            inputs.appended = True
+        inputs.observe(before, common.identity(stream.fileno()))
         remaining = before["size"]
         read = stream.read if is_json else stream.readline
         while remaining:
@@ -134,80 +153,85 @@ def _output_identity(stream, path, expected=None):
     return current
 
 
+def _append_existing(path):
+    # Python's ordinary append mode sets O_CREAT. A vanished leaf must stay absent.
+    return open(path, "ab", opener=lambda name, flags: os.open(name, flags & ~os.O_CREAT))
+
+
 class _Canonical:
     def __init__(self, root):
-        self.root, self.handles, self.sizes, self.counts, self.identities = root, OrderedDict(), {}, {}, {}
+        self.root, self.handles = root, OrderedDict()
+        self.sizes, self.counts, self.identities = {}, {}, {}
 
     def ensure(self, group):
         name = "canonical/" + group["id"] + ".jsonl"
         if name not in self.sizes:
-            with (self.root / name).open("xb") as stream:
-                created = _output_identity(stream, self.root / name)
-                stream.flush()
-                os.fsync(stream.fileno())
-                _output_identity(stream, self.root / name, created)
+            path = self.root / name
+            with path.open("xb") as stream:
+                self.identities[name] = self._sync(stream, path)
             self.sizes[name], self.counts[name] = 0, 0
-            self.identities[name] = created
         return name
 
     @staticmethod
-    def _finish(stream, path=None, expected=None):
-        failure = None
+    def _sync(stream, path, expected=None):
+        before = _output_identity(stream, path, expected) if path is not None else None
+        stream.flush()
+        os.fsync(stream.fileno())
+        if path is not None:
+            _output_identity(stream, path, before)
+        return before
+
+    def _close_one(self):
+        name, stream = self.handles.popitem(last=False)
+        path = self.root / name if name in self.counts else None
         try:
-            if path is not None:
-                _output_identity(stream, path, expected)
-            stream.flush()
-            os.fsync(stream.fileno())
-            if path is not None:
-                _output_identity(stream, path, expected)
-        except (OSError, ValueError) as error:
-            failure = error
-        finally:
-            try:
+            self._sync(stream, path, self.identities.get(name))
+        except BaseException:
+            # Keep the original flush failure even when close retries the flush.
+            with suppress(OSError, ValueError):
                 stream.close()
-            except (OSError, ValueError) as error:
-                if failure is None:
-                    failure = error
-        if failure is not None:
-            raise failure
+            raise
+        stream.close()
 
     def emit(self, group, row):
-        name = self.ensure(group)
-        raw = common.encode(row)
-        if len(raw) > common.MAX_LINE_BYTES or self.sizes[name] + len(raw) > common.MAX_FILE_BYTES:
-            raise common.MaterialError("material_capacity")
+        self.write(self.ensure(group), common.encode(row))
+
+    def write(self, name, raw, *, directories=None):
+        """Reopen an existing canonical file or lazily create a pinned share."""
+        size = self.sizes.get(name, 0) + len(raw)
+        _require(len(raw) <= common.MAX_LINE_BYTES and size <= common.MAX_FILE_BYTES, "material_capacity")
+        path = self.root / name
         if name not in self.handles:
             if len(self.handles) >= 16:
-                _name, old = self.handles.popitem(last=False)
-                self._finish(old, self.root / _name if _name in self.identities else None, self.identities.get(_name))
-            path = self.root / name
-            common.local_path(path)
-            descriptor = os.open(path, os.O_WRONLY | os.O_APPEND | getattr(os, "O_BINARY", 0))
-            try:
-                current = _output_identity(descriptor, path, self.identities[name])
-                _require(current["size"] == self.sizes[name], "material_changed")
-                self.handles[name] = os.fdopen(descriptor, "ab")
-                descriptor = None
-            finally:
-                if descriptor is not None:
-                    os.close(descriptor)
+                self._close_one()
+            if directories is not None:
+                path.parent.mkdir(exist_ok=True)
+                directories.enter_context(common.guard_directory(path.parent))
+                self.handles[name] = path.open("xb")
+                self.counts[name] = 0  # Keep the path check on close even if the next check fails.
+                self.identities[name] = _output_identity(self.handles[name], path)
+            else:
+                stream = _append_existing(common.local_path(path))
+                try:
+                    current = _output_identity(stream, path, self.identities[name])
+                    _require(current["size"] == self.sizes[name], "material_changed")
+                except BaseException:
+                    stream.close()
+                    raise
+                self.handles[name] = stream
         self.handles.move_to_end(name)
-        _output_identity(self.handles[name], self.root / name, self.identities[name])
+        _output_identity(self.handles[name], path, self.identities[name])
         self.handles[name].write(raw)
-        self.sizes[name] += len(raw)
+        self.sizes[name] = size
         self.counts[name] += 1
 
     def close(self):
         failure = None
-        try:
-            for name, stream in self.handles.items():
-                try:
-                    self._finish(stream, self.root / name if name in self.identities else None, self.identities.get(name))
-                except (OSError, ValueError) as error:
-                    if failure is None:
-                        failure = error
-        finally:
-            self.handles.clear()
+        while self.handles:
+            try:
+                self._close_one()
+            except (OSError, ValueError) as error:
+                failure = failure or error
         if failure is not None:
             raise failure
 
@@ -218,34 +242,28 @@ def _add_ref(target, data, path):
     return ref
 
 
+def _window(day):
+    start = datetime.combine(day, time.min, export_records.BEIJING)
+    return start, start + timedelta(days=1)
+
+
 def _shared_projection(data, root, target, inputs, directories):
     """Original six-stream bytes, through the builder's bounded source reader."""
     tag, platform, day = target["tag"], target["platform"], date.fromisoformat(target["date"])
     if (not re.fullmatch(r"[\w\u3400-\u9fff .()（）·-]{1,95}", tag)
             or tag != tag.strip(" .") or platform not in {"douyin", "bilibili"}):
         return {"status": "unsupported_tag"}
-    beginning = datetime.combine(day, time.min, export_records.BEIJING)
-    finish = beginning + timedelta(days=1)
+    beginning, finish = _window(day)
     lower, upper = beginning.timestamp(), finish.timestamp()
     counts = dict.fromkeys(export_records.NUMERIC, 0)
-    present = dict.fromkeys(export_records.NUMERIC, False)
-    output, length, created = None, 0, None
+    present = dict.fromkeys(counts, False)
+    output = _Canonical(root)
     relative = f"exports/数据/{day}/{platform}_{tag}.jsonl"
 
     def emit(value):
-        nonlocal output, length, created
         # Keep legacy field insertion order/encoding; common.encode sorts keys.
-        raw = (json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":")) + "\n").encode("utf-8")
-        _require(len(raw) <= common.MAX_LINE_BYTES and length + len(raw) <= common.MAX_FILE_BYTES, "material_capacity")
-        if output is None:
-            directory = (root / relative).parent
-            directory.mkdir(exist_ok=True)
-            directories.enter_context(common.guard_directory(directory))
-            output = (root / relative).open("xb")
-            created = _output_identity(output, root / relative)
-        _output_identity(output, root / relative, created)
-        output.write(raw)
-        length += len(raw)
+        raw = json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+        output.write(relative, (raw + "\n").encode("utf-8"), directories=directories)
 
     try:
         for kind, path in export_records.sources(data, tag, platform, day):
@@ -264,24 +282,46 @@ def _shared_projection(data, root, target, inputs, directories):
                 emit(export_records.project(kind, row, stamp, tag, platform))
                 counts[kind] += 1
                 present[kind] = True
-        if output is None:
+        if not any(counts.values()):
             return {"status": "empty"}
         emit({"stream": "export_info", "schema": 1, "platform": platform, "tag": tag,
               "from": beginning.isoformat(), "until_exclusive": finish.isoformat(),
               "counts": counts, "source_present": present, "window_is_session": False})
-        return {"status": "available", "relative": relative, "records": sum(counts.values()), "identity": created}
+        return {"status": "available", "relative": relative, "records": sum(counts.values()), "identity": output.identities[relative]}
     except common.MaterialError:
         raise
     except (ValueError, OverflowError) as error:
         raise common.MaterialError("shared_projection_failed") from error
     finally:
-        if output is not None:
-            _Canonical._finish(output, root / relative, created)
+        output.close()
 
-def _verify_result(status, expected):
-    identity = status.get("source_id"), status.get("generation"), status.get("result_sha256")
-    if not status.get("current_result") or not status.get("history_usable") or identity != expected:
-        raise common.MaterialError("source_changed_during_build")
+
+def _evidence(data, folder, name):
+    """Compare two independent reads. Never publish rows from another generation."""
+    segment = data, folder, name
+    status, result, digest = results._read_transcript(*segment)
+    if status["history_usable"]:
+        current = results.validate_success(*segment)
+        _require(current["history_usable"] and all(current[k] == status[k] for k in
+                 ("source_id", "generation", "result_sha256")), "source_changed_during_build")
+        return current, result, digest, result["source"], True
+
+    closed = result["source"] if result is not None else None
+    if closed is None:
+        with suppress(ValueError, OSError):
+            closed = audio.verify_closed(*segment, require_source=False)
+    # A failed attempt with no result is distinct from never accepted.
+    missing = status.get("reason") == "result_missing"
+    if missing or result is not None and not status.get("current_result"):
+        try:
+            intent = results._attempt(*segment)
+            if missing and intent is not None:
+                status = dict(status, reason="attempt_" + intent["state"])
+            elif not missing and intent is None:
+                status = dict(status, reason="attempt_missing")
+        except (ValueError, OSError) as error:
+            status = dict(status, reason=_safe_reason(getattr(error, "reason", None)), material_intent_bad=True)
+    return status, result, digest, closed, False
 
 
 def _segment_state(status, result):
@@ -296,23 +336,154 @@ def _segment_state(status, result):
         return "failed" if reason == "attempt_failed" else "bad_intent"
     if status.get("current_result") and not status.get("projection_ready"):
         return "projection_pending"
-    if reason == "result_missing":
-        return "incomplete"
-    if reason == "legacy_conflict":
-        return "legacy_unknown"
-    return "blocked"
+    return {"result_missing": "incomplete", "legacy_conflict": "legacy_unknown"}.get(reason, "blocked")
 
 
 def _view_file(root, target, view, relative, expected, records):
     item = common.describe_file(root, relative)
     if any(item["identity"][key] != expected[key] for key in ("dev", "ino")):
         raise common.MaterialError("material_changed")
-    item.update(records=records, view=view, tag=target["tag"], date=target["date"],
-                platform=target["platform"], group_id=target["id"],
-                format=common.VIEW_FORMATS[view],
+    item.update(records=records, view=view, **{key: target[key] for key in common.GROUP_KEYS},
+                group_id=target["id"], format=common.VIEW_FORMATS[view],
                 source=dict(target["source"], time_basis=common.TIME_BASIS[view]),
                 redaction=dict(common.REDACTION[view]))
     return item
+
+
+def _discover(inputs, group, unplaced, check_scope):
+    """Collect observed dates first so grouping never depends on the current roster."""
+    data, days = inputs.data, []
+    for entry in _entries(data, inputs):
+        check_scope()
+        if match := _DAY.fullmatch(entry.name):
+            validate_role_tag(match[1])
+            date.fromisoformat(match[2])
+            audio.safe_folder(data, entry)
+            days.append((entry, match[1]))
+            continue
+        if match := _DATED.fullmatch(entry.name):
+            kind, platform, tag, day = match.groups()
+            date.fromisoformat(day)
+        elif match := _SPEECH.fullmatch(entry.name):
+            kind, platform, tag = "speech", "douyin", match[1]
+            date.fromisoformat(match[2])
+        elif entry.name.startswith("watch_") and entry.name.endswith(".jsonl"):
+            kind, platform, tag = "watch", "douyin", entry.name[6:-6]
+        elif match := re.fullmatch(r"room_meta_(douyin|bilibili)_(.+)\.json", entry.name):
+            kind, platform, tag = "room_meta", match[1], match[2]
+        else:
+            continue
+        validate_role_tag(tag)
+        seen = set()
+        for row in _raw_rows(entry, kind == "room_meta", inputs):
+            _require(row.get("tag", tag) == tag and row.get("platform", platform) == platform, "source_identity_mismatch")
+            day = _day(row.get("fetched_at" if kind == "room_meta" else "ts"))
+            if day not in seen:
+                seen.add(day)
+                target = group(platform, tag, day)
+                _add_ref(target, data, entry)
+                if kind == "speech":
+                    target["completeness"]["legacy_speech_unverified"] = True
+        if not seen:
+            unplaced.append({"source_ref": entry.name, "tag": tag, "reason": "no_committed_timestamped_rows"})
+    return days
+
+
+def _write_segment(inputs, canonical, group, unplaced, source, tag):
+    data, folder, name = inputs.data, source.parent, source.name
+    result_path = folder / ".results" / (source.stem + ".json")
+    closed_path = folder / ".segments" / (source.stem + ".json")
+    if result_path.exists() and (info := inputs.add(source, sound=True)) is not None:
+        inputs.charge(2 * info["size"])
+    status, result, digest, closed, eligible = _evidence(data, folder, name)
+    reason = _safe_reason(status.get("reason"))
+    if closed is None:
+        unplaced.append({"source_ref": folder.name + "/" + name, "tag": tag, "reason": reason})
+        return
+
+    # Split midnight segments by each row's timestamp. Keep its original index.
+    by_day = {}
+    for index, row in enumerate(result["rows"] if eligible else ()):
+        inputs.record()
+        target = group("douyin", tag, _day(row["ts"]))
+        by_day.setdefault(target["date"], (target, []))[1].append((index, row))
+    if not by_day:
+        target = group("douyin", tag, _day(closed["start_ts"]))
+        by_day[target["date"]] = (target, [])
+    present = None
+    with suppress(OSError):
+        present = audio_cleanup._present(source)
+    audio_state = "missing_unconfirmed" if present is False else "unconfirmed"
+    if status["audio_cleaned"] or status["reusable"]:
+        audio_state = "cleaned" if status["audio_cleaned"] else "present"
+    identity = {"source_id": closed["source_id"], "generation": status["generation"], "result_sha256": digest}
+    for target, rows in by_day.values():
+        closed_ref = _add_ref(target, data, closed_path)
+        result_ref = _add_ref(target, data, result_path) if result is not None else None
+        fact = {"segment": name, "result_ref": result_ref, "closed_ref": closed_ref, **identity,
+            "state": _segment_state(status, result), "reason": reason,
+            "outcome": result["outcome"] if result is not None else None,
+            "rows": len(result["rows"]) if result is not None else None, "canonical_records": len(rows),
+            **{key: status.get(key) is True for key in ("current_result", "projection_ready", "history_usable")},
+            "audio_state": audio_state, "cleanup_state": status.get("cleanup_state", "unconfirmed"), "source_present": present}
+        target["completeness"]["segments"].append(fact)
+        if eligible:
+            canonical.ensure(target)
+            target["views"]["canonical"]["available"] = True
+        for index, row in rows:
+            source_ref = {"result_ref": result_ref, **identity, "json_pointer": "/rows/" + str(index),
+                "off": row["off"], "audio_state": audio_state, "cleanup_state": status.get("cleanup_state"),
+                "verified_at": target["source"]["verified_at"], "original_line": None,
+                "time_basis": common.TIME_BASIS["canonical"]}
+            canonical.emit(target, dict(row, stream="speech", platform="douyin", source=source_ref,
+                                        view="canonical", redaction=dict(common.REDACTION["canonical"])))
+
+
+def _group_files(inputs, canonical, target, directories):
+    root, files = canonical.root, []
+    view = target["views"]["canonical"]
+    if view["available"]:
+        relative = "canonical/" + target["id"] + ".jsonl"
+        count = canonical.counts[relative]
+        files.append(_view_file(root, target, "canonical", relative, canonical.identities[relative], count))
+        view.update(records=count, status="available" if count else "no_speech")
+    shared = target["views"]["shared"]
+    info = _shared_projection(inputs.data, root, target, inputs, directories)
+    shared["status"] = info["status"]
+    if info["status"] == "available":
+        files.append(_view_file(root, target, "shared", info["relative"], info["identity"], info["records"]))
+        shared.update(available=True, records=info["records"])
+    summary = target["completeness"]
+    counts, facts = summary["counts"], summary["segments"]
+    counts.update(canonical_records=view["records"], segment_associations=len(facts), shared_records=shared["records"])
+    for fact in facts:
+        key = "current_success" if fact["state"] in _SUCCESS else fact["state"]
+        if key in counts:
+            counts[key] += 1
+        counts["no_speech"] += fact["outcome"] == "no_speech" and fact["history_usable"]
+        counts["audio_cleaned"] += fact["audio_state"] == "cleaned"
+    partial = counts["current_success"] != len(facts)
+    summary["state"] = "partial" if partial else "current_at_build" if facts else "unknown"
+    # Both view descriptors already reference this list. Deduplicate once, in place.
+    refs = target["source"]["data_refs"]
+    refs[:] = sorted(set(refs))
+    for item in files:
+        item["completeness"] = dict(summary, segments=[])
+    return files
+
+
+def _catalog(root, count):
+    if not count:
+        return None
+    path = root / "catalog.jsonl"
+    with redirect_stdout(io.StringIO()):
+        build_index.build(root / "exports", path)
+    identity = common.identity(path)
+    with _append_existing(path) as stream:
+        _Canonical._sync(stream, path, identity)
+    catalog = common.describe_file(root, "catalog.jsonl")
+    _require(catalog["identity"] == identity, "material_changed")
+    return dict(catalog, records=count)
 
 
 def build_materials(data, version_root, *, material_version, generated_at, expected_scope=None):
@@ -327,7 +498,7 @@ def build_materials(data, version_root, *, material_version, generated_at, expec
     _require(root.is_dir(), "material_path_unconfirmed")
     directories = ExitStack()
     groups, inputs, canonical = {}, _Inputs(data), _Canonical(root)
-    unplaced, audio_days, segment_total = [], [], 0
+    unplaced, segment_total = [], 0
 
     def check_scope():
         _require(audio.data_scope(data) == scope, "data_scope_changed")
@@ -337,9 +508,9 @@ def build_materials(data, version_root, *, material_version, generated_at, expec
         if key not in groups:
             validate_role_tag(tag)
             _require(len(groups) < MAX_GROUPS, "discovery_capacity")
-            midnight = datetime.combine(date.fromisoformat(day), time.min, export_records.BEIJING)
+            midnight, until = _window(date.fromisoformat(day))
             groups[key] = {"id": common.group_id(*key), "platform": platform, "tag": tag, "date": day,
-                "from": midnight.isoformat(), "until_exclusive": (midnight + timedelta(days=1)).isoformat(),
+                "from": midnight.isoformat(), "until_exclusive": until.isoformat(),
                 "window_is_session": False,
                 "source": {"version": material_version, "generated_at": generated_at, "verified_at": generated_at,
                     "data_refs": [], "time_basis": "view_dependent_unverified", "tag_is_speaker": False,
@@ -353,230 +524,40 @@ def build_materials(data, version_root, *, material_version, generated_at, expec
                           for view, status in (("canonical", "unavailable"), ("shared", "empty"))}}
         return groups[key]
 
-    try:
-        directories.enter_context(common.guard_directory(data))
-        directories.enter_context(common.guard_directory(root))
-        for directory in (root / "canonical", root / "exports", root / "exports/数据"):
-            directory.mkdir(exist_ok=True)
-            directories.enter_context(common.guard_directory(directory))
-        # Only recognized direct children: no roster, browser/model recursion or NAS.
-        for entry in _entries(data, inputs):
-            check_scope()
-            match = _DAY.fullmatch(entry.name)
-            if match:
-                validate_role_tag(match[1])
-                date.fromisoformat(match[2])
-                audio.safe_folder(data, entry)
-                audio_days.append((entry, match[1]))
-                continue
-            kind = platform = tag = None
-            is_json = False
-            match = _DATED.fullmatch(entry.name)
-            if match:
-                kind, platform, tag = match[1], match[2], match[3]
-                date.fromisoformat(match[4])
-            elif match := _SPEECH.fullmatch(entry.name):
-                kind, platform, tag = "speech", "douyin", match[1]
-                date.fromisoformat(match[2])
-            elif entry.name.startswith("watch_") and entry.name.endswith(".jsonl"):
-                kind, platform, tag = "watch", "douyin", entry.name[6:-6]
-            elif match := re.fullmatch(r"room_meta_(douyin|bilibili)_(.+)\.json", entry.name):
-                kind, platform, tag, is_json = "room_meta", match[1], match[2], True
-            if kind is None:
-                continue
-            validate_role_tag(tag)
-            seen_days = set()
-            for row in _raw_rows(entry, is_json, inputs):
-                if row.get("tag", tag) != tag or row.get("platform", platform) != platform:
-                    raise common.MaterialError("source_identity_mismatch")
-                day = _day(row.get("fetched_at" if is_json else "ts"))
-                if day in seen_days:
-                    continue
-                seen_days.add(day)
-                target = group(platform, tag, day)
-                _add_ref(target, data, entry)
-                if kind == "speech":
-                    target["completeness"]["legacy_speech_unverified"] = True
-            if not seen_days:
-                unplaced.append({"source_ref": entry.relative_to(data).as_posix(), "tag": tag,
-                                 "reason": "no_committed_timestamped_rows"})
-
-        for folder, tag in audio_days:
-            with common.guard_directory(folder):
-                names = set()
-                for path in _entries(folder, inputs):
-                    if audio.SEGMENT_FILE.fullmatch(path.name):
-                        inputs.add(path, sound=True)
-                        names.add(path.name)
-                for dirname in (".segments", ".results", ".cleanup"):
-                    directory = folder / dirname
-                    if not directory.exists() and not directory.is_symlink() and not getattr(directory, "is_junction", lambda: False)():
-                        continue
-                    common.local_path(directory)
-                    for path in _entries(directory, inputs):
-                        if match := _SEGMENT.fullmatch(path.name):
-                            inputs.add(path)
-                            names.add(match[1] + ".flv")
-                for name in (".speech-projection.json", ".speech-projection.pending.json", ".transcribed.json", ".transcribed.json.rebuild.pending"):
-                    path = folder / name
-                    if path.exists():
-                        inputs.add(path)
-                for name in sorted(names, key=lambda item: int(item[4:-4])):
-                    check_scope()
-                    segment_total += 1
-                    result, digest, closed = None, None, None
-                    source = folder / name
-                    result_path = folder / ".results" / (source.stem + ".json")
-                    closed_path = folder / ".segments" / (source.stem + ".json")
-                    if result_path.exists():
-                        info = inputs.add(source, sound=True)
-                        if info is not None:
-                            inputs.charge(2 * info["size"])
-                    status = results.validate_success(data, folder, name)
-                    try:
-                        result, digest = results._load_result(data, folder, name)
-                        closed = result["source"]
-                    except (ValueError, OSError):
-                        try:
-                            closed = audio.verify_closed(data, folder, name, require_source=False)
-                        except (ValueError, OSError):
-                            pass
-                    # A failed attempt with no result is distinct from never accepted.
-                    missing = status.get("reason") == "result_missing"
-                    if missing or result is not None and not status.get("current_result"):
-                        try:
-                            intent = results._attempt(data, folder, name)
-                            if missing and intent is not None:
-                                status = dict(status, reason="attempt_" + intent["state"])
-                            elif not missing and intent is None:
-                                status = dict(status, reason="attempt_missing")
-                        except (ValueError, OSError) as error:
-                            status = dict(status, reason=_safe_reason(getattr(error, "reason", None)), material_intent_bad=True)
-                    eligible = bool(status.get("current_result") and status.get("history_usable"))
-                    if eligible:
-                        _require(result is not None, "source_changed_during_build")
-                        expected = (closed["source_id"], result["generation"], digest)
-                        _verify_result(status, expected)
-                        status = results.validate_success(data, folder, name)
-                        _verify_result(status, expected)
-                    if closed is None:
-                        unplaced.append({"source_ref": folder.name + "/" + name, "tag": tag,
-                                         "reason": _safe_reason(status.get("reason"))})
-                        continue
-                    row_groups = {}
-                    if eligible and result["rows"]:
-                        for index, row in enumerate(result["rows"]):
-                            inputs.record()
-                            target = group("douyin", tag, _day(row["ts"]))
-                            row_groups.setdefault(target["id"], (target, []))[1].append((index, row))
-                    else:
-                        target = group("douyin", tag, _day(closed["start_ts"]))
-                        row_groups[target["id"]] = (target, [])
-                    current_state = _segment_state(status, result)
-                    for target, rows in row_groups.values():
-                        closed_ref = _add_ref(target, data, closed_path)
-                        result_ref = _add_ref(target, data, result_path) if result is not None else None
-                        try:
-                            source.lstat()
-                            present = True
-                        except FileNotFoundError:
-                            present = False
-                        except OSError:
-                            present = None
-                        audio_state = "cleaned" if status.get("audio_cleaned") else "present" if status.get("reusable") else "missing_unconfirmed" if present is False else "unconfirmed"
-                        fact = {"segment": name, "result_ref": result_ref,
-                            "closed_ref": closed_ref,
-                            "source_id": closed["source_id"], "generation": result["generation"] if result is not None else None,
-                            "result_sha256": digest, "state": current_state, "reason": _safe_reason(status.get("reason")),
-                            "outcome": result["outcome"] if result is not None else None,
-                            "rows": len(result["rows"]) if result is not None else None, "canonical_records": len(rows),
-                            "current_result": status.get("current_result") is True, "projection_ready": status.get("projection_ready") is True,
-                            "history_usable": status.get("history_usable") is True, "audio_state": audio_state,
-                            "cleanup_state": status.get("cleanup_state", "unconfirmed"), "source_present": present}
-                        target["completeness"]["segments"].append(fact)
-                        if eligible:
-                            canonical.ensure(target)
-                            target["views"]["canonical"]["available"] = True
-                        for index, row in rows:
-                            source_ref = {"result_ref": result_ref, "source_id": closed["source_id"],
-                                "generation": result["generation"], "result_sha256": digest, "json_pointer": "/rows/" + str(index),
-                                "off": row["off"], "audio_state": audio_state, "cleanup_state": status.get("cleanup_state"),
-                                "verified_at": generated_at, "original_line": None,
-                                "time_basis": common.TIME_BASIS["canonical"]}
-                            canonical.emit(target, dict(row, stream="speech", platform="douyin", source=source_ref,
-                                                        view="canonical", redaction=dict(common.REDACTION["canonical"])))
-        canonical.close()
-        files = []
-        ordered = sorted(groups.values(), key=lambda item: (item["date"], item["platform"], item["tag"]))
-        for target in ordered:
-            check_scope()
-            first_file = len(files)
-            view = target["views"]["canonical"]
-            if view["available"]:
-                relative = "canonical/" + target["id"] + ".jsonl"
-                count = canonical.counts[relative]
-                files.append(_view_file(root, target, "canonical", relative, canonical.identities[relative], count))
-                view.update(records=count, status="available" if count else "no_speech")
-            shared = target["views"]["shared"]
-            info = _shared_projection(data, root, target, inputs, directories)
-            shared["status"] = info["status"]
-            if info["status"] == "available":
-                files.append(_view_file(root, target, "shared", info["relative"], info["identity"], info["records"]))
-                shared.update(available=True, records=info["records"])
-            counts = target["completeness"]["counts"]
-            facts = target["completeness"]["segments"]
-            counts.update(canonical_records=view["records"], segment_associations=len(facts), shared_records=shared["records"])
-            for fact in facts:
-                if fact["state"] in _SUCCESS:
-                    counts["current_success"] += 1
-                elif fact["state"] in counts:
-                    counts[fact["state"]] += 1
-                counts["no_speech"] += fact["outcome"] == "no_speech" and fact["history_usable"]
-                counts["audio_cleaned"] += fact["audio_state"] == "cleaned"
-            partial = counts["current_success"] != len(facts)
-            target["completeness"]["state"] = "partial" if partial else "current_at_build" if facts else "unknown"
-            # Both view descriptors already reference this list. Deduplicate once, in place.
-            refs = target["source"]["data_refs"]
-            refs[:] = sorted(set(refs))
-            for item in files[first_file:]:
-                item["completeness"] = dict(target["completeness"], segments=[])
-        catalog = None
-        if any(item["view"] == "shared" for item in files):
-            with redirect_stdout(io.StringIO()):
-                build_index.build(root / "exports", root / "catalog.jsonl")
-            catalog_path = root / "catalog.jsonl"
-            catalog_identity = common.identity(catalog_path)
-            descriptor = os.open(catalog_path, os.O_WRONLY | os.O_APPEND | getattr(os, "O_BINARY", 0))
-            try:
-                _output_identity(descriptor, catalog_path, catalog_identity)
-                os.fsync(descriptor)
-                _output_identity(descriptor, catalog_path, catalog_identity)
-            finally:
-                os.close(descriptor)
-            catalog = common.describe_file(root, "catalog.jsonl")
-            _require(catalog["identity"] == catalog_identity, "material_changed")
-            catalog["records"] = sum(item["view"] == "shared" for item in files)
-        inputs.finish()
-        check_scope()
-        if inputs.appended:
-            for target in groups.values():
-                target["completeness"]["state"] = "partial"
-            for item in files:
-                item["completeness"]["state"] = "partial"
-        return {"groups": ordered,
-            "files": sorted(files, key=lambda item: (item["view"], item["date"], item["platform"], item["tag"], item["path"])),
-            "catalog": catalog,
-            "discovery": {"files_checked": len(inputs.files), "directory_entries_checked": inputs.entries, "segments_found": segment_total,
-                "records_examined": inputs.records, "budgeted_input_bytes": inputs.bytes, "inputs_nonatomic": True,
-                "append_observed": inputs.appended, "unplaced_segments": unplaced,
-                "limits": {"files": MAX_INPUT_FILES, "entries": MAX_DISCOVERY_ENTRIES, "bytes": MAX_INPUT_BYTES, "records": MAX_INPUT_RECORDS, "groups": MAX_GROUPS},
-                "no_records_does_not_mean_offline": True}}
-    except common.MaterialError:
-        raise
-    except (OSError, ValueError, TypeError, KeyError) as error:
-        raise common.MaterialError("material_build_failed") from error
-    finally:
+    with directories, closing(canonical):
         try:
+            directories.enter_context(common.guard_directory(data))
+            directories.enter_context(common.guard_directory(root))
+            for directory in (root / "canonical", root / "exports", root / "exports/数据"):
+                directory.mkdir(exist_ok=True)
+                directories.enter_context(common.guard_directory(directory))
+            for folder, tag in _discover(inputs, group, unplaced, check_scope):
+                with common.guard_directory(folder):
+                    for name in inputs.segment_names(folder):
+                        check_scope()
+                        segment_total += 1
+                        _write_segment(inputs, canonical, group, unplaced, folder / name, tag)
             canonical.close()
-        finally:
-            directories.close()
+            files = []
+            ordered = sorted(groups.values(), key=lambda item: (item["date"], item["platform"], item["tag"]))
+            for target in ordered:
+                check_scope()
+                files.extend(_group_files(inputs, canonical, target, directories))
+            catalog = _catalog(root, sum(item["view"] == "shared" for item in files))
+            inputs.finish()
+            check_scope()
+            if inputs.appended:
+                for item in (*ordered, *files):
+                    item["completeness"]["state"] = "partial"
+            return {"groups": ordered,
+                "files": sorted(files, key=lambda item: (item["view"], item["date"], item["platform"], item["tag"], item["path"])),
+                "catalog": catalog,
+                "discovery": {"files_checked": len(inputs.files), "directory_entries_checked": inputs.entries, "segments_found": segment_total,
+                    "records_examined": inputs.records, "budgeted_input_bytes": inputs.bytes, "inputs_nonatomic": True,
+                    "append_observed": inputs.appended, "unplaced_segments": unplaced,
+                    "limits": {"files": MAX_INPUT_FILES, "entries": MAX_DISCOVERY_ENTRIES, "bytes": MAX_INPUT_BYTES, "records": MAX_INPUT_RECORDS, "groups": MAX_GROUPS},
+                    "no_records_does_not_mean_offline": True}}
+        except common.MaterialError:
+            raise
+        except (OSError, ValueError, TypeError, KeyError) as error:
+            raise common.MaterialError("material_build_failed") from error

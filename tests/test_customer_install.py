@@ -444,6 +444,63 @@ def _r1_tree(root):
     return result
 
 
+def _older_toy(toy):
+    """Create a B1 fixture with visibly different program bytes. The B2 input stays untouched."""
+    root, payload = toy['root'], toy['payload']
+    name = 'app/web/dist/index.html'
+    write(payload/name, b'older HTML')
+    manifest = cb.read_json(payload/'payload-manifest.json')
+    manifest['files'] = [row(payload/name, name) if item['path'] == name else item for item in manifest['files']]
+    jsonwrite(payload/'payload-manifest.json', manifest)
+    bundle = root/'b1'
+    result = builder.build(payload, root/'python-3.14.10-embeddable-amd64.zip', root/'runtime-lock.json',
+                           root/'console.exe', root/'window.exe', bundle, guide=root/'guide.md', version=cb.VERSION_B1)
+    return bundle, result['bundle_manifest_sha256']
+
+
+@pytest.mark.parametrize('cut', ['after_preparing', 'after_move:0', 'after_commit', 'after_clear'])
+def test_upgrade_recovery_preserves_state(toy, monkeypatch, cut):
+    from scripts import customer_upgrade as upgrade
+
+    target = toy['root']/'t'
+    # No process enumeration, no real program, no stop requests.
+    def empty_process_table(api, path):
+        assert path == target
+    monkeypatch.setattr(upgrade.barrier, '_scan_target_processes', empty_process_table)
+    monkeypatch.setattr(upgrade.barrier._Gate, '_request_stop', lambda *_: pytest.fail('unexpected stop'))
+    b1, sha = _older_toy(toy)
+    installed = ci.install(b1, target, sha, port=41101, cdp_port=41102)
+    assert installed['ok'], installed
+    write(target/'state/data/kept.jsonl', b'{"room":"demo"}\n')
+    state = _r1_tree(target/'state')
+
+    def call(action, **kwargs):
+        return upgrade.transact(action, toy['bundle'], target, toy['sha'], **kwargs)
+
+    for action, code, expected in [('upgrade', 'upgraded', b'synthetic:app/web/dist/index.html'),
+                                   ('rollback', 'rolled_back', b'older HTML')]:
+        def interrupt(point):
+            if point == cut:
+                raise OSError('simulated interruption')
+        failed = call(action, checkpoint=interrupt)
+        assert not failed['ok'] and failed['code'] == 'upgrade_unconfirmed'
+        assert call('upgrade-status')['transaction_id'] == failed['transaction_id']
+        assert _r1_tree(target/'state') == state
+        result = call('recover')
+        if cut == 'after_preparing':
+            assert result['code'] == 'staging_aborted_original_kept'
+            result = call(action)
+        assert result['code'] == code, result
+        assert call('recover')['code'] == 'no_pending_upgrade'
+        assert call(action)['code'] == 'already_' + code
+        assert not call('upgrade-status')['maintenance']['active']
+        assert (target/'app/web/dist/index.html').read_bytes() == expected
+        checked = cb.inspect_install(target, deep=True)
+        assert checked['owner']['install_id'] == installed['install_id']
+        assert (checked['layout']['port'], checked['layout']['cdp_port']) == (41101, 41102)
+        assert _r1_tree(target/'state') == state
+
+
 def _r1_cli(root,digest,target,**options):
     import subprocess
     environment = dict(os.environ)

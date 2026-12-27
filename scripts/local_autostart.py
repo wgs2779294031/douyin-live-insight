@@ -19,10 +19,15 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 from file_lock import FileLock
+from scripts import local_installation as installation
 
 NAMESPACE = "http://schemas.microsoft.com/windows/2004/02/mit/task"
 OWNER = "douyin-customer-logon-v1"
-_PATH_KEYS = ("root", "config", "data", "roster", "dist", "python")
+_PATH_KEYS = installation._CLI_PATHS
+_ACTION_FIELDS = {"Command": "executable", "Arguments": "arguments", "WorkingDirectory": "working_directory"}
+_SETTINGS = {"MultipleInstancesPolicy": "IgnoreNew", "DisallowStartIfOnBatteries": "false",
+             "StopIfGoingOnBatteries": "false", "StartWhenAvailable": "true",
+             "Enabled": "true", "Hidden": "true", "ExecutionTimeLimit": "PT0S"}
 ET.register_namespace("", NAMESPACE)
 
 
@@ -45,12 +50,9 @@ def _canonical(value):
 def instance_id(paths: dict) -> str:
     """The app and logon task share this physical config/data/root identity."""
     try:
-        identity = {name: os.path.normcase(_canonical(paths[name]))
-                    for name in ("root", "data", "config")}
+        return installation.instance_digest(paths, _canonical)
     except (KeyError, TypeError):
         raise AutostartError("missing_context") from None
-    return hashlib.sha256(json.dumps(identity, sort_keys=True, separators=(",", ":"),
-                                     ensure_ascii=True).encode("ascii")).hexdigest()
 
 
 def plan(paths: dict) -> dict:
@@ -59,7 +61,7 @@ def plan(paths: dict) -> dict:
         raise AutostartError("invalid_context")
     try:
         context = {name: _canonical(paths[name]) for name in _PATH_KEYS}
-        for name in ("port", "cdp_port"):
+        for name in installation._PORTS:
             value = paths[name]
             if type(value) is not int or not 1 <= value <= 65535:
                 raise AutostartError("invalid_port")
@@ -70,27 +72,21 @@ def plan(paths: dict) -> dict:
     script = str(Path(context["root"]) / "scripts" / "local_app.py")
     # The logon action itself stays alive as the supervisor. It does not depend
     # on Task Scheduler retaining a detached descendant after an action exits.
-    from scripts.local_installation import InstallationError, installed_launcher_command
     try:
-        command = installed_launcher_command(context)
-    except InstallationError:
+        command = installation.installed_launcher_command(context)
+    except installation.InstallationError:
         raise AutostartError("invalid_context") from None
     if command is None:
-        arguments = [script, "run"]
-        for name in ("root", "config", "data", "roster", "dist", "python", "port", "cdp_port"):
-            arguments.extend(["--" + name.replace("_", "-"), str(context[name])])
         executable = Path(context["python"]).with_name("pythonw.exe")
-        command = [str(executable), *arguments]
-    else:
-        executable, arguments = Path(command[0]), command[1:]
+        command = [str(executable), script, "run", *installation.launcher_arguments(context)]
     binding = hashlib.sha256(json.dumps(command, ensure_ascii=True,
         separators=(",", ":")).encode("ascii")).hexdigest()
     marker = json.dumps({"owner": OWNER, "instance_id": identity, "binding": binding},
                         sort_keys=True, separators=(",", ":"))
     return {"schema": 1, "instance_id": identity,
         "task_name": "DouyinLocalApp-" + identity[:24], "owner_marker": marker,
-        "command": command, "executable": str(executable),
-        "arguments": subprocess.list2cmdline(arguments), "working_directory": context["root"],
+        "command": command, "executable": str(Path(command[0])),
+        "arguments": subprocess.list2cmdline(command[1:]), "working_directory": context["root"],
         "context": context, "trigger": "current_user_logon", "logon_type": "InteractiveToken",
         "opens_page": False, "requires_password": False}
 
@@ -115,16 +111,12 @@ def task_xml(planned: dict, user_sid: str) -> str:
     node(principal, "LogonType", "InteractiveToken")
     node(principal, "RunLevel", "LeastPrivilege")
     settings = node(task, "Settings")
-    for name, value in (("MultipleInstancesPolicy", "IgnoreNew"),
-                        ("DisallowStartIfOnBatteries", "false"),
-                        ("StopIfGoingOnBatteries", "false"), ("StartWhenAvailable", "true"),
-                        ("Enabled", "true"), ("Hidden", "true"), ("ExecutionTimeLimit", "PT0S")):
+    for name, value in _SETTINGS.items():
         node(settings, name, value)
     actions = node(task, "Actions", Context="CurrentUser")
     action = node(actions, "Exec")
-    node(action, "Command", planned["executable"])
-    node(action, "Arguments", planned["arguments"])
-    node(action, "WorkingDirectory", planned["working_directory"])
+    for name, field in _ACTION_FIELDS.items():
+        node(action, name, planned[field])
     # XmlText receives a Unicode BSTR, so omit the byte encoding declaration.
     return ET.tostring(task, encoding="unicode", xml_declaration=False)
 
@@ -178,12 +170,9 @@ def _owned(snapshot, planned, user_sid):
             and triggers[0].tag == "{" + NAMESPACE + "}LogonTrigger"
             and _has_default(triggers[0], "Enabled", "true", ns)
             and actions[0].tag == "{" + NAMESPACE + "}Exec"
-            and text("t:Actions/t:Exec/t:Command") == planned["executable"]
-            and text("t:Actions/t:Exec/t:Arguments") == planned["arguments"]
-            and text("t:Actions/t:Exec/t:WorkingDirectory") == planned["working_directory"]
-            and text("t:Settings/t:MultipleInstancesPolicy") == "IgnoreNew"
-            and text("t:Settings/t:Hidden") == "true"
-            and text("t:Settings/t:ExecutionTimeLimit") == "PT0S"
+            and all(text("t:Actions/t:Exec/t:" + key) == planned[field] for key, field in _ACTION_FIELDS.items())
+            and all(text("t:Settings/t:" + key) == _SETTINGS[key]
+                    for key in ("MultipleInstancesPolicy", "Hidden", "ExecutionTimeLimit"))
             and _task_enabled_matches(root, snapshot.get("enabled"), ns)
             and _trigger_user_matches(triggers[0], user_sid, ns))
     except (AutostartError, OSError, KeyError, TypeError, ET.ParseError, AttributeError):
@@ -317,30 +306,28 @@ def _manage(action, planned, adapter):
     sid = adapter.current_user()
     # Validate the selected account before any mutating adapter call.
     xml = task_xml(planned, sid)
-    existing = adapter.read(planned["task_name"])
+    name = planned["task_name"]
+    conflict = {"ok": False, "state": "ownership_conflict", "changed": False, "task_name": name}
+    existing = adapter.read(name)
     if existing is not None and not _owned(existing, planned, sid):
-        return {"ok": False, "state": "ownership_conflict", "changed": False,
-                "task_name": planned["task_name"]}
+        return conflict
+    expected = None if action == "status" else action == "enable"
     changed = False
     if existing is None:
-        if action != "enable":
+        if not expected:
             return {"ok": True, "state": "disabled", "enabled": False,
-                    "registered": False, "changed": False, "task_name": planned["task_name"]}
-        existing = adapter.create(planned["task_name"], xml, sid)
+                    "registered": False, "changed": False, "task_name": name}
+        existing = adapter.create(name, xml, sid)
         changed = True
-    elif action != "status" and existing["enabled"] != (action == "enable"):
-        existing = adapter.set_enabled(planned["task_name"], existing["xml"], action == "enable")
+    elif expected is not None and existing["enabled"] != expected:
+        existing = adapter.set_enabled(name, existing["xml"], expected)
         if isinstance(existing, dict) and existing.get("conflict") is True:
-            return {"ok": False, "state": "ownership_conflict", "changed": False,
-                    "task_name": planned["task_name"]}
+            return conflict
         changed = True
     if not _owned(existing, planned, sid):
-        return {"ok": False, "state": "state_unconfirmed", "changed": None,
-                "task_name": planned["task_name"]}
-    expected = None if action == "status" else action == "enable"
+        return {"ok": False, "state": "state_unconfirmed", "changed": None, "task_name": name}
     if expected is not None and existing["enabled"] is not expected:
-        return {"ok": False, "state": "state_unconfirmed", "changed": changed,
-                "task_name": planned["task_name"]}
+        return {"ok": False, "state": "state_unconfirmed", "changed": changed, "task_name": name}
     return {"ok": True, "state": "enabled" if existing["enabled"] else "disabled",
             "enabled": existing["enabled"], "registered": True, "changed": changed,
             "task_name": planned["task_name"]}

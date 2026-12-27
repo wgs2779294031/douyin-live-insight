@@ -1,40 +1,15 @@
 #!/usr/bin/env python
-"""福袋大池扫描：先攒一个**大候选池**，再对它狂扫 luckybox —— 解决命中率问题。
+"""按内部房间号合并多轮推荐，再按人气排序逐房记录福袋状态。
 
-为什么需要它
-------------
-福袋是**脉冲式**的：任意时刻只有极小比例的在播房间在发。实测一次 feed 抓 20 房，
-当场扫 luckybox 命中率约 0（2026-09-30：20/20 全空）。但 feed 推荐池**每次请求都换人**
-（两次抓包 20 房零重合），所以「多抓几次 feed → 攒大池 → 全池扫」能把命中概率线性拉高。
-
-同时 luckybox 接口**免 cookie/免签名**（HTTP 直连即可），扫一房 ~0.3s，
-攒 200 房也才 1 分钟 —— 比「盯 20 房死等」划算得多。
-
-流程
-----
-1. **攒池**：循环 ``--reloads`` 次（每次先 `cdp.mjs goto` 直播首页，再抓 ``/webcast/feed/``），
-   把每次 20 房去重累加。⚠️ 必须先回首页 —— feed 只由首页触发（实测在直播间页 reload 抓到空文件）。
-2. **扫池**：对池内每房查 ``/webcast/luckybox/box/list/``（必须用 19 位内部 room_id），
-   可 ``--passes`` 多轮。命中即打印 27 字段 box 对象。
-3. **取证（可选）**：``--capture-on-hit`` 时对首个命中房抓浏览器侧 WSS 帧并解码，
-   看是否出现 ``WebcastLotteryEventNewMessage``。
-
-产出
-----
-    data/sweep_lottery_<date>.jsonl —— 每房每次扫描结果（含箱对象）
-    data/feed-pool_<ts>.json        —— 攒池明细（room_id/web_rid/nick/user_count）
-
-用法
-----
-    python scripts/sweep_lottery_pool.py --reloads 8 --passes 2 --interval 30 --capture-on-hit
+输出 feed-pool_<ts>.json 和 sweep_lottery_<date>.jsonl。
+--capture-on-hit 仅对第一个命中房间执行既有抓帧流程。
 """
 from __future__ import annotations
 
 import argparse
 import json
 import os
-import subprocess# 子进程统一不开控制台窗口：父进程若是无控制台形态（pythonw/NO_WINDOW），
-# 控制台子进程会被 Windows 新开一个黑框闪出来（2026-10-19/20 反复踩）。
+import subprocess
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 import sys
@@ -46,7 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))   # 便于 import scan_luckybox
 
 from config import load_config  # noqa: E402
-from scan_luckybox import parse_feed_capture, query_luckybox  # noqa: E402
+from scan_luckybox import parse_feed_capture, query_luckybox, scan_hits  # noqa: E402
 from browser_tools import captures_dir, cdp_script, node_binary  # noqa: E402
 
 _REPO = Path(__file__).resolve().parents[1]
@@ -96,55 +71,20 @@ def build_pool(reloads: int) -> List[Dict[str, Any]]:
     for i in range(reloads):
         tag = time.strftime("%H%M%S") + f"-{i}"
         rooms = fetch_feed_once(tag)
-        new = 0
-        for r in rooms:
-            if r["id_str"] not in pool:
-                pool[r["id_str"]] = r
-                new += 1
+        before = len(pool)
+        for room in rooms:
+            pool.setdefault(room["id_str"], room)
+        new = len(pool) - before
         print(f"  [攒池 {i+1}/{reloads}] 本轮 {len(rooms)} 房，新增 {new}，池共 {len(pool)}", flush=True)
         if not rooms:
             print("    ⚠️ 本轮没抓到 feed（浏览器不在首页/未登录？）", flush=True)
-    out = sorted(pool.values(), key=lambda r: -(r.get("user_count") or 0))
-    return out
+    return sorted(pool.values(), key=lambda r: -(r.get("user_count") or 0))
 
 
 def sweep(rooms: List[Dict[str, Any]], passes: int, interval: float,
           cfg, out_path: Path) -> List[Dict[str, Any]]:
     """对池扫 luckybox。返回命中记录列表。"""
-    hits: List[Dict[str, Any]] = []
-    with open(out_path, "a", encoding="utf-8") as f:
-        for p in range(passes):
-            for rm in rooms:
-                try:
-                    d = query_luckybox(rm["id_str"], cfg.user_agent)
-                except Exception as e:
-                    print(f"  [扫 {p+1}] ERR {rm['web_rid']} {e}", flush=True)
-                    continue
-                boxes = d.get("data") or []
-                extra = d.get("extra") or {}
-                rec = {
-                    "ts": int(time.time()), "pass": p + 1,
-                    "web_rid": rm["web_rid"], "room_id": rm["id_str"],
-                    "nick": rm["nick"], "title": rm.get("title", ""),
-                    "user_count": rm.get("user_count") or 0,
-                    "box_count": len(boxes), "boxes": boxes,
-                    "current_round": extra.get("current_round"),
-                    "pct": extra.get("pct"),
-                    "rush_condition": extra.get("rush_condition"),
-                }
-                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
-                f.flush()
-                if boxes:
-                    hits.append(rec)
-                    print(f"  ★福袋 [扫{p+1}] {rm['web_rid']} {rm['nick'][:14]} "
-                          f"boxes={len(boxes)} round={extra.get('current_round')} "
-                          f"pct={extra.get('pct')}", flush=True)
-                    print(f"     原始: {json.dumps(boxes, ensure_ascii=False)[:800]}", flush=True)
-                time.sleep(0.3)
-            print(f"  [扫 {p+1}/{passes}] 完，累计命中 {len(hits)}", flush=True)
-            if p + 1 < passes:
-                time.sleep(interval)
-    return hits
+    return list(scan_hits(rooms, passes, interval, cfg, out_path, query=query_luckybox, pooled=True))
 
 
 def main() -> int:

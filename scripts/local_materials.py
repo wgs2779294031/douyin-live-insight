@@ -1,5 +1,6 @@
 """Explicit customer-local material publication and read-only query facade."""
 from contextlib import closing, contextmanager, ExitStack, suppress
+from functools import partialmethod
 import hashlib
 import os
 from pathlib import Path
@@ -30,18 +31,40 @@ CORRUPT_ERRORS = {"material_record_invalid", "material_checksum_mismatch", "mate
     "material_line_too_large", "material_truncated_line", "material_corrupt"}
 
 
+# Shared public vocabulary. HTTP extends these codes with transport-only errors.
+READ_MESSAGES = {
+    "invalid_filter": "材料筛选条件无效。", "invalid_limit": "每页条数须为1至200的整数。",
+    "invalid_cursor": "材料续页位置无效，请从头读取。", "cursor_expired": "材料版本已变化，请从头读取。",
+    "material_changed": "材料已变化，请从头读取。", "material_version_changed": "材料版本已变化，请从头读取。",
+    "materials_corrupt": "材料凭据或内容未通过核验。",
+}
+READ_ERRORS = {
+    **dict.fromkeys(("invalid_filter", "invalid_limit", "invalid_cursor"), 400),
+    **dict.fromkeys(("cursor_expired", "material_changed", "material_version_changed", "material_scope_changed"), 409),
+}
+
+
+def read_failure(error, *, http=False):
+    reason = getattr(error, "reason", None)
+    if isinstance(reason, str):
+        if reason in READ_ERRORS:
+            return READ_ERRORS[reason], reason
+        if http and reason in ("data_scope_changed", "materials_not_ready"):
+            return (409 if reason == "data_scope_changed" else 404), reason
+        if reason in CORRUPT_ERRORS or http and reason == "manifest_capacity":
+            return 503, "materials_corrupt"
+    return 503, "materials_unavailable"
+
+
 def _read_checked(path, limit=common.MAX_MANIFEST_BYTES, *, expected_sha=None):
     return common.checked(common.read_json(path, limit, expected_sha=expected_sha))
 
 
 def _bounded_hash(base, name, limit):
-    digest = hashlib.sha256()
     with common.open_file(base, name) as stream:
         size = common.identity(stream.fileno())["size"]
-        if size > limit:
-            raise MaterialError("material_capacity")
-        while raw := stream.read(common.CHUNK_BYTES):
-            digest.update(raw)
+        _require(size <= limit, "material_capacity")
+        digest = hashlib.file_digest(stream, "sha256")
     return digest.hexdigest(), size
 
 
@@ -52,8 +75,7 @@ def is_ready(store, *, check_scope=False):
     except FileNotFoundError:
         store._scope()  # Stat-only DATA binding; no discovery or initialization.
         return False
-    if not stat.S_ISDIR(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
-        raise MaterialError("material_owner_unconfirmed")
+    _require(stat.S_ISDIR(info.st_mode) and not getattr(info, "st_file_attributes", 0) & 0x400, "material_owner_unconfirmed")
     # Only a checked owner plus absent current counts as not_ready. These
     # create=False/private reads do not create owner, lock, or work dirs.
     with common.guard_directory(store.root):
@@ -102,21 +124,21 @@ class MaterialStore:
         default = self.data.with_name(self.data.name[:80] + ".materials-" + suffix)
         _require(derived_root is None or isinstance(derived_root, (str, os.PathLike)), "local_path_required")
         self.root = common.local_path(default if derived_root is None else derived_root)
-        if self.root == self.data or self.root in self.data.parents or self.data in self.root.parents:
-            raise MaterialError("material_path_overlap")
+        self._disjoint(self.data)
         _require(self.root.parent == self.data.parent, "material_sibling_required")
         for key in ("profile", "config", "roster"):
             if context.get(key):
                 _require(isinstance(context[key], (str, os.PathLike)), "local_path_required")
-                protected = common.local_path(context[key])
-                if protected == self.root or protected in self.root.parents or self.root in protected.parents:
-                    raise MaterialError("material_path_overlap")
+                self._disjoint(common.local_path(context[key]))
         self.scope = audio.data_scope(self.data)
         self.parent_scope = audio.data_scope(self.data.parent)
 
+    def _disjoint(self, path):
+        _require(not self.root.is_relative_to(path) and not path.is_relative_to(self.root), "material_path_overlap")
+
     def _scope(self):
-        if audio.data_scope(self.data) != self.scope or audio.data_scope(self.data.parent) != self.parent_scope:
-            raise MaterialError("material_scope_changed")
+        _require(audio.data_scope(self.data) == self.scope and audio.data_scope(self.data.parent) == self.parent_scope,
+                 "material_scope_changed")
 
     def _owner(self, *, create=False):
         self._scope()
@@ -166,8 +188,8 @@ class MaterialStore:
 
     def _sealed_marker(self, owner, pointer):
         marker = self._version_owner(owner, pointer["version"])
-        if marker.get("phase") != "sealed" or marker.get("manifest_sha256") != pointer["manifest_sha256"]:
-            raise MaterialError("material_owner_unconfirmed")
+        _require(marker.get("phase") == "sealed" and marker.get("manifest_sha256") == pointer["manifest_sha256"],
+                 "material_owner_unconfirmed")
         return marker
 
     def _bound_to_owner(self, value, kind, owner):
@@ -228,7 +250,7 @@ class MaterialStore:
                 allowed_dirs = {"canonical", "exports", "exports/数据"}
                 for name in expected:
                     allowed_dirs.update(item.as_posix() for item in common.relative(name).parents if item.as_posix() != ".")
-            directories, files, pending = [], [], [path]
+            directories, files, pending = {}, [], [path]
             inspected = 0
             while pending:
                 parent = pending.pop()
@@ -241,9 +263,9 @@ class MaterialStore:
                         info = leaf.lstat()
                         is_dir = stat.S_ISDIR(info.st_mode)
                         name = leaf.relative_to(path).as_posix()
+                        allowed = allowed_dirs if is_dir else expected
                         if (not self._layout(name, is_dir) or getattr(info, "st_file_attributes", 0) & 0x400
-                                or not is_dir and expected is not None and name not in expected
-                                or is_dir and allowed_dirs is not None and name not in allowed_dirs):
+                                or allowed is not None and name not in allowed):
                             raise MaterialError("material_unknown_artifact")
                         if is_dir:
                             lease = leases.enter_context(common.guard_directory(leaf))
@@ -251,7 +273,7 @@ class MaterialStore:
                             _require((held.st_dev, held.st_ino) == (info.st_dev, info.st_ino), "material_changed")
                             physical = {"dev": info.st_dev, "ino": info.st_ino}
                             _require(receipt is None or receipt["directories"][name] == physical, "material_changed")
-                            directories.append((leaf, physical))
+                            directories[name] = physical
                             pending.append(leaf)
                         else:
                             common.identity(leaf)
@@ -266,15 +288,14 @@ class MaterialStore:
             if receipt is None:
                 receipt = common.seal({"schema": 1, "kind": "material_gc", "version": version,
                     "owner_id": owner["owner_id"], "data_scope": self.scope, "version_scope": audio.data_scope(path),
-                    "version_owner": marker, "files": hashes,
-                    "directories": {leaf.relative_to(path).as_posix(): scope for leaf, scope in directories}})
+                    "version_owner": marker, "files": hashes, "directories": directories})
                 common.write_json(receipt_path, receipt)
             # Validate the complete layout before any deletion. Owner is last.
             for name in sorted(set(files) - {".owner.json"}):
                 common.delete_owned_file(path, name, hashes[name])
             leases.close()
-            for directory, scope in sorted(directories, key=lambda item: len(item[0].parts), reverse=True):
-                common.delete_empty_directory(path, directory.relative_to(path).as_posix(), scope)
+            for name in sorted(directories, key=lambda name: name.count("/"), reverse=True):
+                common.delete_empty_directory(path, name, directories[name])
             scope = audio.data_scope(path)
         common.delete_empty_directory(self.root / "versions", version, scope, owner_sha=hashes.get(".owner.json"))
         common.delete_owned_file(self.root / "gc", receipt_path.name, hashlib.sha256(common.encode(receipt)).hexdigest())
@@ -324,13 +345,10 @@ class MaterialStore:
         # refuses reparse points and pins this inode across processes. No mark
         # or deletion is performed on the lock file.
         path = self.root / ".refresh.lock"
-        try:
-            with path.open("xb") as stream:
-                stream.write(b"0")
-                stream.flush()
-                os.fsync(stream.fileno())
-        except FileExistsError:
-            pass
+        with suppress(FileExistsError), path.open("xb") as stream:
+            stream.write(b"0")
+            stream.flush()
+            os.fsync(stream.fileno())
         guard = audio_cleanup._Guard(path, delete=True)
         try:
             guard.__enter__()
@@ -339,8 +357,7 @@ class MaterialStore:
                 return None
             raise MaterialError("material_lock_unconfirmed") from None
         try:
-            if common.identity(guard.fd)["size"] != 1 or os.read(guard.fd, 2) != b"0":
-                raise MaterialError("material_lock_unconfirmed")
+            _require(common.identity(guard.fd)["size"] == 1 and os.read(guard.fd, 2) == b"0", "material_lock_unconfirmed")
             return guard
         except BaseException:
             guard.close()
@@ -439,8 +456,7 @@ class MaterialStore:
 
     @contextmanager
     def snapshot(self):
-        with ExitStack() as stack:
-            stack.enter_context(common.guard_directory(self.data.parent))
+        with common.guard_directory(self.data.parent), ExitStack() as stack:
             self._scope()
             stack.enter_context(common.guard_directory(self.root))
             owner_identity = common.identity(self.root / "owner.json")
@@ -464,7 +480,7 @@ class MaterialStore:
                         and common.timestamp(diagnostic.get("updated_at")) is not None
                         and (diagnostic.get("last_success_at") is None or common.timestamp(diagnostic["last_success_at"]) is not None)
                         and isinstance(diagnostic.get("error"), str) and diagnostic["error"] in REFRESH_ERRORS):
-                    status.update({key: diagnostic.get(key) for key in ("state", "version", "updated_at", "last_success_at", "error")})
+                    status.update({key: diagnostic.get(key) for key in common.REFRESH_FIELDS})
                     status["snapshot_stale"] = diagnostic["state"] != "success"
             def finish():
                 self._scope()
@@ -476,15 +492,27 @@ class MaterialStore:
                     raise MaterialError("material_changed")
             yield SimpleNamespace(root=path, manifest=manifest, status=status, cursor_key=bytes.fromhex(owner["cursor_key"]), finish=finish)
 
-    def query(self, **filters):
-        from scripts.material_query import query
+    def _read(self, action, **filters):
+        from scripts import material_query
         with self.snapshot() as snapshot:
-            return query(snapshot, **filters)
+            return getattr(material_query, action)(snapshot, **filters)
 
-    def list_groups(self, **filters):
-        from scripts.material_query import list_groups
-        with self.snapshot() as snapshot:
-            return list_groups(snapshot, **filters)
+    query = partialmethod(_read, "query")
+    list_groups = partialmethod(_read, "list_groups")
+
+
+def read_context(path, load):
+    """Reject remote paths before resolving them. Pin the file while the loader rereads it."""
+    source = common.local_path(path)
+    with common.open_file(source.parent, source.name) as stream:
+        value = common.json_object(stream.read(65537), 65536)
+        for key in CONTEXT_PATHS:
+            common.local_path(value.get(key, ""))
+        try:
+            return load(source)
+        except OSError:
+            # Loader failures belong to the CLI/MCP startup policy, not the material file guard.
+            raise ValueError("customer_context_unavailable") from None
 
 
 def main(argv=None):
@@ -512,13 +540,7 @@ def main(argv=None):
     source, command = options.pop("context"), options.pop("command")
     try:
         _require(source, "customer_context_required")
-        # Reject remote path strings before the general context loader resolves
-        # them; this entry point is local and never probes NAS paths.
-        raw = common.read_json(common.local_path(source), 65536)
-        for key in CONTEXT_PATHS:
-            common.local_path(raw.get(key, ""))
-        context = load_customer_context(source)
-        store = MaterialStore(context)
+        store = MaterialStore(read_context(source, load_customer_context))
         result = store.refresh() if command == "refresh" else getattr(store, "list_groups" if command == "list" else "query")(**options)
         print(json.dumps(result, ensure_ascii=False, allow_nan=False))
         return 1 if command == "refresh" and result["state"] != "published" else 0

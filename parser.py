@@ -36,12 +36,8 @@ from protobuf.douyin import (  # 开源 betterproto 预生成类
 logger = logging.getLogger(__name__)
 
 # 业务 method → 落盘 type
-_METHOD_TYPE_MAP = {
-    "WebcastChatMessage": "danmaku",
-    "WebcastMemberMessage": "enter",
-    "WebcastLikeMessage": "like",
-    "WebcastGiftMessage": "gift",
-}
+_BUSINESS = {"danmaku": ChatMessage, "enter": MemberMessage, "like": LikeMessage, "gift": GiftMessage}
+_METHOD_TYPE_MAP = {"Webcast" + cls.__name__: kind for kind, cls in _BUSINESS.items()}
 
 
 def parse_pushframe(buf: bytes) -> PushFrame:
@@ -52,9 +48,7 @@ def parse_pushframe(buf: bytes) -> PushFrame:
 def decompress_payload(pushframe: PushFrame) -> bytes:
     """取 PushFrame.payload 并按需 gzip 解压。"""
     payload = pushframe.payload
-    if payload[:2] == b"\x1f\x8b":
-        return gzip.decompress(payload)
-    return payload
+    return gzip.decompress(payload) if payload[:2] == b"\x1f\x8b" else payload
 
 
 def parse_response(payload_decompressed: bytes) -> Response:
@@ -72,11 +66,9 @@ def iter_messages(response: Response) -> Iterator[Tuple[str, str, bytes]]:
 
 def _typed_messages(response, type_map):
     for msg in response.messages_list:
-        method = msg.method
-        msg_type = type_map.get(method)
-        if msg_type is None:
-            continue
-        yield method, msg_type, msg.payload
+        msg_type = type_map.get(msg.method)
+        if msg_type is not None:
+            yield msg.method, msg_type, msg.payload
 
 
 def build_ack(log_id: int, internal_ext: str) -> bytes:
@@ -137,15 +129,9 @@ def _monitor_user(user, name_key="uname"):
 
 
 def _ranks(message, include_rank=False):
-    ranks = []
-    for entry in (message.ranks_list or [])[:10]:
-        user = getattr(entry, "user", None)
-        if user is None:
-            continue
-        item = {"rank": int(getattr(entry, "rank", 0) or 0)} if include_rank else {}
-        item.update(_monitor_user(user, "nick_name"))
-        ranks.append(item)
-    return ranks
+    return [{**({"rank": int(getattr(entry, "rank", 0) or 0)} if include_rank else {}),
+             **_monitor_user(entry.user, "nick_name")}
+            for entry in (message.ranks_list or [])[:10] if getattr(entry, "user", None) is not None]
 
 
 def _as_int(value):
@@ -295,14 +281,7 @@ def normalize(msg_type: str, payload: bytes) -> Optional[Dict[str, Any]]:
     :return: dict 或 None（解析失败时返回 None，调用方忽略）
     """
     ts: int = int(time.time())
-    if not isinstance(msg_type, str):
-        return None
-    message_class = {
-        "danmaku": ChatMessage,
-        "enter": MemberMessage,
-        "like": LikeMessage,
-        "gift": GiftMessage,
-    }.get(msg_type)
+    message_class = _BUSINESS.get(msg_type) if isinstance(msg_type, str) else None
     if message_class is None:
         return None
     try:
@@ -327,10 +306,4 @@ def normalize(msg_type: str, payload: bytes) -> Optional[Dict[str, Any]]:
         logger.warning("解析 %s 消息失败: %s（payload 前 80 字节: %r）", msg_type, e, payload[:80])
         return None
 
-    return {
-        "ts": ts,
-        "type": msg_type,
-        "user_id": user_id,
-        "uname": uname,
-        "text": text,
-    }
+    return dict(ts=ts, type=msg_type, user_id=user_id, uname=uname, text=text)

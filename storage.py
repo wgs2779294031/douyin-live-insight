@@ -76,10 +76,11 @@ class JsonlStorage:
             return
         path = self._path_for(today)
         new_file = open(path, "a", encoding="utf-8")   # 失败就抛，旧状态不变
+        self._switch_file(new_file, path, today)
+
+    def _switch_file(self, new_file, path, today):
         old_file = self._file
-        self._file = new_file
-        self._current_date = today
-        self._log_path = path
+        self._file, self._current_date, self._log_path = new_file, today, path
         if old_file is not None:
             try:
                 old_file.close()
@@ -95,12 +96,13 @@ class JsonlStorage:
         / room_id / extra；历史 record（无新三字段）也能原样写入，不报错。
         """
         self._ensure_file()
-        line = json.dumps(record, ensure_ascii=False)
-        self._file.write(line + "\n")
+        self._append(json.dumps(record, ensure_ascii=False) + "\n")
+
+    def _append(self, line):
+        self._file.write(line)
         self._file.flush()
 
     def close(self) -> None:
         if self._file is not None:
             self._file.close()
-            self._file = None
-            self._current_date = None
+            self._file = self._current_date = None

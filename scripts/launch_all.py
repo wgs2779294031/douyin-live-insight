@@ -1,25 +1,7 @@
 # -*- coding: utf-8 -*-
-"""客户CLI现统一委托 local_app.py start，参数以该入口 --help 为准。
+"""客户 CLI 委托 local_app.py start，参数以该入口 --help 为准。
 
-以下旧辅助函数保留兼容导入；客户CLI不执行裸PID清场/旧单路拉起。
-历史实现说明：手动/开机拉起全部主播监控实例。
-
-2026-10-07 起改为**隐藏运行形态**（经历过三次「窗口被当垃圾关掉」全停后定案）：
-  - 看门狗进程 CREATE_NO_WINDOW 隐藏运行，桌面不再有任何黑窗；
-  - 排查靠 data/watchdog_<标签>.log（watchdog 自带文件日志）；
-  - 防双开靠 data/watchdog_<标签>.pid + PID 存活检查（不再依赖窗口标题）。
-
-2026-10-20 修订：Chrome 默认改**有头**——headless 指纹触发抖音风控（搜索页/
-主页出验证码且无人能处理，扫码也无窗口可显示），且运营侧 B2 抓数与本监控
-共用同一 Chrome 实例，无头会连带把 B2 卡死。Chrome 窗口可最小化，被误关由
-watchdog 30s 体检重拉自愈。云端 Docker 仍强制 WATCH_HEADLESS=1 不受影响。
-
-用法：
-  python scripts/launch_all.py            # 拉起全部（已活着的跳过）
-  python scripts/launch_all.py --kill     # 先按 pidfile 杀掉全部旧实例再拉起
-  python scripts/launch_all.py --headless # 本次强制无头 Chrome（无人值守场景）
-
-注意：名册改动需与 start_watch_autostart.bat 保持同步（bat 现在只调本脚本）。
+以下辅助函数兼容旧脚本导入。旧式按 PID 清理和独立启动均不接入客户 CLI。
 """
 from __future__ import annotations
 
@@ -38,9 +20,7 @@ SCRIPT = "scripts\\run_watchdog.py"
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import anchor_roster  # noqa: E402
 
-# 2026-10-23（P6）：名册 anchors.json 成为唯一真相源，ANCHORS 变成「读名册的兼容视图」
-# —— dashboard_build.py 仍按 (实例名, sec_uid, tag) 三元组消费它，所以保留这个名字和形状。
-# 默认模式下名册缺失/损坏时回退到 SEED；required-state 模式不暴露种子视图。
+# 保留三元组视图。强制既有状态时，读取失败也不得暴露迁移种子。
 def _bootstrap_anchors():
     try:
         roster, _created = anchor_roster.ensure()
@@ -67,18 +47,21 @@ def _run_hidden(cmd) -> subprocess.CompletedProcess:
 
 
 def pidfile_path(name: str) -> Path:
-    # 2026-10-14：统一用中文 tag——run_watchdog 写的是 watchdog_<tag>.pid
-    # （见 run_watchdog.py），此处曾用英文实例名导致防双开永远查空（重复
-    # 跑 launch_all 会双开）。调用处的 name 参数即 tag，语义不变。
+    # 和 run_watchdog 写入的文件名一致，name 为中文 tag。
     return DATA / ("watchdog_%s.pid" % name)
 
 
-def instance_running(name: str) -> bool:
-    """pidfile 里的 PID 还活着（且是 python）→ 视为实例在跑。"""
-    pf = pidfile_path(name)
+def _instance_pid(path):
     try:
-        pid = int(pf.read_text(encoding="utf-8").strip())
+        return int(path.read_text(encoding="utf-8").strip())
     except Exception:
+        return None
+
+
+def instance_running(name: str) -> bool:
+    """pidfile 指向仍在运行的 Python 实例。"""
+    pid = _instance_pid(pidfile_path(name))
+    if pid is None:
         return False
     r = _run_hidden(["tasklist", "/FI", "PID eq %d" % pid, "/FO", "CSV"])
     return "python.exe" in (r.stdout or "")
@@ -87,9 +70,8 @@ def instance_running(name: str) -> bool:
 def kill_instance(name: str) -> None:
     """按 pidfile 杀整棵进程树（/T 连带 watch 子进程），并清 pidfile。"""
     pf = pidfile_path(name)
-    try:
-        pid = int(pf.read_text(encoding="utf-8").strip())
-    except Exception:
+    pid = _instance_pid(pf)
+    if pid is None:
         return
     _run_hidden(["taskkill", "/F", "/T", "/PID", str(pid)])
     try:
@@ -104,21 +86,11 @@ def launch(name: str, sec_uid: str, tag: str, headless: bool = False,
         print("[skip] %s 已在运行（pidfile 活）" % tag)
         return
     env = os.environ.copy()
-    # ★ 2026-10-28：默认**有头**，与文件头注释、SOP、老大的要求一致。
-    #   这一行以前写的是 `if not headed: env.setdefault("WATCH_HEADLESS","1")`
-    #   —— 即**默认无头**，和上面那段注释完全相反。机器 10-27 前没重启过，
-    #   八路都是手动 `--headed` 起的，所以这个矛盾一直没暴露；10-28 早上
-    #   开机自启（bat 只传 --no-llm --browser edge，没有 --headed）起了
-    #   **无头 Edge** → 抖音直接给验证码中间页 → need_human 弹「需要人工过验证码」
-    #   而老大根本看不到浏览器窗口。
-    #   用 pop 而不是 setdefault：父进程环境里残留的 WATCH_HEADLESS=1 也要清掉，
-    #   否则「在某个设过变量的终端里启动」又会退回无头。
+    # 清掉父进程残留的无头开关，默认保留可供人工验证的浏览器窗口。
     if headless:
         env["WATCH_HEADLESS"] = "1"
     else:
         env.pop("WATCH_HEADLESS", None)
-    # 2026-10-14：--no-llm 纯采集模式（竞品六路零 token 常驻，事后画像走
-    # portrait_backfill.py 按需补），默认仍带 --llm（实时辅助路径不变）
     cmd = [str(PY), SCRIPT, "--sec-uid", sec_uid, "--tag", tag, "--start"]
     if llm:
         cmd.append("--llm")
@@ -134,12 +106,7 @@ def launch(name: str, sec_uid: str, tag: str, headless: bool = False,
 
 
 def kill_browser() -> int:
-    """关掉监控用的那个浏览器，返回杀掉的主进程数。
-
-    ★ 按 profile 认人（不是按进程名），所以不会误伤老大自己开的 Chrome/Edge。
-    过验证码、换浏览器之前必须先做这一步 —— `ensure_browser` 只看端口通不通，
-    旧浏览器还活着它就直接复用，重启多少次都是那个被拦的无头实例。
-    """
+    """仅按监控 profile 选择旧浏览器，避免人工验证时复用旧的无头实例。"""
     try:
         sys.path.insert(0, str(Path(__file__).resolve().parent))
         import run_watchdog as rw
@@ -208,9 +175,7 @@ def _legacy_main() -> int:
         print("[fix] 处理完它自己会继续跑，不用再执行别的命令。")
 
     started = skipped = 0
-    # 2026-10-29：--no-llm 会把「名册里 llm=true」的路也压成纯采集，而主播页那一列
-    # 显示的是**名册意愿**不是进程状态 —— 于是页面写着「LLM 开」，实时页的
-    # 「观众在问什么 / LLM 建议」两栏却永远是空的（当天就是这样查了半天）。
+    # 参数会覆盖名册里的 llm 意愿，提醒操作者本次不会生成建议。
     if args.no_llm:
         would = [a["tag"] for a in entries
                  if a.get("llm") and a.get("enabled", True)]

@@ -1,20 +1,9 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
-"""冷场口径横向对比（2026-10-27）。
+"""离线比较自适应旧下限、新下限和相对中位数三种冷场口径。
 
-为什么要有这个脚本
-------------------
-冷场判定改成什么样，光看参数没意义，必须用**真实弹幕**跑一遍。三种口径：
-
-- `adaptive-old` v2 论文口径，但下限硬编码 max(3)/max(6)
-- `adaptive-new` 同一算法，下限改成可配 0.5/1.0（本次修复）
-- `relative`     相对自身中位数（0.5 进 / 0.8 出，另行实验）
-
-已知失灵案例（2026-10-26 研途-张老师团队）：平均 1.02 条/分钟、427 分钟里 224 分钟
-一条弹幕都没有，而 old 的解除阈值 6 条/60 秒永远达不到 → 单段冷场挂了 121 分钟。
-
-`--min-duration` 模拟生产侧的抖动过滤（`ColdEventLog.min_duration_seconds`）：
-短于该秒数的冷场段不计入统计，否则低频场会出现几百段「1 秒冷场」。
+每种模式调用生产回放。只将已配对且不短于 --min-duration 的时段计入时长，
+保留未闭合冷场的原始开始次数和阈值样本。
 
 用法：
     python scripts/compare_cold_modes.py --date 2026-10-26
@@ -56,29 +45,34 @@ def _danmu_files(data_dir: Path, date: str,
 
 def _run_mode(path: Path, cfg_kwargs: Dict[str, Any], baseline_minutes: int,
               min_duration: int) -> Dict[str, Any]:
-    """用生产同一套 replay_jsonl 跑一遍；时长自己配对（analyzer 的 cold_end 不带 duration）。"""
+    """按时间配对，直接保留有效时长和过滤次数。"""
     cfg = az.AnalyzerConfig(adaptive_baseline_minutes=baseline_minutes, **cfg_kwargs)
-    events: List[Dict[str, Any]] = []
+    events = []
     az.replay_jsonl(str(path), cfg, on_event=events.append)
 
-    starts = [e for e in events if e.get("event") == "cold_start"]
-    raw: List[int] = []
-    cur: Optional[float] = None
-    for e in sorted(events, key=lambda x: float(x.get("ts") or 0)):
-        if e.get("event") == "cold_start":
-            cur = float(e.get("ts") or 0)
-        elif e.get("event") == "cold_end" and cur is not None:
-            raw.append(max(0, int(float(e.get("ts") or 0) - cur)))
-            cur = None
-    kept = sorted(d for d in raw if d >= min_duration)
+    thresholds, kept = set(), []
+    starts = filtered = 0
+    start = None
+    for event in sorted(events, key=lambda e: float(e.get("ts") or 0)):
+        ts = float(event.get("ts") or 0)
+        if event.get("event") == "cold_start":
+            start = ts
+            starts += 1
+            thresholds.add(round(float(event.get("threshold") or 0), 1))
+        elif event.get("event") == "cold_end" and start is not None:
+            duration = max(0, int(ts - start))
+            start = None
+            if duration >= min_duration:
+                kept.append(duration)
+            else:
+                filtered += 1
+    kept.sort()
     return {
-        "segments_raw": len(starts),
-        "segments": len(kept),
-        "filtered": len(raw) - len(kept),
+        "segments_raw": starts, "segments": len(kept), "filtered": filtered,
         "total_seconds": sum(kept),
         "max_seconds": kept[-1] if kept else 0,
         "median_seconds": kept[len(kept) // 2] if kept else 0,
-        "thresholds": sorted({round(float(e.get("threshold") or 0), 1) for e in starts})[:4],
+        "thresholds": sorted(thresholds)[:4],
     }
 
 

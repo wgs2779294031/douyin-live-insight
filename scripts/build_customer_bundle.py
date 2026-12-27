@@ -38,22 +38,17 @@ def _payload_inventory(root):
     bundle.require(isinstance(rows, list) and len(rows) < bundle.MAX_FILES and isinstance(dirs, list)
         and len(dirs) < bundle.MAX_DIRS, 'bundle_capacity')
     files, aliases = {}, set()
-    for row in rows:
-        bundle.require(isinstance(row, dict) and set(row) == {'path','bytes','sha256'}, 'bundle_payload_invalid')
-        name = bundle.relative(row['path'])
-        bundle.require(name.casefold() not in aliases and type(row['bytes']) is int and 0 <= row['bytes'] <= bundle.MAX_FILE
-            and isinstance(row['sha256'], str) and bundle.HEX.fullmatch(row['sha256']), 'bundle_payload_invalid')
-        bundle.require(name.split('/')[0] in {'app','runtime','assets','notices','installation.json'}, 'bundle_stateful_payload_refused')
+    for name, row in bundle.file_rows(rows, aliases, payload=True):
+        bundle.require(name.split('/')[0] in bundle.PRODUCT_ROOTS | {'installation.json'}, 'bundle_stateful_payload_refused')
         if name.startswith('app/'):
             bundle.program_path(name.removeprefix('app/'))
         files[name] = row
-        aliases.add(name.casefold())
     normalized = set()
     for name in dirs:
         bundle.relative(name)
         if name.startswith('app/'):
             bundle.program_path(name.removeprefix('app/'))
-        bundle.require(name.casefold() not in aliases and name.split('/')[0] in {'app','runtime','assets','notices'},
+        bundle.require(name.casefold() not in aliases and name.split('/')[0] in bundle.PRODUCT_ROOTS,
             'bundle_payload_invalid')
         aliases.add(name.casefold())
         normalized.add(name)

@@ -32,19 +32,19 @@ DESKTOP_NAME = "采集异常.txt"
 
 
 def _desktop_path() -> Path | None:
-    try:
-        d = Path(os.environ.get("USERPROFILE", "")) / "Desktop"
-        return d if d.is_dir() else None
-    except Exception:
-        return None
+    with suppress(Exception):
+        desktop = Path(os.environ.get("USERPROFILE", "")) / "Desktop"
+        if desktop.is_dir():
+            return desktop
+    return None
 
 
 def read_alert_state(path: Path) -> dict:
-    try:
-        v = json.loads(path.read_text(encoding="utf-8"))
-        return v if isinstance(v, dict) else {}
-    except (OSError, ValueError):
-        return {}
+    with suppress(OSError, ValueError):
+        value = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(value, dict):
+            return value
+    return {}
 
 
 def _load_state() -> dict:
@@ -54,8 +54,7 @@ def _load_state() -> dict:
 def write_alert_json(path: Path, doc: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = Path(str(path) + ".tmp")
-    with tmp.open("w", encoding="utf-8") as f:
-        json.dump(doc, f, ensure_ascii=False)
+    tmp.write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
     os.replace(tmp, path)
 
 
@@ -134,8 +133,7 @@ def check_and_alert(roster: dict, status: dict | None = None,
                 desktop.mkdir(parents=True, exist_ok=True)
                 dfile.write_text(text, encoding="utf-8")
         _append_log(text)
-        for a in fresh:
-            state[a["tag"]] = now
+        state.update((a["tag"], now) for a in fresh)
         _save_state(state)
 
     return {"bad": len(bad), "alerted": len(fresh), "recovered": False,

@@ -4,18 +4,16 @@ from __future__ import annotations
 import argparse
 import copy
 import hashlib
-import json
 from pathlib import Path
 import zipfile
 
-from bundle_inputs import (BLOCK, PackagingError, ValidatedBundle, digest_file, disjoint, fresh_path,
-                           hash_stream, json_bytes, ordinary, read_file, read_json_bytes, require, verify_members)
+from bundle_inputs import (BLOCK, CLIENT_NAME, MANIFEST_TOKEN, PackagingError, ValidatedBundle,
+                           command_result, digest_file, disjoint, fresh_path, hash_stream, json_bytes,
+                           ordinary, read_file, read_json_bytes, require, verify_members)
 
 ROOT = Path(__file__).absolute().parent
 PREFIX = "安装文件/"
 GUIDE_NAME = "先读我-安装指南.html"
-CLIENT_NAME = "安装直播监控.exe"
-MANIFEST_TOKEN = "__BUNDLE_MANIFEST_SHA256__"
 
 
 def package(bundle, bundle_sha256, guide, client, receipt, output, *, output_receipt=None):
@@ -57,26 +55,24 @@ def package(bundle, bundle_sha256, guide, client, receipt, output, *, output_rec
         wanted_dirs = {PREFIX} | {PREFIX + name + "/" for name in archive.directories}
         # Exclusive creation deliberately leaves a partial artifact for inspection
         # on failure. Existing output files or receipts are never replaced.
-        with output.open("xb") as output_handle:
-            with zipfile.ZipFile(output_handle, "w", zipfile.ZIP_DEFLATED, compresslevel=6, allowZip64=True) as outgoing:
-                for name, raw in extras.items():
-                    outgoing.writestr(name, raw)
-                outgoing.writestr(PREFIX, b"")
-                for original in archive.infos:
-                    new_entry = copy.copy(original)
-                    new_entry.filename = PREFIX + original.filename
-                    new_entry.orig_filename = new_entry.filename
-                    if original.is_dir():
-                        outgoing.writestr(new_entry, b"")
-                        continue
-                    with archive.zip.open(original) as incoming, outgoing.open(new_entry, "w", force_zip64=True) as member:
-                        count, digest = hash_stream(incoming, member)
-                    row = archive.expected_files[original.filename]
-                    require(count == row["bytes"] and digest == row["sha256"], "source_member_changed")
+        with output.open("xb") as handle, zipfile.ZipFile(
+                handle, "w", zipfile.ZIP_DEFLATED, compresslevel=6, allowZip64=True) as outgoing:
+            for name, raw in extras.items():
+                outgoing.writestr(name, raw)
+            outgoing.writestr(PREFIX, b"")
+            for original in archive.infos:
+                new_entry = copy.copy(original)
+                new_entry.filename = new_entry.orig_filename = PREFIX + original.filename
+                if original.is_dir():
+                    outgoing.writestr(new_entry, b"")
+                    continue
+                with archive.zip.open(original) as incoming, outgoing.open(new_entry, "w", force_zip64=True) as member:
+                    count, digest = hash_stream(incoming, member)
+                row = archive.expected_files[original.filename]
+                require(count == row["bytes"] and digest == row["sha256"], "source_member_changed")
         archive.stable()
         with zipfile.ZipFile(output) as final:
-            infos = final.infolist()
-            names = [item.filename for item in infos]
+            names = final.namelist()
             wanted = set(expected) | wanted_dirs
             require(len(names) == len(set(name.casefold() for name in names)) == len(wanted)
                     and set(names) == wanted, "distribution_inventory_mismatch")
@@ -106,13 +102,7 @@ def main(argv=None):
     for name in ("bundle", "bundle-sha256", "guide", "client", "receipt", "output"):
         parser.add_argument("--" + name, required=True)
     parser.add_argument("--output-receipt", help="Optional new verification JSON, defaults beside the output ZIP")
-    args = parser.parse_args(argv)
-    try:
-        result = package(**vars(args))
-    except (OSError, ValueError, KeyError, TypeError, zipfile.BadZipFile) as error:
-        result = {"ok": False, "code": str(error) if isinstance(error, PackagingError) else "distribution_build_failed"}
-    print(json.dumps(result, ensure_ascii=True))
-    return 0 if result["ok"] else 1
+    return command_result(package, parser.parse_args(argv), "distribution_build_failed", TypeError)
 
 
 if __name__ == "__main__":

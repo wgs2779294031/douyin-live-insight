@@ -14,8 +14,6 @@ from scripts import audio_segments as audio, record_io
 from scripts.record_io import RecordError, json_bytes as _payload, sealed as _seal
 
 _KEYS = {"schema", "kind", "state", "scope", "relative", "file", "source", "generation", "result_sha256", "checksum"}
-_HEX = re.compile(r"[0-9a-f]{64}\Z")
-_GENERATION = re.compile(r"[0-9a-f]{32}\Z")
 _MAX_OPERATION = 65536
 
 
@@ -44,8 +42,7 @@ def operation_path(data, folder, name):
 def read_operation(data, folder, name, closed, generation, result_sha256):
     """Pure read/binding checks; this never grants transcript success."""
     path = operation_path(data, folder, name)
-    if (not isinstance(generation, str) or _GENERATION.fullmatch(generation) is None
-            or not isinstance(result_sha256, str) or _HEX.fullmatch(result_sha256) is None
+    if (not record_io.valid_hex(generation, 32) or not record_io.valid_hex(result_sha256)
             or audio.verify_closed(data, folder, name, require_source=False) != closed):
         raise CleanupError("cleanup_binding_conflict")
     try:
@@ -57,7 +54,6 @@ def read_operation(data, folder, name, closed, generation, result_sha256):
         raise CleanupError("cleanup_record_invalid") from error
     if (set(value) != _KEYS or not record_io.has_schema(value, "audio_cleanup")
             or value.get("state") not in ("pending", "deleted")
-            or not isinstance(value.get("checksum"), str) or _HEX.fullmatch(value["checksum"]) is None
             or not record_io.checksum_matches(value, _payload)):
         raise CleanupError("cleanup_record_invalid")
     if (value["scope"] != audio.data_scope(data) or value["relative"] != closed["relative"]

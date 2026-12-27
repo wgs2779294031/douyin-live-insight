@@ -8,7 +8,7 @@ import stat
 import uuid
 
 from scripts import audio_segments as audio, record_io
-from scripts.backfill_tasks import process_identity, process_parent_pid
+from scripts.process_info import process_identity, process_parent_pid
 from scripts.local_context import role_receipt_path
 from scripts.local_process import same_identity
 from scripts.record_io import identity_valid
@@ -26,8 +26,7 @@ _require = ProtocolError.require
 
 def valid_boot_identity(value):
     return (record_io.has_schema(value, "windows_boot") and set(value) == {"schema", "kind", "installation", "counter"}
-            and isinstance(value.get("installation"), str) and len(value["installation"]) == 64
-            and all(character in "0123456789abcdef" for character in value["installation"])
+            and record_io.valid_hex(value.get("installation"))
             and type(value.get("counter")) is int and 0 <= value["counter"] <= 0xffffffff)
 
 

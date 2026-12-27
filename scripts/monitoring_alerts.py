@@ -77,18 +77,32 @@ def target_watch_enabled(roster_path, tag, expected_sec_uid=None):
             return None
         if not (row["enabled"] and row["watch"]):
             return False
-        if expected_sec_uid is not None:
-            if not isinstance(row.get("sec_uid"), str):
-                return None
-            if row["sec_uid"] != expected_sec_uid:
-                return False
-        return True
+        if expected_sec_uid is None:
+            return True
+        return row["sec_uid"] == expected_sec_uid if isinstance(row.get("sec_uid"), str) else None
     except (OSError, UnicodeError, ValueError):
         return None
 
 
 def _tail_records(path):
     yield from committed_rows(path, TAIL_BYTES, object_pairs_hook=_unique_object)
+
+
+def business_timestamps(data_dir, file_tag, stream, now, window, reader, *, labels):
+    """跨日扫描业务行。调用方选择尾部读取策略，并决定是否保留旧时间用于诊断。"""
+    days = {time.strftime("%Y-%m-%d", time.localtime(t)) for t in (now, now - window)}
+    for day in days:
+        path = Path(data_dir) / f"{stream}_douyin_{file_tag}_{day}.jsonl"
+        for row in reader(path):
+            if not row or row.get("platform", "douyin") != "douyin":
+                continue
+            kind = row.get("type")
+            if not isinstance(kind, str) or kind not in BUSINESS_TYPES[stream]:
+                continue
+            if row.get("tag", file_tag) not in labels or row.get("room_tag", file_tag) not in labels:
+                continue
+            if observed_by(row.get("ts"), now):
+                yield row["ts"]
 
 
 def latest_business_timestamp(data_dir, tag, now, *, file_tag=None):
@@ -105,22 +119,13 @@ def latest_business_timestamp(data_dir, tag, now, *, file_tag=None):
     file_tag = sanitize_label(tag) if file_tag is None else file_tag
     if not safe_tag(file_tag) or sanitize_label(file_tag) != file_tag:
         return None
-    labels = {tag, file_tag}
-    days = {time.strftime("%Y-%m-%d", time.localtime(t))
-            for t in (now, now - EVIDENCE_MAX_AGE_SECONDS)}
     newest = None
-    for stream, types in BUSINESS_TYPES.items():
-        for day in days:
-            path = Path(data_dir) / f"{stream}_douyin_{file_tag}_{day}.jsonl"
-            for row in _tail_records(path):
-                ts = row.get("ts")
-                row_tag, room_tag = row.get("tag", file_tag), row.get("room_tag", file_tag)
-                if (row.get("platform", "douyin") == "douyin"
-                        and isinstance(row_tag, str) and row_tag in labels
-                        and isinstance(room_tag, str) and room_tag in labels
-                        and isinstance(row.get("type"), str) and row["type"] in types
-                        and fresh_timestamp(ts, now)):
-                    newest = max(newest or 0, ts)
+    for stream in BUSINESS_TYPES:
+        times = business_timestamps(data_dir, file_tag, stream, now, EVIDENCE_MAX_AGE_SECONDS,
+                                    _tail_records, labels=(tag, file_tag))
+        for ts in times:
+            if fresh_timestamp(ts, now):
+                newest = max(newest or 0, ts)
     return newest
 
 
@@ -173,8 +178,9 @@ class MonitoringAlertState:
         self.first_unknown_epoch = None
         self.last_unknown_epoch = None
         self.warning_sent = False
-        self._retry = {action: {"failures": 0, "next_at": 0.0}
-                       for action in ("warning", "recovery")}
+        # 告警成功后才能进入恢复阶段。两个阶段各自从第一次重试开始。
+        self._failures = 0
+        self._retry_at = 0.0
         self._pending = None
         self.status = "normal"
 
@@ -204,9 +210,7 @@ class MonitoringAlertState:
             self._clear_incident()
         self.last_now = now
         # Never reuse an unacknowledged proposal as a second send.
-        if self._pending is not None:
-            return None
-        if not fresh_timestamp(probe_ts, wall_now):
+        if self._pending is not None or not fresh_timestamp(probe_ts, wall_now):
             return None
         if self.last_probe_ts is not None and probe_ts <= self.last_probe_ts:
             return None
@@ -238,7 +242,7 @@ class MonitoringAlertState:
                 return None
             action = "warning"
         self.status = action + "_delivery_pending"
-        if now < self._retry[action]["next_at"]:
+        if now < self._retry_at:
             return None
         self._token += 1
         self._pending = NotificationEvent(action, self._token, probe if confirmed else "unknown")
@@ -248,18 +252,19 @@ class MonitoringAlertState:
         if event != self._pending:
             return False
         self._pending = None
-        if delivered is True:
-            if event.action == "recovery":
-                self._clear_incident()
-            else:
-                self.warning_sent = True
-                self.status = "warning_sent"
-            return True
-        retry = self._retry[event.action]
-        retry["failures"] += 1
-        retry["next_at"] = now + RETRY_DELAYS[min(retry["failures"], len(RETRY_DELAYS)) - 1]
-        self.status = event.action + "_delivery_pending"
-        return False
+        if delivered is not True:
+            self._retry_at = now + RETRY_DELAYS[min(self._failures, len(RETRY_DELAYS) - 1)]
+            self._failures += 1
+            self.status = event.action + "_delivery_pending"
+            return False
+        if event.action == "recovery":
+            self._clear_incident()
+        else:
+            self.warning_sent = True
+            self.status = "warning_sent"
+            self._failures = 0
+            self._retry_at = 0.0
+        return True
 
     def cancel(self, event):
         """Discard a not-yet-sent proposal after scope/ownership became uncertain."""

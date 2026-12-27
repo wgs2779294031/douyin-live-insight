@@ -4,22 +4,20 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
-import math
 import os
 from pathlib import Path
-import re
 import secrets
 import threading
 import time
 
-from backfill_tasks import process_identity
+from scripts.process_info import process_identity
 from local_process import same_identity
 from scripts import asr_capacity
-from scripts.record_io import finite as _number, has_schema
+from scripts.record_io import finite as _number, has_schema, json_bytes, observed_by, valid_hex
 from scripts import audio_segments as audio
 from scripts import asr_protocol as lifecycle_protocol
 from scripts.asr_protocol import identity_valid
-from scripts.audio_storage import (LOW_SPACE_BYTES as _LOW_SPACE_BYTES, STATUS_COUNTS as _COUNTS,
+from scripts.audio_storage import (CLEANUP_REASONS, CLEANUP_STATES, LOW_SPACE_BYTES as _LOW_SPACE_BYTES, STATUS_COUNTS as _COUNTS,
                                    STORAGE_COUNTS as _STORAGE_COUNTS, disk_sizes, segment_label, unsigned as _unsigned)
 
 _WORKER_STATES = {"starting", "identity_unknown", "idle", "scanning", "busy", "processing", "backoff", "dependency_error", "stopping", "storage_error"}
@@ -37,10 +35,7 @@ _ERRORS = {"", "busy", "writer_busy", "worker_error", "dependency_error", "depen
     "status_unavailable", "scan_unavailable", "asr_failed", "evidence_blocked", "budget_exhausted"}
 _CONDITIONS = {"periodic_scan", "writer_release", "after_backoff", "explicit_retry_or_dependency_change",
                "repair_evidence", "waiting_admission", "stop_after_current", "none"}
-_CLEANUP_REASONS = _ERRORS | {"audio_deleted", "cleanup_platform_unsupported", "cleanup_record_invalid",
-    "cleanup_binding_conflict", "cleanup_handle_unconfirmed", "cleanup_accept_unconfirmed", "cleanup_commit_unconfirmed",
-    "cleanup_cancel_unconfirmed", "cleanup_delete_unconfirmed", "cleanup_delete_failed", "cleanup_unconfirmed",
-    "cleanup_retry_exhausted", "cleanup_capacity"}
+_CLEANUP_REASONS = _ERRORS | CLEANUP_REASONS
 _DISK_ERRORS = {"", "disk_unconfirmed", "disk_unavailable", "disk_sample_invalid", "disk_scope_changed"}
 _PARALLEL_REASONS = {"normal", "cpu_pressure", "memory_pressure", "unknown", "warming_up", "single", "idle"}
 _CURRENT_STATES = {"idle", "scanning", "busy", "processing", "backoff", "dependency_error"}
@@ -50,12 +45,20 @@ def _worker_claim(key, value):
     return dict(value, state="alive") if key == "ready" else value["worker"]
 
 
+def _identity(record):
+    return {key: record[key] for key in ("state", "pid", "created")}
+
+
+def _object(value):
+    return value if isinstance(value, dict) else {}
+
+
 def _enum(value, allowed, fallback):
     return value if isinstance(value, str) and value in allowed else fallback
 
 
 def _stamp(value, wall, *, future=2):
-    return value if _number(value) and 0 < value <= wall + future else None
+    return value if observed_by(value, wall + future) else None
 
 
 def _parallel_summary(raw):
@@ -76,8 +79,7 @@ def _parallel_summary(raw):
 
 def _storage_summary(raw, wall):
     raw = raw if has_schema(raw) else {}
-    scan = raw.get("scan") if isinstance(raw.get("scan"), dict) else {}
-    disk = raw.get("disk") if isinstance(raw.get("disk"), dict) else {}
+    scan, disk = _object(raw.get("scan")), _object(raw.get("disk"))
     counts = {key: _unsigned(raw.get(key), 1000000000) for key in _STORAGE_COUNTS}
     audio_bytes = _unsigned(raw.get("audio_bytes"))
     checked = _unsigned(scan.get("checked"), 1000000000)
@@ -94,7 +96,7 @@ def _storage_summary(raw, wall):
         error = error or "disk_sample_invalid"
     last = raw.get("last_cleanup")
     safe_last = None
-    if (isinstance(last, dict) and _enum(last.get("state"), {"deleted", "pending", "kept", "busy"}, None) is not None
+    if (isinstance(last, dict) and _enum(last.get("state"), CLEANUP_STATES, None) is not None
             and _stamp(last.get("at"), wall, future=0) is not None):
         safe_last = {"at": last["at"], **segment_label(last, truncate=True),
             "state": last["state"], "reason": _enum(last.get("reason"), _CLEANUP_REASONS, "cleanup_unconfirmed")}
@@ -119,10 +121,8 @@ def _summary_current(current):
 
 
 def _summary(raw, wall, *, include_storage=True):
-    raw = raw if isinstance(raw, dict) else {}
-    counts = raw.get("counts") if isinstance(raw.get("counts"), dict) else {}
-    scan = raw.get("scan") if isinstance(raw.get("scan"), dict) else {}
-    current = raw.get("current") if isinstance(raw.get("current"), dict) else {}
+    raw = _object(raw)
+    counts, scan, current = (_object(raw.get(key)) for key in ("counts", "scan", "current"))
     result = {"state": _enum(raw.get("state"), _WORKER_STATES, "snapshot_unconfirmed"),
         "counts": {key: _unsigned(counts.get(key), 1000000000) for key in _COUNTS},
         "scan": {"partial": scan.get("partial") is not False, "limited": scan.get("limited") is True,
@@ -145,8 +145,7 @@ class AsrLane:
     START_LIMIT = 3
 
     def __init__(self, manager, *, identity=process_identity, wall_time=time.time, protocol_api=None, boot_identity=None):
-        if protocol_api is None:
-            protocol_api = lifecycle_protocol
+        protocol_api = lifecycle_protocol if protocol_api is None else protocol_api
         self.manager, self.context = manager, manager.context
         self.protocol, self.identity, self.wall_time = protocol_api, identity, wall_time
         try:
@@ -173,7 +172,6 @@ class AsrLane:
             self._configured_limit = asr_capacity.read_limit(self.context)
         except (OSError, ValueError):
             self._configured_limit = None
-        self._cache = {}
         self._publish()
 
     def _reset_worker(self, started_at):
@@ -219,9 +217,7 @@ class AsrLane:
         # Finish parsing before advancing the receipt, then use its sequence for both watermarks.
         if status is not None:
             self.status_sequence, self._last_status = status["sequence"], status
-        scan = raw.get("scan") if isinstance(raw.get("scan"), dict) else {}
-        disk = raw.get("disk") if isinstance(raw.get("disk"), dict) else {}
-        last = raw.get("last_cleanup") if isinstance(raw.get("last_cleanup"), dict) else {}
+        scan, disk, last = (_object(raw.get(key)) for key in ("scan", "disk", "last_cleanup"))
         stamps = {"stats": [raw.get("snapshot_at"), scan.get("started_at"), scan.get("updated_at"),
                             scan.get("last_complete_at"), last.get("at")], "disk": [disk.get("sampled_at")]}
         valid = {"stats": safe["snapshot_at"] is not None and safe["scan"]["updated_at"] == safe["snapshot_at"],
@@ -264,16 +260,17 @@ class AsrLane:
                 target["low_space"] = None
 
     def _publish(self):
-        self._cache = dict(copy.deepcopy(self._worker_summary), state=self.state, error=self.error or self._worker_summary["error"],
+        # Parsed status and storage records are replaced as a whole. Build the
+        # complete snapshot before a single swap; readers copy it without I/O.
+        summary = self._worker_summary
+        self._cache = dict(summary, state=self.state, error=self.error or summary["error"],
             resource_held=self.owned is not None or self._unowned_hold, verified=self.admitted and self.state == "running",
-            stale=self.state != "running" or not bool(self._last_status), no_progress=False,
+            stale=self.state != "running" or not self._last_status, no_progress=False,
             snapshot_at=self._last_status.get("updated_at") if self._last_status else None,
-            sequence=self.status_sequence,
-            generation=hashlib.sha256(self.nonce.encode()).hexdigest()[:24] if self.nonce else "",
-            _worker_state=self._worker_summary["state"], _seen_at=self._seen_at, _initial_age=self._initial_age,
-            _progress_at=self._progress_at, _storage_receipt=copy.deepcopy(self._storage_receipt))
-        if self.state in self._NEXT:
-            self._cache["next_condition"] = self._NEXT[self.state]
+            sequence=self.status_sequence, generation=self._storage_generation,
+            next_condition=self._NEXT.get(self.state, summary["next_condition"]),
+            _worker_state=summary["state"], _seen_at=self._seen_at, _initial_age=self._initial_age,
+            _progress_at=self._progress_at, _storage_receipt=self._storage_receipt)
 
     _NEXT = {
         "not_started": "waiting_admission", "starting": "waiting_admission",
@@ -320,72 +317,72 @@ class AsrLane:
         except Exception:
             return None
 
-    def _release_empty(self):
-        try:
-            if not self.owned.close():
-                return False
-            if not self.scope_current() or not self._fresh_parent():
-                return False
-            if self._release_record is None:
-                records = self._records()
-                fingerprints = self._fingerprints(records)
-                claims = []
-                for key, value in records.items():
-                    if value is None:
-                        continue
-                    claim = _worker_claim(key, value)
-                    claims.append(claim)
-                    if value["nonce"] != self.nonce:
-                        if fingerprints[key] != (self._prior_records or {}).get(key):
-                            raise ValueError("changed boot evidence")
-                    elif (self.worker is not None and not same_identity(claim, self.worker)
-                            or key != "ready" and not same_identity(value["parent"], self.parent)):
-                        raise ValueError("wrong boot binding")
-                root = self.owned.identity
-                if not identity_valid(root):
-                    raise ValueError("root identity unavailable")
-                identities = [root] + ([self.worker] if self.worker is not None else []) + claims
-                if not all(self._identity_ended(identity) for identity in identities):
-                    raise ValueError("old identity unresolved")
-                self._release_record = {"schema": 2, "kind": "asr_release", "role": "asr:global",
-                    "instance_id": self.context["instance_id"], "scope": self.scope,
-                    "nonce": self.nonce, "parent": self.parent, "root": root, "worker": self.worker,
-                    "empty": True, "records": fingerprints, "updated_at": self.wall_time(),
-                    "phase": "released", "proof": "job_empty", "boot": self.boot}
-            self.protocol.write_record(self.paths["release"], self._release_record)
-            if (not self.scope_current() or not self._fresh_parent()
-                    or self.protocol.read_record(self.paths["release"]) != self._release_record
-                    or self._fingerprints(self._records()) != self._release_record["records"]):
-                return False
-            return True
-        except (OSError, ValueError):
-            return False
-
     def _records(self):
         records = {key: self.protocol.read_record(self.paths[key]) for key in ("ready", "status", "admission")}
         for key, value in records.items():
             if value is None:
                 continue
-            if (not has_schema(value)
-                    or value.get("instance_id") != self.context["instance_id"] or value.get("role") != "asr:global"
-                    or not isinstance(value.get("nonce"), str) or not 0 < len(value["nonce"]) <= 128):
+            if not self._belongs(value):
                 raise ValueError("invalid boot evidence")
             if key == "ready":
-                if not identity_valid(_worker_claim(key, value)) or _stamp(value.get("updated_at"), self.wall_time(), future=math.inf) is None:
+                if not has_schema(value) or not identity_valid(_worker_claim(key, value)):
                     raise ValueError("invalid ready identity")
-            elif (value.get("kind") != "asr_" + key or value.get("scope") != self.scope
-                    or not identity_valid(value.get("parent")) or not identity_valid(value.get("worker"))):
+            elif not lifecycle_protocol.valid_envelope(value, "asr_" + key) or value["scope"] != self.scope:
                 raise ValueError("invalid boot envelope")
-            if key == "status" and (not _unsigned(value.get("sequence"))
-                    or _stamp(value.get("updated_at"), self.wall_time(), future=math.inf) is None or not isinstance(value.get("summary"), dict)):
+            if key != "admission" and not observed_by(value.get("updated_at"), float("inf")):
+                raise ValueError("invalid observation time")
+            if key == "status" and (not _unsigned(value.get("sequence")) or not isinstance(value.get("summary"), dict)):
                 raise ValueError("invalid boot status")
         return records
 
     @staticmethod
     def _fingerprints(records):
-        return {key: hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True,
-                separators=(",", ":"), allow_nan=False).encode("utf-8")).hexdigest() if value is not None else None
-                for key, value in records.items()}
+        return {key: hashlib.sha256(json_bytes(record)).hexdigest() if record is not None else None
+                for key, record in records.items()}
+
+    def _evidence(self):
+        """Hash every slot, but compare identities only for existing claims."""
+        records = self._records()
+        return {key: value for key, value in records.items() if value is not None}, self._fingerprints(records)
+
+    def _belongs(self, value):
+        return (isinstance(value, dict) and value.get("role") == lifecycle_protocol.ROLE
+                and value.get("instance_id") == self.context["instance_id"]
+                and isinstance(value.get("nonce"), str) and 0 < len(value["nonce"]) <= 128)
+
+    def _release_empty(self):
+        try:
+            if not self.owned.close() or not self.scope_current() or not self._fresh_parent():
+                return False
+            if self._release_record is None:
+                records, hashes = self._evidence()
+                root = self.owned.identity
+                if not identity_valid(root) or not self._reservation:
+                    return False
+                for key, value in records.items():
+                    if value["nonce"] != self.nonce:
+                        if hashes[key] != (self._prior_records or {}).get(key):
+                            return False
+                    elif not self._bound(key, value, self.parent, self.worker):
+                        return False
+                if not self._all_ended(records, root, self.worker):
+                    return False
+                self._release_record = dict(self._reservation, phase="released", proof="job_empty", empty=True,
+                    root=root, worker=self.worker, records=hashes, updated_at=self.wall_time())
+            self._resource_write(self._release_record)
+            return self._evidence()[1] == self._release_record["records"]
+        except (OSError, ValueError):
+            return False
+
+    @staticmethod
+    def _bound(key, value, parent, worker):
+        return ((worker is None or same_identity(_worker_claim(key, value), worker))
+                and (key == "ready" or same_identity(value["parent"], parent)))
+
+    def _all_ended(self, records, root, worker):
+        claims = (_worker_claim(key, value) for key, value in records.items())
+        return (all(self._identity_ended(item) for item in (root, worker) if item is not None)
+                and all(self._identity_ended(claim) for claim in claims))
 
     def _identity_ended(self, identity):
         actual = self.identity(identity["pid"])
@@ -436,7 +433,7 @@ class AsrLane:
             current = self.protocol.read_record(self.paths["release"])
             if current != self._prior_release and current not in self._launch_records and current != self._no_spawn_record:
                 raise ValueError("resource evidence changed")
-            fingerprints = self._fingerprints(self._records())
+            _, fingerprints = self._evidence()
             if fingerprints != self._prior_records:
                 raise ValueError("boot records changed")
             if self._no_spawn_record is None:
@@ -453,20 +450,76 @@ class AsrLane:
             self.state, self.error = "identity_unknown", "resource_reservation_unconfirmed"
             return False
 
-    def _lifecycle_records_match(self, release, records, fingerprints):
-        if not isinstance(release.get("records"), dict) or set(release["records"]) != {"ready", "status", "admission"}:
-            return False
+    def _reconcile(self, record, records, hashes):
+        """Validate the resource generation before considering any exit proof."""
+        if (not has_schema(record, "asr_release", versions=(1, 2)) or not self._belongs(record)
+                or not {"root", "worker", "empty", "scope"} <= record.keys() or record["scope"] != self.scope
+                or not identity_valid(record.get("parent"))
+                or any(item is not None and not identity_valid(item) for item in (record["root"], record["worker"]))
+                or _object(record.get("records")).keys() != hashes.keys()
+                or any(item is not None and not valid_hex(item) for item in record["records"].values())
+                or not observed_by(record.get("updated_at"), float("inf"))):
+            raise ValueError("release unconfirmed")
+
+        root, worker = record["root"], record["worker"]
+        advanced = False
+        if record["schema"] == 1:
+            # Legacy receipts have no boot proof. Never promote extra fields.
+            if record["empty"] is not True or root is None:
+                raise ValueError("legacy release unconfirmed")
+        else:
+            advanced = lifecycle_protocol.boot_advanced(record.get("boot"), self.boot)
+            record = self._resolve_phase(record, records, hashes, advanced)
+        if record["records"] != hashes:
+            raise ValueError("changed released records")
         for key, value in records.items():
-            if fingerprints[key] == release["records"][key]:
-                continue
-            if value is None or value["nonce"] != release["nonce"]:
-                return False
-            claim = _worker_claim(key, value)
-            if (key != "ready" and not same_identity(value["parent"], release["parent"])
-                    or release.get("worker") is not None and not same_identity(claim, release["worker"])
-                    or key == "admission" and release.get("phase") != "admission"):
-                return False
-        return True
+            if same_identity(_worker_claim(key, value), worker) and (
+                    value["nonce"] != record["nonce"] or not self._bound(key, value, record["parent"], worker)):
+                raise ValueError("release boot mismatch")
+        if not advanced and not self._all_ended(records, root, worker):
+            raise ValueError("previous identity unresolved")
+        return record
+
+    def _resolve_phase(self, record, records, hashes, advanced):
+        phase, proof = record.get("phase"), record.get("proof")
+        root, worker = record["root"], record["worker"]
+        if ("boot" not in record or record["boot"] is not None and not lifecycle_protocol.valid_boot_identity(record["boot"])
+                or not isinstance(proof, str) or phase not in ("reserved", "creating", "owned", "admission", "released")
+                or record["empty"] is not (phase == "released")
+                or phase in ("reserved", "creating") and (root is not None or worker is not None)
+                or phase in ("owned", "admission") and root is None or phase == "admission" and worker is None):
+            raise ValueError("invalid resource phase")
+        if phase == "released":
+            if ((proof == "job_empty" and root is not None)
+                    or (proof == "no_spawn" and root is None and worker is None)):
+                return record
+            if (proof == "boot_advanced" and advanced
+                    and lifecycle_protocol.boot_advanced(record["boot"], record.get("released_boot"))
+                    and self.boot["counter"] >= record["released_boot"]["counter"]):
+                return record
+            raise ValueError("invalid release proof")
+
+        if phase == "reserved" and self._identity_ended(record["parent"]) and record["records"] == hashes:
+            proof = "no_spawn"
+        elif advanced:
+            proof = "boot_advanced"
+            for key in hashes:
+                if hashes[key] != record["records"][key]:
+                    value = records.get(key)
+                    if (value is None or value["nonce"] != record["nonce"]
+                            or not self._bound(key, value, record["parent"], worker)
+                            or key == "admission" and phase != "admission"):
+                        raise ValueError("changed resource evidence")
+        else:
+            raise ValueError("unreleased resource")
+        parent = self.identity(os.getpid())
+        if not identity_valid(parent):
+            raise ValueError("recovery owner unavailable")
+        self.parent = _identity(parent)
+        released = dict(record, phase="released", proof=proof, empty=True, records=hashes, released_boot=self.boot,
+                        released_by=self.parent, updated_at=self.wall_time())
+        self._resource_write(released)
+        return released
 
     def _old_resources_clear(self):
         """PID files cannot prove an abandoned private Job was empty."""
@@ -474,82 +527,14 @@ class AsrLane:
             if not self.scope_current():
                 raise ValueError("data scope changed")
             release = self.protocol.read_record(self.paths["release"])
-            advanced = isinstance(release, dict) and lifecycle_protocol.boot_advanced(release.get("boot"), self.boot)
-            records = self._records()
-            fingerprints = self._fingerprints(records)
-            if release is None and all(value is None for value in records.values()):
-                self._prior_records, self._prior_release, self._unowned_hold = fingerprints, None, False
-                return True
-            required = {"schema", "kind", "role", "instance_id", "scope", "nonce", "parent", "root", "worker", "empty", "records", "updated_at"}
-            if (not has_schema(release, "asr_release", versions=(1, 2)) or not required <= release.keys()
-                    or release.get("role") != "asr:global"
-                    or release.get("instance_id") != self.context["instance_id"] or release.get("scope") != self.scope
-                    or not isinstance(release.get("nonce"), str) or not 0 < len(release["nonce"]) <= 128
-                    or not identity_valid(release["parent"])
-                    or release["root"] is not None and not identity_valid(release["root"])
-                    or release["worker"] is not None and not identity_valid(release["worker"])
-                    or not isinstance(release.get("records"), dict) or set(release["records"]) != {"ready", "status", "admission"}
-                    or any(value is not None and (not isinstance(value, str) or re.fullmatch(r"[0-9a-f]{64}", value) is None)
-                           for value in release["records"].values())
-                    or _stamp(release.get("updated_at"), self.wall_time(), future=math.inf) is None):
-                raise ValueError("release unconfirmed")
-            version = release["schema"]
-            phase, proof = release.get("phase"), release.get("proof")
-            if version == 2:
-                if (not {"phase", "proof", "boot"} <= set(release)
-                        or release["boot"] is not None and not lifecycle_protocol.valid_boot_identity(release["boot"])
-                        or not isinstance(proof, str)
-                        or not isinstance(phase, str) or phase not in {"reserved", "creating", "owned", "admission", "released"}
-                        or release["empty"] is not (phase == "released")
-                        or phase in {"reserved", "creating"} and (release.get("root") is not None or release.get("worker") is not None)
-                        or phase in {"owned", "admission"} and release["root"] is None
-                        or phase == "admission" and release["worker"] is None):
-                    raise ValueError("invalid resource phase")
-                if phase != "released":
-                    no_spawn = (phase == "reserved" and self._identity_ended(release["parent"])
-                                and release.get("records") == fingerprints)
-                    if not no_spawn and not (advanced and self._lifecycle_records_match(release, records, fingerprints)):
-                        raise ValueError("unreleased resource")
-                    parent = self.identity(os.getpid())
-                    if not identity_valid(parent):
-                        raise ValueError("recovery owner unavailable")
-                    self.parent = {key: parent[key] for key in ("state", "pid", "created")}
-                    release = dict(release, phase="released", empty=True, proof="no_spawn" if no_spawn else "boot_advanced",
-                                   released_boot=self.boot, released_by=self.parent, records=fingerprints, updated_at=self.wall_time())
-                    self._resource_write(release)
-                    phase, proof = release["phase"], release["proof"]
-                if proof == "no_spawn":
-                    if release.get("root") is not None or release.get("worker") is not None:
-                        raise ValueError("invalid no-spawn proof")
-                elif proof == "boot_advanced":
-                    if (not lifecycle_protocol.boot_advanced(release.get("boot"), release.get("released_boot"))
-                            or not lifecycle_protocol.valid_boot_identity(self.boot)
-                            or self.boot["installation"] != release["released_boot"]["installation"]
-                            or self.boot["counter"] < release["released_boot"]["counter"]):
-                        raise ValueError("invalid new-boot proof")
-                elif proof != "job_empty" or release["root"] is None:
-                    raise ValueError("invalid empty proof")
-            elif release.get("empty") is not True or release["root"] is None:
-                raise ValueError("legacy release unconfirmed")
-            if release.get("records") != fingerprints:
-                raise ValueError("changed released records")
-            identities = [release["root"]] if release.get("root") is not None else []
-            if release["worker"] is not None:
-                identities.append(release["worker"])
-            for key, value in records.items():
-                if value is not None:
-                    claim = _worker_claim(key, value)
-                    if same_identity(claim, release["worker"]) and (value["nonce"] != release["nonce"]
-                            or key != "ready" and not same_identity(value["parent"], release["parent"])):
-                        raise ValueError("release boot mismatch")
-                    identities.append(claim)
-            if proof != "boot_advanced" and not advanced and not all(self._identity_ended(identity) for identity in identities):
-                raise ValueError("previous identity unresolved")
-            self._prior_records, self._prior_release, self._unowned_hold = fingerprints, release, False
+            records, hashes = self._evidence()
+            if release is not None or records:
+                release = self._reconcile(release, records, hashes)
+            self._prior_records, self._prior_release, self._unowned_hold = hashes, release, False
             return True
         except (OSError, ValueError):
             self._unowned_hold = True
-            self.state, self.error = "identity_unknown", "previous_resource_unconfirmed"
+            self._unknown("previous_resource_unconfirmed")
             return False
 
     def _fresh_parent(self):
@@ -569,9 +554,8 @@ class AsrLane:
             return
         parent = self.identity(os.getpid())
         if not identity_valid(parent):
-            self.state, self.error = "identity_unknown", "parent_identity_unavailable"
-            return
-        self.parent = {key: parent[key] for key in ("state", "pid", "created")}
+            return self._unknown("parent_identity_unavailable")
+        self.parent = _identity(parent)
         self.nonce = secrets.token_hex(24)
         self._reset_worker(self.manager.now())
         env = self.manager.child_env()
@@ -593,7 +577,7 @@ class AsrLane:
         try:
             self.owned = self.manager.spawn([self.context["python"], "-B", str(Path(self.context["root"]) / "scripts/asr_worker.py")],
                 env=env, cwd=self.context["root"], log_path=self.manager.directory / "logs/asr.log")
-            if (self.owned is None or not same_identity(getattr(self.owned, "identity", None), getattr(self.owned, "identity", None))
+            if (not identity_valid(getattr(self.owned, "identity", None))
                     or not callable(getattr(self.owned, "active_count", None)) or not callable(getattr(self.owned, "close", None))):
                 self.owned = None
                 raise ValueError("owned process unavailable")
@@ -609,8 +593,7 @@ class AsrLane:
 
     def _read_ready(self):
         ready = self.protocol.read_record(self.paths["ready"])
-        valid = (has_schema(ready) and ready.get("instance_id") == self.context["instance_id"]
-                 and ready.get("role") == "asr:global" and ready.get("nonce") == self.nonce)
+        valid = has_schema(ready) and self._belongs(ready) and ready["nonce"] == self.nonce
         return self.owned.worker_identity(ready) if valid else None
 
     def _read_status(self):
@@ -726,7 +709,7 @@ class AsrLane:
             return
         if self.worker is not None and not same_identity(self.worker, worker):
             return self._unknown("worker_identity_unavailable")
-        self.worker = {key: worker[key] for key in ("state", "pid", "created")}
+        self.worker = _identity(worker)
         if not self._confirm_admission():
             return
         self.state, self.error = "running", ""

@@ -1,21 +1,8 @@
 # -*- coding: utf-8 -*-
-"""主播实例管理：状态查询 + 热启停（P6）。
+"""主播实例状态和热启停。客户部署委托所属应用，独立部署在锁内重读 PID。
 
-职责边界（很重要）
-------------------
-本模块管「**用户要不要这一路**」（名册 enabled + 进程在不在）。
-不管「这一路内部健不健康」—— 那是 `run_watchdog.py` 自己的 30s 体检。
-
-判活纪律
---------
-pidfile + `pid_alive()`（ctypes OpenProcess）。**禁止进程枚举**（tasklist/WMI
-在同一时刻给过 0/4/28 三种结果）；**绝不用 `os.kill(pid, 0)`**（Windows 上会
-真的杀进程）。
-
-并发
-----
-全局一把锁串行化所有启停；操作前重新读 pidfile（不用进入时的快照），
-start 幂等（已在跑就返回 already_running，不报错）—— 前端连点 5 次只会起 1 个。
+使用 pidfile 和 pid_alive 判活，停止前另核对创建时间和 Job 协议。
+Windows 不用进程枚举或 os.kill(pid, 0)，后者可能终止进程。
 """
 from __future__ import annotations
 
@@ -32,24 +19,17 @@ from pathlib import Path
 if __package__:
     from .process_info import pid_alive, process_create_time
     from .record_io import observed_by as _valid_progress_time
-    from .watch_records import recent_rows
+    from .watch_records import decode_rows, is_confirmed_offline, read_object, recent_rows, tail_window
 else:
     from process_info import pid_alive, process_create_time
     from record_io import observed_by as _valid_progress_time
-    from watch_records import recent_rows
+    from watch_records import decode_rows, is_confirmed_offline, read_object, recent_rows, tail_window
 
 ROOT = Path(__file__).resolve().parent.parent
 DATA = ROOT / "data"
 PY = ROOT / ".venv" / "Scripts" / "python.exe"
 
-# 录音为什么不能用 PY（2026-10-25 定位）
-# --------------------------------------
-# stream_recorder 拉流要 curl_cffi，转写要 av + faster_whisper。这三个包**只装在
-# Private deployment example omitted; configure this environment explicitly.
-# P6 把 record 也接到 PY 之后，每次开播都在 build_session() 里 ModuleNotFoundError，
-# 异常又被 finally 吞成 stop_reason=unknown → meta 写一条 0 分片 session、进程退出、
-# 计划任务 10 分钟后再拉起 —— 一整天"以为在录，其实 0 字节"（10-25 已发生 10 次）。
-# 所以 record 单独探测解释器：谁能 import curl_cffi 用谁。
+# 录音环境与 watch 分离，缺少 curl_cffi 会导致开播后零分片。
 RECORD_PY_CANDIDATES = [
     os.environ.get("WB_RECORD_PY"),
     sys.executable,
@@ -79,13 +59,7 @@ def _cdp_up(timeout: float = 0.8) -> bool:
 
 
 def _wait_cdp(limit: float = CDP_WAIT_SEC) -> bool:
-    """起 watch 前先等 9222 就绪（2026-10-23 踩过）。
-
-    踩的坑：批量重启 8 路时，8 个 run_watchdog 同时发现 CDP 不通 → 各自去拉
-    同一个 profile 的 Chrome → 互相抢，15:42 全线停摆 4 分钟。
-    串行「谁先起谁拉浏览器、其余先等」就不会打群架：这里最多等 12s，
-    超时也照常拉起（宁可让它自己再试，也不要卡死调用方）。
-    """
+    """给已有监控实例时间启动共享浏览器。超时后仍由 watchdog 用启动锁协调。"""
     deadline = time.time() + max(0.0, limit)
     while time.time() < deadline:
         if _cdp_up():
@@ -96,14 +70,8 @@ def _wait_cdp(limit: float = CDP_WAIT_SEC) -> bool:
 
 def _any_watch_running() -> bool:
     """有没有别的 watch 在跑（有 = 它会把浏览器拉起来，我们只管等）。"""
-    for f in DATA.glob("watchdog_*.pid"):
-        try:
-            pid = int(f.read_text(encoding="utf-8").strip())
-        except (OSError, ValueError):
-            continue
-        if pid_alive(pid):
-            return True
-    return False
+    return any(pid_alive(pid) for path in DATA.glob("watchdog_*.pid")
+               if (pid := _pid_from_file(path)) is not None)
 
 
 _LOCK = threading.RLock()
@@ -124,16 +92,7 @@ def _flags() -> int:
 
 def pid_owns_pidfile(pid: int, pf: Path, skew: float = 5.0,
                      max_gap: float = 300.0, *, strict: bool = False) -> bool:
-    """判断「pid 活着」是不是**当初写这个 pidfile 的那个进程**。
-
-    为什么需要：Windows 会复用 PID。2026-10-25 实测 4 路录音里 2 路的 pid 被
-    系统回收给了 WorkBuddy.exe 和 editor_sdk.exe —— 只看 pid 存活就会一直判
-    「已在跑」，死掉的录音永远不会被拉起（日志停在两小时前，页面还显示正常）。
-
-    判据：进程创建时间不晚于 pidfile 写入时间太多（复用者必然是更晚启动的），
-    且写入时间距创建不超过 max_gap（pidfile 是进程启动时立刻写的）。
-    strict 用于停止等破坏性操作：不容许晚于 pidfile，身份读取失败则抛错拒绝操作。
-    """
+    """防 PID 复用。只读判活有时间容差，停止时严格核对，证据不可读则拒绝。"""
     if not pid or not pid_alive(pid):
         return False
     ct = process_create_time(pid)
@@ -148,11 +107,8 @@ def pid_owns_pidfile(pid: int, pf: Path, skew: float = 5.0,
             raise RuntimeError("无法核实 pidfile 时间，拒绝终止该 PID")
         return True
     # 只读判活保留既有时间容差；破坏性停止不能把新于 pidfile 的进程当成原实例。
-    if ct > mt + (0.0 if strict else skew):
-        return False                     # 进程比 pidfile 新 → 不是它（pid 被复用）
-    if mt - ct > max_gap:
-        return False                     # 进程比 pidfile 老太多 → 也不是它
-    return True
+    # 文件过早说明 PID 可能被复用，过晚则不能证明是启动时写入。
+    return not (ct > mt + (0.0 if strict else skew) or mt - ct > max_gap)
 
 
 def pidfile(kind: str, tag: str) -> Path:
@@ -161,11 +117,13 @@ def pidfile(kind: str, tag: str) -> Path:
     return DATA / name
 
 
+def _pid_from_file(path):
+    with suppress(OSError, ValueError):
+        return int(path.read_text(encoding="utf-8").strip())
+
+
 def read_pid(kind: str, tag: str) -> int:
-    try:
-        return int(pidfile(kind, tag).read_text(encoding="utf-8").strip())
-    except (OSError, ValueError):
-        return 0
+    return _pid_from_file(pidfile(kind, tag)) or 0
 
 
 def _clear_pidfile(kind: str, tag: str) -> None:
@@ -192,47 +150,41 @@ def instance_status(kind: str, tag: str) -> dict:
         return _CUSTOMER_CONTROLLER.instance_status(kind, tag)
     pid = read_pid(kind, tag)
     pf = pidfile(kind, tag)
-    # 不能只看 pid 存活：Windows 会复用 PID（2026-10-25 两路录音的 pid 被
-    # WorkBuddy / editor_sdk 占用，导致「死掉的进程」永远显示正常、也不会被重启）
     alive = bool(pid) and pid_owns_pidfile(pid, pf)
     stale = pid if (pid and not alive and pid_alive(pid)) else 0
     return {"kind": kind, "pid": pid if alive else 0, "running": alive,
             "stale_pid": stale}
 
 
+def _session_id(watch):
+    return str(watch.get("room_id_str") or watch.get("room_id") or "")
+
+
 def _watch_session_start(tag: str, session_id: str, stamp: float,
                          web_rid: str = "") -> float | None:
     """有界恢复当前连续场次首次观察时间，不用每轮新 ts 重置宽限。"""
-    from watch_anchor_live import is_confirmed_offline
     try:
         with open(DATA / ("watch_%s.jsonl" % tag), "rb") as fh:
-            fh.seek(0, os.SEEK_END)
-            offset = max(0, fh.tell() - 65536)
-            fh.seek(offset)
-            raw = fh.read(65536).decode("utf-8", "replace")
+            truncated, data = tail_window(fh, 65536)
     except OSError:
         return None
-    lines = raw.splitlines()
-    if offset:
-        lines = lines[1:]  # 尾窗第一行可能被截断，不能据此证明场次边界。
-    earliest, boundary = None, offset == 0
-    for line in reversed(lines):
-        try:
-            row = json.loads(line)
-            if not isinstance(row, dict) or row.get("error"):
-                continue
+    earliest, boundary = None, not truncated
+    rows = decode_rows(data, truncated=truncated, skip_errors=(ValueError, TypeError), strip=False)
+    for row in rows:
+        if not isinstance(row, dict) or row.get("error"):
+            continue
+        with suppress(ValueError, TypeError):
             ts = row.get("ts")
             if not _valid_progress_time(ts, stamp):
                 continue
-            sid = str(row.get("room_id_str") or row.get("room_id") or "")
+            sid = _session_id(row)
+            live = row.get("is_live") is True
             room_matches = not web_rid or str(row.get("web_rid") or "") == web_rid
-            if row.get("is_live") is True and sid == session_id and room_matches:
+            if live and sid == session_id and room_matches:
                 earliest = min(earliest or ts, ts)
-            elif is_confirmed_offline(row) or (row.get("is_live") is True and sid):
+            elif is_confirmed_offline(row) or (live and sid):
                 boundary = True
                 break
-        except (ValueError, TypeError):
-            continue
     # 未见边界且尾窗不足一个宽限周期时，只能说证据不足，不能滑窗永远 starting。
     if earliest is not None and (boundary or stamp - earliest > RECORD_START_GRACE_SEC):
         return earliest
@@ -256,7 +208,7 @@ def _record_audio_progress(tag, instance, watch, stamp):
                 or not _valid_progress_time(progress.get("updated_at"), stamp)
                 or progress["updated_at"] < created):
             return None
-        session_id = str(watch.get("room_id_str") or watch.get("room_id") or "")
+        session_id = _session_id(watch)
         last_audio = progress.get("last_valid_audio_at")
         if last_audio is not None and (
                 not _valid_progress_time(last_audio, progress["updated_at"]) or last_audio < created):
@@ -301,55 +253,54 @@ def _flv_has_recent_aac(path):
             first_tag = offset + 4
 
             def tag_at(position):
+                """正反扫描共用边界和 AAC 封包校验。只读标签头、短前缀和尾部长度。"""
                 fh.seek(position)
                 head = fh.read(11)
-                if len(head) != 11 or head[0] not in (8, 9, 18) or head[8:11] != b"\0\0\0":
-                    return None
+                if len(head) != 11 or head[0] not in (8, 9, 18) or head[8:] != b"\0\0\0":
+                    raise ValueError("invalid tag")
                 length = int.from_bytes(head[1:4], "big")
-                end = position + 11 + length + 4
+                end = position + 15 + length
                 if end > size:
-                    return None
+                    raise ValueError("incomplete tag")
                 prefix = fh.read(min(length, 8))
                 fh.seek(end - 4)
                 if int.from_bytes(fh.read(4), "big") != length + 11:
-                    return None
+                    raise ValueError("invalid previous tag size")
+                packet = None
+                if head[0] == 8:
+                    if len(prefix) < 2 or prefix[0] >> 4 != 10 or prefix[1] not in (0, 1):
+                        raise ValueError("invalid AAC packet")
+                    packet = prefix[1]
+                    if packet == 1 and length <= 2:
+                        raise ValueError("empty AAC frame")
                 timestamp = int.from_bytes(head[4:7], "big") | head[7] << 24
-                return head[0], prefix, length, end, timestamp
+                return packet, prefix, end, timestamp
 
-            position = first_tag
-            configured = False
-            first_audio = False
+            position, configured = first_tag, False
             for _ in range(32):
-                tag = tag_at(position)
-                if tag is None:
-                    return False
-                kind, prefix, length, position, _ = tag
-                if kind == 8:
-                    if len(prefix) < 2 or prefix[0] >> 4 != 10:
+                packet, prefix, position, _ = tag_at(position)
+                if packet == 1:
+                    if not configured:
                         return False
-                    if prefix[1] == 0:
-                        if len(prefix) < 4:
-                            return False
-                        audio_type = prefix[2] >> 3
-                        frequency = ((prefix[2] & 7) << 1) | (prefix[3] >> 7)
-                        channels = (prefix[3] >> 3) & 15
-                        configured = (audio_type not in (0, 31) and frequency <= 12 and channels <= 7)
-                        if not configured:
-                            return False
-                    elif prefix[1] == 1 and length > 2 and configured:
-                        first_audio = True
-                        break
-                    else:
-                        return False
-                if position >= size:
                     break
-            if not first_audio:
+                if packet == 0:
+                    if len(prefix) < 4:
+                        return False
+                    audio_type = prefix[2] >> 3
+                    frequency = ((prefix[2] & 7) << 1) | (prefix[3] >> 7)
+                    channels = (prefix[3] >> 3) & 15
+                    if audio_type in (0, 31) or frequency > 12 or channels > 7:
+                        return False
+                    configured = True
+                if position >= size:
+                    return False
+            else:
                 return False
 
-            position, last_timestamp, audio_packets = size, None, 0
+            position, last_timestamp, has_audio = size, None, False
             for _ in range(16):
                 if position == first_tag:
-                    return audio_packets > 0
+                    break
                 if position < first_tag + 15:
                     return False
                 fh.seek(position - 4)
@@ -357,22 +308,12 @@ def _flv_has_recent_aac(path):
                 start = position - 4 - tag_size
                 if tag_size < 11 or start < first_tag:
                     return False
-                tag = tag_at(start)
-                if tag is None or tag[3] != position:
+                packet, _, end, timestamp = tag_at(start)
+                if end != position or (last_timestamp is not None and timestamp > last_timestamp):
                     return False
-                kind, prefix, length, _, timestamp = tag
-                if last_timestamp is not None and timestamp > last_timestamp:
-                    return False
-                last_timestamp = timestamp
-                if kind == 8:
-                    if len(prefix) < 2 or prefix[0] >> 4 != 10 or prefix[1] not in (0, 1):
-                        return False
-                    if prefix[1] == 1:
-                        if length <= 2:
-                            return False
-                        audio_packets += 1
-                position = start
-            return audio_packets > 0
+                has_audio = has_audio or packet == 1
+                position, last_timestamp = start, timestamp
+            return has_audio
     except (OSError, ValueError):
         return False
 
@@ -400,8 +341,12 @@ def _recent_recording_fragments(tag, stamp, since):
                 pass
     return sorted(candidates, reverse=True)[:2]
 
+
+_UNREAD = object()
+
+
 def recording_health(entry: dict, now: float | None = None,
-                     instance: dict | None = None) -> dict:
+                     instance: dict | None = None, *, watch=_UNREAD) -> dict:
     """只在可信且新鲜的在播状态下要求录音；配额暂停是正常状态。"""
     stamp = time.time() if now is None else now
     if not entry.get("enabled", True) or not entry.get("record"):
@@ -411,7 +356,8 @@ def recording_health(entry: dict, now: float | None = None,
     # 仅录音路没有独立 watch 可替它蹲守，配置要求 recorder 自身常驻。
     if not entry.get("watch") and not instance["running"]:
         return {"state": "stopped", "age_sec": None}
-    watch = _last_watch_state(tag)
+    if watch is _UNREAD:
+        watch = _last_watch_state(tag)
     if not watch or watch.get("error") or str(watch.get("api_msg") or "").lower() == "blocked":
         return {"state": "unknown", "age_sec": None}
     try:
@@ -420,22 +366,16 @@ def recording_health(entry: dict, now: float | None = None,
     except (TypeError, ValueError):
         return {"state": "unknown", "age_sec": None}
     if watch.get("is_live") is not True:
-        from watch_anchor_live import is_confirmed_offline
         return {"state": "idle" if is_confirmed_offline(watch) else "unknown",
                 "age_sec": None}
-    try:
-        state = json.loads((DATA / ("stream_%s.state.json" % tag)).read_text(encoding="utf-8"))
-        if not isinstance(state, dict):
-            state = {}
-    except (OSError, ValueError):
-        state = {}
-    sid = str(watch.get("room_id_str") or watch.get("room_id") or "")
+    state = read_object(DATA / ("stream_%s.state.json" % tag))
+    sid = _session_id(watch)
     old_sid = str(state.get("session_id") or "")
-    same_session = not (sid and old_sid and sid != old_sid)
-    same_room = (bool(watch.get("web_rid")) and
-                 str(watch["web_rid"]) == str(state.get("web_rid") or ""))
-    if (state.get("exhausted") is True and state.get("phase") == "quota"
-            and not state.get("offline_seen") and same_session and same_room):
+    room = str(watch.get("web_rid") or "")
+    continuing = room and room == str(state.get("web_rid") or "") and not state.get("offline_seen")
+    # 配额保护允许一端缺少场次 ID，沿用起播时间则必须两端明确匹配。
+    if (continuing and state.get("exhausted") is True and state.get("phase") == "quota"
+            and not (sid and old_sid and sid != old_sid)):
         return {"state": "quota", "age_sec": None}
     if not instance["running"]:
         return {"state": "stopped", "age_sec": None}
@@ -443,10 +383,8 @@ def recording_health(entry: dict, now: float | None = None,
     # receipt can have no room yet, and PID/receipt creation must not clear an
     # existing no-audio incident. Do not borrow another room/session's start time.
     since = state.get("live_since")
-    if not (sid and sid == old_sid and same_room and not state.get("offline_seen")
-            and _valid_progress_time(since, stamp)):
-        since = (_watch_session_start(tag, sid, stamp, str(watch.get("web_rid") or ""))
-                 if sid and watch.get("web_rid") else None)
+    if not (continuing and sid and sid == old_sid and _valid_progress_time(since, stamp)):
+        since = _watch_session_start(tag, sid, stamp, room) if sid and room else None
     progress = _record_audio_progress(tag, instance, watch, stamp)
     latest = progress["last_audio"] if progress is not None else None
     if latest is not None and since is not None and latest < since:
@@ -464,14 +402,13 @@ def recording_health(entry: dict, now: float | None = None,
                 latest = modified
                 break
             invalid_fragment = True
-    if latest is not None:
-        age = max(0, stamp - latest)
-        return {"state": "stalled" if age > RECORD_STALE_SEC else "ok",
-                "age_sec": int(age),
-                "reason": "invalid_audio" if invalid_fragment else "audio_progress"}
-    age = max(0, stamp - since)
-    return {"state": "starting" if age <= RECORD_START_GRACE_SEC else "stalled",
-            "age_sec": int(age), "reason": "invalid_audio" if invalid_fragment else "no_audio"}
+    has_audio = latest is not None
+    age = max(0, stamp - (latest if has_audio else since))
+    limit = RECORD_STALE_SEC if has_audio else RECORD_START_GRACE_SEC
+    status = "ok" if has_audio else "starting"
+    reason = "audio_progress" if has_audio else "no_audio"
+    return {"state": "stalled" if age > limit else status, "age_sec": int(age),
+            "reason": "invalid_audio" if invalid_fragment else reason}
 
 
 def anchor_status(entry: dict) -> dict:
@@ -481,18 +418,19 @@ def anchor_status(entry: dict) -> dict:
     r = instance_status("record", tag)
     w_age = _file_age(DATA / ("watch_%s.jsonl" % tag))
     d_age = _file_age(DATA / ("danmu_douyin_%s_%s.jsonl" % (tag, _today())))
-    is_live = _last_is_live(tag)
-    recording = recording_health(entry, instance=r)
+    # 前端在播标志与录音健康使用同一条探测记录，避免跨轮采样。
+    watch = _last_watch_state(tag)
+    is_live = watch.get("is_live") if watch else None
+    recording = recording_health(entry, instance=r, watch=watch)
 
+    watching = bool(entry.get("watch"))
     # 状态机（设计 §五）：深夜没播 ≠ 采集挂了
     if not entry.get("enabled", True):
         state = "disabled"
-    elif entry.get("watch") and not w["running"]:
+    elif watching and not w["running"]:
         state = "stopped"
-    elif entry.get("watch") and w_age is not None and w_age > WATCH_STALE_SEC:
-        state = "stalled"          # ★ 2026-10-22 16:45 八路全停就是这种
-    elif entry.get("watch") and w_age is None:
-        state = "unknown"          # 刚加的主播还没探测
+    elif watching and (w_age is None or w_age > WATCH_STALE_SEC):
+        state = "unknown" if w_age is None else "stalled"  # 刚加尚未探测 / 探测已停写
     elif recording["state"] in ("stopped", "stalled"):
         state = recording["state"]
     elif is_live and d_age is not None and d_age > DANMU_STALE_SEC:
@@ -504,7 +442,7 @@ def anchor_status(entry: dict) -> dict:
         "tag": tag,
         "name": entry.get("name") or tag,
         "sec_uid": entry.get("sec_uid", ""),
-        "watch": bool(entry.get("watch")),
+        "watch": watching,
         "record": bool(entry.get("record")),
         "llm": bool(entry.get("llm")),
         "enabled": bool(entry.get("enabled", True)),
@@ -566,23 +504,22 @@ def _health_of(items: list) -> dict:
 
 # ---------------- 启停 ----------------
 
-def _spawn_watch(entry: dict) -> subprocess.Popen:
-    cmd = [str(PY), WATCHDOG_SCRIPT, "--sec-uid", entry["sec_uid"],
-           "--tag", entry["tag"], "--start"]
-    if entry.get("llm"):
-        cmd.append("--llm")
+def _spawn_hidden(cmd):
     return subprocess.Popen(cmd, cwd=str(ROOT), stdin=subprocess.DEVNULL,
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                             creationflags=_flags())
 
 
-def _resolve_record_python() -> str:
-    """挑一个能 import curl_cffi 的解释器给 recorder 用；一个都找不到返回 ""。
+def _spawn_watch(entry: dict) -> subprocess.Popen:
+    cmd = [str(PY), WATCHDOG_SCRIPT, "--sec-uid", entry["sec_uid"],
+           "--tag", entry["tag"], "--start"]
+    if entry.get("llm"):
+        cmd.append("--llm")
+    return _spawn_hidden(cmd)
 
-    故意**不退回 .venv** —— .venv 没有 curl_cffi，用它起 recorder 必然 0 分片，
-    等于"起了个假的"（2026-10-25 一整天就是被这种静默失败吃掉的）。宁可明确报错。
-    探测结果进程内缓存。
-    """
+
+def _resolve_record_python() -> str:
+    """缓存能导入 curl_cffi 的解释器，未找到时返回空串并拒绝启动。"""
     global _record_py_cache
     if _record_py_cache is not None:
         return _record_py_cache
@@ -612,10 +549,7 @@ def _spawn_record(entry: dict) -> subprocess.Popen:
             "找不到能 import curl_cffi 的 Python，录音无法启动。候选=%s；"
             "设环境变量 WB_RECORD_PY 或补装 curl_cffi。"
             % [c for c in RECORD_PY_CANDIDATES if c])
-    cmd = [py, RECORDER_SCRIPT, "--tag", entry["tag"]]
-    return subprocess.Popen(cmd, cwd=str(ROOT), stdin=subprocess.DEVNULL,
-                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                            creationflags=_flags())
+    return _spawn_hidden([py, RECORDER_SCRIPT, "--tag", entry["tag"]])
 
 
 def start(kind: str, entry: dict) -> dict:
@@ -629,13 +563,9 @@ def start(kind: str, entry: dict) -> dict:
             return {"ok": True, "state": "already_running", "pid": st["pid"]}
         if kind == "watch" and not entry.get("sec_uid"):
             return {"ok": False, "state": "error", "error": "名册里 sec_uid 为空"}
-        if kind == "watch" and not entry.get("watch"):
-            return {"ok": False, "state": "error", "error": "这一路的 watch 已关闭"}
-        if kind == "record" and not entry.get("record"):
-            return {"ok": False, "state": "error", "error": "这一路的 record 已关闭"}
+        if kind in ("watch", "record") and not entry.get(kind):
+            return {"ok": False, "state": "error", "error": "这一路的 %s 已关闭" % kind}
         if kind == "watch" and not _cdp_up() and _any_watch_running():
-            # 别的路在跑 → 它会负责拉浏览器，我们等它起来，别同时抢 profile；
-            # 一路都没跑 → 我们自己就是第一个，直接起（它会去拉 Chrome）。
             _wait_cdp()
         _clear_pidfile(kind, tag)        # 清掉可能残留的死 pid
         try:
@@ -670,13 +600,10 @@ def stop(kind: str, tag: str) -> dict:
             _clear_pidfile(kind, tag)
             return {"ok": True, "state": "not_running"}
         if kind == "watch":
-            try:
-                marker = json.loads(pf.with_suffix(".protocol.json").read_text(encoding="utf-8"))
-                verified_job = (marker.get("protocol") == "owned-watch-job-v1"
-                                and marker.get("pid") == pid
-                                and marker.get("created") == process_create_time(pid))
-            except (OSError, ValueError, AttributeError):
-                verified_job = False
+            marker = read_object(pf.with_suffix(".protocol.json"))
+            verified_job = (marker.get("protocol") == "owned-watch-job-v1"
+                            and marker.get("pid") == pid
+                            and marker.get("created") == process_create_time(pid))
             if not verified_job:
                 return {"ok": False, "state": "legacy_cleanup_required", "pid": pid,
                         "error": "旧版或无法验证 Job 协议；首次切换须在维护窗口完整清理旧实例，"
@@ -710,13 +637,7 @@ def stop_anchor(tag: str, entry: dict, kinds=("watch", "record")) -> dict:
 
 
 def restart_anchor(tag: str, entry: dict, kinds=("watch", "record")) -> dict:
-    """先停再起。**不动 enabled** —— 重启不等于停用。
-
-    2026-10-28：老大在主播页找不到「启动」（名册 enabled=true 时只有「停止」），
-    而进程其实早就死了 —— 想恢复只能去命令行。加这条路给页面的「重启」按钮用。
-    stop() 内部会 taskkill /T 并等 0.6s 复查，start() 又带幂等判活，
-    所以这里不需要额外 sleep。
-    """
+    """先停再起，保留 enabled。任一角色停止失败时禁止重启。"""
     stopped = stop_anchor(tag, entry, kinds)
     if any(not result.get("ok") for result in stopped.values()):
         # 看板按 started 的 ok 判定重启结果；不得把拒绝停止伪装成 already_running 成功。

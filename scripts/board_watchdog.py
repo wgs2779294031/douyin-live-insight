@@ -1,26 +1,9 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
-"""看板看护器：给 8765 直播辅助看板（assist_board_server.py）配「死了自动拉起」。
+"""看板看护器。默认每 10 秒直连 /api/health，故障后拉起并在 60 秒内复探。
 
-为什么需要它（2026-10-21）
---------------------------
-六路监控有 run_watchdog 守护所以稳，看板一直「裸奔」——任何一次清场/意外/崩溃
-都没人管，于是反复死。本脚本给看板补上同一层守护：探活 → 死了拉起 → 连续失败告警。
-
-与 run_watchdog 的关键差别（都是本机实测逼出来的）
---------------------------------------------------
-1. **判活只用端口探活**（GET /api/health 返回 200，免鉴权），**禁止进程枚举**：tasklist / WMI /
-   Get-Process 在同一时刻给过 0/4/28 三种结果，完全不可信。
-2. **不能上 pythonw**：看板内部有 print，pythonw 下 sys.stdout 为 None 会秒退。
-   正确形态 = python.exe + CREATE_NO_WINDOW（六路既有实践，桌面无窗）。
-3. **不依赖 schtasks 触发**：schtasks 链路对 board 时好时坏（「run 过期 once 任务」
-   报成功但不执行）。本脚本自己长驻，schtasks 只负责把它拉起来。
-
-探活间隔为何取 10s 而不是 60s
-------------------------------
-验收要求「杀掉 board 后 60s 内恢复」。若探活间隔就是 60s，最坏情况 = 60s 等待 +
-启动耗时 ≈ 63s，卡线失败。故探活 10s 一次（本地 GET，成本可忽略），拉起后仍按
-60s 窗口复探；日志只在实际异常/恢复时写，不刷屏。
+以 HTTP 200 判活，连续恢复失败时告警。使用 python.exe + CREATE_NO_WINDOW，
+保证看板能正常输出日志。看护退出时保留看板。
 
 用法
 ----
@@ -50,8 +33,7 @@ LOG_PATH = DATA / "board_watchdog.log"
 BOARD_LOG = DATA / "board_server.log"
 
 BOARD_PORT = 8765
-# 2026-10-22：看板加了鉴权，/snapshot 现在返回 401 —— 探活必须改用免鉴权的
-# /api/health。否则看护器会把「活着的看板」判定成死，无限重启。
+# /snapshot 需要鉴权，免鉴权的 /api/health 用于本地探活。
 SNAPSHOT_URL = "http://127.0.0.1:%d/api/health" % BOARD_PORT
 HEALTH_URL = SNAPSHOT_URL       # 语义别名（老测试仍引用 SNAPSHOT_URL）
 PROBE_TIMEOUT = 5.0          # 单次探活超时（秒）。3s 太紧：看板刚起时首个请求
@@ -63,29 +45,23 @@ FAIL_LIMIT = 3               # 连续拉起失败多少次告警
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from process_info import pid_alive  # noqa: E402
+from watch_records import rotate_log, watchdog_log  # noqa: E402
 try:                          # 告警是尽力而为：notify 挂掉不能让看护瘫痪
     import notify  # noqa: E402
 except Exception:             # pragma: no cover - 环境异常兜底
     notify = None
 
-# 恒直连（同 notify）：urllib 默认吃系统代理，老大开 Clash 时探活会假死
+# 绕过系统代理，避免代理故障影响本机探活。
 _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
 def log(msg: str) -> None:
-    """打控制台 + 追加 data/board_watchdog.log（隐藏运行下文件日志是排查主渠道）。"""
-    with suppress(Exception):
-        print("[看板看护 %s] %s" % (time.strftime("%H:%M:%S"), msg), flush=True)
-    with suppress(Exception):
-        with open(LOG_PATH, "a", encoding="utf-8") as f:
-            f.write(time.strftime("[%Y-%m-%d %H:%M:%S] ") + msg + "\n")
+    watchdog_log("看板看护", LOG_PATH, msg)
 
-
-# ---------------------------------------------------------------- 探活 / 拉起
 
 def board_alive(timeout: float = PROBE_TIMEOUT,
                 url: str = SNAPSHOT_URL) -> bool:
-    """端口探活：GET /snapshot 返回 200 即活。唯一可信的判活方式。"""
+    """直连健康端点，只有 HTTP 200 表示正常。"""
     try:
         with _OPENER.open(url, timeout=timeout) as r:
             return int(getattr(r, "status", None) or r.getcode()) == 200
@@ -103,25 +79,21 @@ def resolve_python() -> str:
 
 def launch_board(python_exe: Optional[str] = None,
                  log_path: Optional[Path] = None) -> subprocess.Popen:
-    """隐藏拉起看板：python.exe + CREATE_NO_WINDOW（pythonw 会秒退，见模块头）。"""
+    """隐藏启动，日志不可写时回落到 DEVNULL，Popen 复制句柄后关闭父进程副本。"""
     exe = python_exe or resolve_python()
     path = Path(log_path) if log_path else BOARD_LOG
+    fh = subprocess.DEVNULL
+    with suppress(Exception):
+        fh = open(path, "ab", buffering=0)
     try:
-        fh: object = open(path, "ab", buffering=0)   # 看板只有启动横幅，留档即可
-    except Exception:
-        fh = subprocess.DEVNULL
-    try:
-        proc = subprocess.Popen(
-            [exe, str(BOARD_SCRIPT)],
-            cwd=str(ROOT),
+        return subprocess.Popen(
+            [exe, str(BOARD_SCRIPT)], cwd=str(ROOT),
             stdin=subprocess.DEVNULL, stdout=fh, stderr=fh,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     finally:
         with suppress(Exception):
-            if hasattr(fh, "close"):
-                fh.close()                            # Popen 已复制句柄给子进程
-    return proc
+            if fh is not subprocess.DEVNULL:
+                fh.close()
 
 
 def wait_until_alive(seconds: float = LAUNCH_WAIT, interval: float = LAUNCH_POLL,
@@ -168,23 +140,17 @@ def acquire_pidfile(path: Path = PIDFILE, alive: Callable[[int], bool] = pid_ali
     return True
 
 
-# ---------------------------------------------------------------- 决策核心
-
 class Guard:
-    """一轮 = 探活 → 死了拉起 → 复探 → 计数/告警。纯逻辑，依赖全可注入（便于单测）。"""
+    """探活、拉起、复探及连续失败计数。只报告通知通道已确认的送达。"""
 
     def __init__(self, probe: Callable[[], bool] = board_alive,
                  launch: Callable[[], object] = launch_board,
                  wait: Callable[[], bool] = wait_until_alive,
                  alert: Callable[..., bool] = alert_human,
                  fail_limit: int = FAIL_LIMIT):
-        self.probe = probe
-        self.launch = launch
-        self.wait = wait
-        self.alert = alert
-        self.fail_limit = fail_limit
-        self.fails = 0              # 连续「拉起后仍死」的次数
-        self.revives = 0            # 累计复活次数（便于日志/排障）
+        self.probe, self.launch, self.wait = probe, launch, wait
+        self.alert, self.fail_limit = alert, fail_limit
+        self.fails = self.revives = 0
 
     def _alert(self, text: str, key: str) -> bool:
         """告警是尽力而为：通道抛异常绝不能把看护循环打崩。"""
@@ -220,8 +186,9 @@ class Guard:
         log("拉起后复探 %.0fs 仍失败（连续 %d/%d）"
             % (LAUNCH_WAIT, self.fails, self.fail_limit))
         if self.fails >= self.fail_limit:
-            self._alert("[看板] 看护拉起 3 次仍失败，需人工介入", "board-watch")
-            log("已告警：连续 %d 次拉起无效；计数清零后继续重试" % self.fails)
+            sent = self._alert(f"[看板] 看护拉起 {self.fails} 次仍失败，需人工介入", "board-watch")
+            outcome = "已告警" if sent else "告警未确认送达"
+            log(f"{outcome}，连续 {self.fails} 次拉起无效，计数清零后继续重试")
             self.fails = 0
             return "need_human"
         return "revive_failed"
@@ -230,10 +197,7 @@ class Guard:
 # ---------------------------------------------------------------- main
 
 def _rotate_log(max_bytes: int = 5 * 1024 * 1024) -> None:
-    """日志超 5MB 轮转成 .old，防止无限膨胀（同 run_watchdog）。"""
-    with suppress(Exception):
-        if LOG_PATH.exists() and LOG_PATH.stat().st_size > max_bytes:
-            LOG_PATH.replace(LOG_PATH.with_suffix(".log.old"))
+    rotate_log(LOG_PATH, max_bytes)
 
 
 def main(argv: Optional[list] = None) -> int:
@@ -259,15 +223,9 @@ def main(argv: Optional[list] = None) -> int:
         log("已有看护器在跑（pid=%d），本实例退出（防双开）" % _read_pid(PIDFILE))
         return 0
 
-    def _terminate(signum, frame):
-        raise KeyboardInterrupt
-
     for sig_name in ("SIGINT", "SIGTERM"):
-        sig = getattr(signal, sig_name, None)
-        if sig is None:
-            continue
         with suppress(Exception):
-            signal.signal(sig, _terminate)
+            signal.signal(getattr(signal, sig_name), signal.default_int_handler)
 
     log("启动：探活 %s（每 %.0fs / 超时 %.0fs）｜拉起后复探 %.0fs｜连续 %d 次失败告警｜pid=%d"
         % (SNAPSHOT_URL, args.interval, PROBE_TIMEOUT, LAUNCH_WAIT, FAIL_LIMIT, os.getpid()))

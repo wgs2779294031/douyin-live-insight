@@ -33,7 +33,40 @@ PLATFORM_BILIBILI = "bilibili"
 EVENT_TYPES = ("danmaku", "enter", "like", "gift")
 
 
-class SourceAdapter(abc.ABC):
+class SourceBinding:
+    """Per-room resources shared by legacy clients and registered adapters."""
+
+    def __init__(self, cfg, storage, record_queue=None, shared_state=None,
+                 monitor=None) -> None:
+        self.cfg = cfg
+        self.storage = storage
+        # 下游旁路队列：可选；提供则每条 record 落盘后投递（满则丢弃）
+        self.record_queue = record_queue
+        # 可选共享容器：房间号解析成功后写 shared_state.room_id（LLM 人设卡用）
+        self.shared_state = shared_state
+        # v3.3 监控层旁路：可选 Monitor（抖音源接线；B站源接收但不使用）
+        self.monitor = monitor
+
+    def _share_room(self, room_id):
+        if self.shared_state is not None:
+            self.shared_state.room_id = str(room_id)
+
+    def _publish(self, raw, room_id):
+        # Count only after storage completes and the non-blocking fanout is attempted.
+        record = normalize_record(self.platform, raw, room_id=room_id)
+        write_record(self.storage, self.record_queue, record)
+        return record
+
+    @staticmethod
+    def _accept_open(ws, stopped):
+        # Close may have raced with the handshake while no socket was available.
+        if stopped.is_set():
+            ws.close()
+            return False
+        return True
+
+
+class SourceAdapter(SourceBinding, abc.ABC):
     """数据源适配器抽象基类。
 
     实现约定：
@@ -56,17 +89,6 @@ class SourceAdapter(abc.ABC):
     # 能力声明（子类必须覆盖）：键固定为 danmaku/enter/like/gift，值为 bool；
     # 基类保留空 dict 仅作占位，未覆盖即契约测试失败。
     capabilities: dict = {}
-
-    def __init__(self, cfg, storage, record_queue=None, shared_state=None,
-                 monitor=None) -> None:
-        self.cfg = cfg
-        self.storage = storage
-        # 下游旁路队列：可选；提供则每条 record 落盘后投递（满则丢弃）
-        self.record_queue = record_queue
-        # 可选共享容器：房间号解析成功后写 shared_state.room_id（LLM 人设卡用）
-        self.shared_state = shared_state
-        # v3.3 监控层旁路：可选 Monitor（抖音源接线；B站源接收但不使用）
-        self.monitor = monitor
 
     @abc.abstractmethod
     def run(self) -> None:

@@ -72,9 +72,7 @@ def freeze(output, source_manifest=None):
     modules, canonical = {}, {}
     for name in sorted(names):
         if name.endswith('.py') and not name.startswith(('tests/', 'web/', 'runtime-bootstrap/')):
-            module = name[:-3].replace('/', '.')
-            if module.endswith('.__init__'):
-                module = module[:-9]
+            module = name[:-3].replace('/', '.').removesuffix('.__init__')
             modules[module], canonical[name] = name, module
             if name.startswith('scripts/'):
                 modules.setdefault(Path(name).stem, name)
@@ -94,9 +92,7 @@ def freeze(output, source_manifest=None):
             if isinstance(node, ast.Import):
                 imports.update(item.name for item in node.names)
             elif isinstance(node, ast.ImportFrom):
-                base = node.module or ''
-                if node.level:
-                    base = importlib.util.resolve_name('.' * node.level + base, package)
+                base = importlib.util.resolve_name('.' * node.level + (node.module or ''), package)
                 imports.add(base)
                 imports.update(base + '.' + item.name for item in node.names)
         for imported in imports:
