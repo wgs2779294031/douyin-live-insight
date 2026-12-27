@@ -620,6 +620,110 @@ def test_late_old_heartbeat_failure_cannot_revoke_new_connection(sandbox, monkey
     assert len(sends) == 2
 
 
+def offline_bili(monkeypatch, events):
+    from sources import bilibili_web as bili
+
+    collector = bili.BilibiliWebAdapter(Config(web_rid="123"), SimpleNamespace())
+    collector.fetch_buvid3 = lambda: "synthetic"
+    collector._wbi_sign = lambda params: params
+    def token(*args, **kwargs):
+        events.append("token")
+        return SimpleNamespace(json=lambda: {"code": 0, "data": {
+            "token": "synthetic", "host_list": [{"host": "example.invalid", "wss_port": 443}]}})
+    monkeypatch.setattr(bili.requests, "get", token)
+    monkeypatch.setattr(bili, "threading", SimpleNamespace(
+        Thread=lambda **kwargs: SimpleNamespace(start=lambda: events.append("heartbeat"))))
+    return collector
+
+
+@pytest.mark.parametrize("platform", ["douyin", "bilibili"])
+@pytest.mark.parametrize("stage", ["resolve", "construct", "handshake"])
+def test_adapter_close_during_connection(sandbox, monkeypatch, platform, stage):
+    import client
+    events = []
+
+    def resolve():
+        events.append("resolve")
+        if stage == "resolve":
+            collector.close()
+        return "123", ""
+
+    if platform == "douyin":
+        def connected(value, connection):
+            if value:
+                events.append("connected")
+        collector = client.DanmuClient(Config(web_rid="123"), SimpleNamespace(),
+                                       shared_state=SimpleNamespace(set_live_connected=connected))
+        collector._resolve_room = resolve
+        collector._build_wss_url = lambda room: "wss://example.invalid"
+        collector._start_thread = lambda *args: events.append("heartbeat")
+        stop = collector._closed
+    else:
+        collector = offline_bili(monkeypatch, events)
+        collector.resolve_room_id = resolve
+        collector._backoff = 8
+        stop = collector._stop
+
+    class WS:
+        def __init__(self, url, on_open, **kwargs):
+            self.on_open = on_open
+            events.append("construct")
+            if stage == "construct":
+                collector.close()
+        def run_forever(self, **kwargs):
+            events.append("run")
+            collector.close()
+            events.append("late")
+            self.on_open(self)
+        def send(self, *args, **kwargs):
+            events.append("auth")
+        def close(self):
+            events.append("close")
+
+    monkeypatch.setattr(client.websocket, "WebSocketApp", WS)
+    monkeypatch.setattr(stop, "wait", lambda _: pytest.fail("unexpected reconnect"))
+    collector.run()
+    if stage == "resolve":
+        assert events == ["resolve"]
+    elif stage == "construct":
+        assert "construct" in events and not {"heartbeat", "run"}.intersection(events)
+    else:
+        assert events[-4:] == ["run", "close", "late", "close"]
+    if platform == "bilibili":
+        assert collector.last_reconnect_success is None and collector._backoff == 8
+
+
+def test_bili_disconnect_and_error_share_interruptible_backoff(sandbox, monkeypatch):
+    from sources import bilibili_web as bili
+    events, waits = [], []
+    collector = offline_bili(monkeypatch, events)
+    collector.resolve_room_id = lambda: None
+
+    def wait(delay):
+        waits.append(delay)
+        return len(waits) >= 8
+
+    class WS:
+        def __init__(self, url, on_open, **kwargs):
+            self.on_open = on_open
+        def run_forever(self):
+            if len(waits) == 6:
+                self.on_open(self)
+            elif len(waits) % 2:
+                raise OSError("synthetic disconnect")
+        def send(self, *args, **kwargs):
+            events.append("auth")
+        def close(self):
+            pass
+
+    monkeypatch.setattr(bili.websocket, "WebSocketApp", WS)
+    monkeypatch.setattr(collector._stop, "wait", wait)
+    collector.run()
+    assert waits == [1, 2, 4, 8, 16, 30, 1, 2]
+    assert collector._backoff == 2 and events.count("auth") == 1
+    assert events.count("token") == len(waits)
+
+
 def cleanup_case(monkeypatch, tmp_path, failures=(), available=True, notification_failures=()):
     events, states = [], []
     notification_failures = list(notification_failures)

@@ -288,6 +288,14 @@ class TestParseEvent:
 
 # ------------------------------------------------------------ _decode_pb 容错（v2.7.1）
 class TestDecodePbRobustness:
+    @pytest.mark.parametrize("tail", [
+        b"\x80", b"\x08\x80", b"\x12\x80", b"\x12\x05abc", b"\x19\x01", b"\x1d\x02",
+    ])
+    def test_partial_field_keeps_complete_values_in_order(self, tail):
+        # Two field-1 values with a fixed-width field between them, then UTF-8.
+        prefix = b"\x08\x96\x01\x1d\x00\x00\x00\x00\x08\x02\x12\x03" + "中".encode()
+        assert web_client._decode_pb(prefix + tail) == {1: [(0, 150), (0, 2)], 2: [(2, "中")]}
+
     def test_decode_pb_truncated_no_raise(self):
         # 截断 bytes 不抛异常，返回已解析部分
         import base64 as _b64

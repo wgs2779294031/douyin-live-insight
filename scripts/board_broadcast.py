@@ -20,7 +20,7 @@ from __future__ import annotations
 import json
 import queue
 import threading
-import time
+from contextlib import suppress
 
 QUEUE_SIZE = 2      # 只保留最新两帧：慢客户端拿到的是「稍微旧的现在」，不是积压
 
@@ -70,14 +70,10 @@ class Broadcaster:
                 q.put_nowait(item)
             except queue.Full:
                 # 丢最旧的一帧再塞：宁可少一帧，也不要让整个广播被一个慢客户端拖住
-                try:
+                with suppress(queue.Empty):
                     q.get_nowait()
-                except queue.Empty:
-                    pass
-                try:
+                with suppress(queue.Full):
                     q.put_nowait(item)
-                except queue.Full:
-                    pass
 
     @staticmethod
     def _dumps(obj) -> str:
@@ -87,13 +83,12 @@ class Broadcaster:
         """生成并广播一帧；返回快照 dict（测试可直接调）。"""
         snap = self.snapshot_fn()
         self._push(("snapshot", self._dumps(snap)))
+        feed = None
         if self.feed_fn is not None:
-            try:
+            with suppress(Exception):
                 feed = self.feed_fn()
-            except Exception:
-                feed = None
-            if feed:
-                self._push(("feed", self._dumps(feed)))
+        if feed:
+            self._push(("feed", self._dumps(feed)))
         self._frames += 1
         if self.ping_every and self._frames % self.ping_every == 0:
             self._push(("ping", ""))
@@ -142,13 +137,10 @@ def stream_to(send, broadcaster: Broadcaster, timeout: float = 30.0) -> None:
             try:
                 kind, data = q.get(timeout=timeout)
             except queue.Empty:
-                send(sse_frame(None, "ping"))
-                continue
+                kind, data = "ping", ""
             if kind == "ping":
                 send(sse_frame(None, "ping"))
-            elif kind == "snapshot":
-                send(sse_frame("snapshot", data))
             else:
-                send(sse_frame("feed", data))
+                send(sse_frame("snapshot" if kind == "snapshot" else "feed", data))
     finally:
         broadcaster.unsubscribe(q)

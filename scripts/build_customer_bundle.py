@@ -6,13 +6,11 @@ an installed customer tree as a product input and never downloads dependencies.
 from __future__ import annotations
 
 import argparse
-from contextlib import ExitStack
 import hashlib
 import json
 import os
 from pathlib import Path
 import stat
-import sys
 import zipfile
 
 try:
@@ -28,17 +26,7 @@ ROOT = Path(__file__).resolve().parents[1]
 def _row(path, *, limit=bundle.MAX_FILE):
     info = bundle.no_link(path)
     bundle.require(info.st_size <= limit, 'bundle_capacity')
-    digest = hashlib.sha256()
-    count = 0
-    with Path(path).open('rb') as stream:
-        bundle.require(bundle.signature(os.fstat(stream.fileno())) == bundle.signature(info), 'bundle_input_changed')
-        while chunk := stream.read(bundle.BLOCK):
-            count += len(chunk)
-            bundle.require(count <= info.st_size, 'bundle_input_changed')
-            digest.update(chunk)
-        bundle.require(bundle.signature(os.fstat(stream.fileno())) == bundle.signature(info), 'bundle_input_changed')
-    bundle.require(bundle.signature(bundle.no_link(path)) == bundle.signature(info), 'bundle_input_changed')
-    return {'bytes':count,'sha256':digest.hexdigest()}
+    return bundle.stream_file(path, info)
 
 
 def _payload_inventory(root):
@@ -50,22 +38,17 @@ def _payload_inventory(root):
     bundle.require(isinstance(rows, list) and len(rows) < bundle.MAX_FILES and isinstance(dirs, list)
         and len(dirs) < bundle.MAX_DIRS, 'bundle_capacity')
     files, aliases = {}, set()
-    for row in rows:
-        bundle.require(isinstance(row, dict) and set(row) == {'path','bytes','sha256'}, 'bundle_payload_invalid')
-        name = bundle.relative(row['path'])
-        bundle.require(name.casefold() not in aliases and type(row['bytes']) is int and 0 <= row['bytes'] <= bundle.MAX_FILE
-            and isinstance(row['sha256'], str) and bundle.HEX.fullmatch(row['sha256']), 'bundle_payload_invalid')
-        bundle.require(name.split('/')[0] in {'app','runtime','assets','notices','installation.json'}, 'bundle_stateful_payload_refused')
+    for name, row in bundle.file_rows(rows, aliases, payload=True):
+        bundle.require(name.split('/')[0] in bundle.PRODUCT_ROOTS | {'installation.json'}, 'bundle_stateful_payload_refused')
         if name.startswith('app/'):
             bundle.program_path(name.removeprefix('app/'))
         files[name] = row
-        aliases.add(name.casefold())
     normalized = set()
     for name in dirs:
         bundle.relative(name)
         if name.startswith('app/'):
             bundle.program_path(name.removeprefix('app/'))
-        bundle.require(name.casefold() not in aliases and name.split('/')[0] in {'app','runtime','assets','notices'},
+        bundle.require(name.casefold() not in aliases and name.split('/')[0] in bundle.PRODUCT_ROOTS,
             'bundle_payload_invalid')
         aliases.add(name.casefold())
         normalized.add(name)
@@ -96,13 +79,10 @@ def _manager_python(archive, lock, output):
             total += member.file_size
             bundle.require(member.file_size <= bundle.MAX_FILE and total <= 128 * bundle.BLOCK, 'bundle_capacity')
             destination = output/name
-            if member.is_dir():
-                parts = name.split('/')
-                bundle.make_directories(output, {'/'.join(parts[:i]) for i in range(1,len(parts)+1)})
-                continue
             parts = name.split('/')
-            bundle.make_directories(output, {'/'.join(parts[:i]) for i in range(1,len(parts))})
-            if name == 'python314._pth':
+            depth = len(parts) if member.is_dir() else len(parts) - 1
+            bundle.make_directories(output, {'/'.join(parts[:i]) for i in range(1, depth + 1)})
+            if member.is_dir() or name == 'python314._pth':
                 continue
             with bundle.guard_path(destination.parent), incoming.open(member) as source, destination.open('xb') as target:
                 count = 0
@@ -132,17 +112,7 @@ def create_zip(root, destination, files, directories):
                     entry = zipfile.ZipInfo(name, (1980,1,1,0,0,0))
                     entry.compress_type = zipfile.ZIP_DEFLATED
                     entry.external_attr = 0o100644 << 16
-                    digest, count = hashlib.sha256(), 0
-                    with (root/name).open('rb') as incoming, archive.open(entry, 'w', force_zip64=True) as outgoing:
-                        bundle.require(bundle.signature(os.fstat(incoming.fileno())) == bundle.signature(before), 'bundle_input_changed')
-                        while chunk := incoming.read(bundle.BLOCK):
-                            count += len(chunk)
-                            bundle.require(count <= row['bytes'], 'bundle_input_changed')
-                            digest.update(chunk)
-                            outgoing.write(chunk)
-                        bundle.require(bundle.signature(os.fstat(incoming.fileno())) == bundle.signature(before), 'bundle_input_changed')
-                    bundle.require(bundle.signature(bundle.no_link(root/name)) == bundle.signature(before)
-                        and count == row['bytes'] and digest.hexdigest() == row['sha256'], 'bundle_integrity_mismatch')
+                    bundle.stream_file(root/name, before, row, open_output=lambda: archive.open(entry, 'w', force_zip64=True))
         with destination.open('r+b') as stream:
             os.fsync(stream.fileno())
         with zipfile.ZipFile(destination) as archive:

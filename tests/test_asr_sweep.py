@@ -50,6 +50,19 @@ def pump(engine, clock, predicate, maximum=100, advance=1):
     assert predicate(), engine.snapshot()
 
 
+@pytest.mark.parametrize("mode", ["busy", "idle"])
+@pytest.mark.parametrize("write_time, remaining", [(1.5, 0.5), (2, 0), (3, 0)])
+def test_wait_includes_time_spent_publishing_status(tmp_path, mode, write_time, remaining):
+    clock = Clock()
+    engine = make(tmp_path, clock, publish=lambda summary: clock.advance(write_time))
+    if mode == "busy":
+        engine._busy_until = clock.mono + 2
+    else:
+        engine._root_done, engine._partial = True, False
+        engine._next_scan = clock.mono + 2
+    assert engine.step() == remaining
+
+
 def test_busy_preserves_two_sources_and_no_later_offline_event_is_needed(tmp_path):
     first, second = closed(tmp_path, "A"), closed(tmp_path, "B")
     clock, calls = Clock(), []
@@ -84,6 +97,58 @@ def test_busy_preserves_two_sources_and_no_later_offline_event_is_needed(tmp_pat
         engine.close()
 
 
+@pytest.mark.parametrize("cleanup", [False, True], ids=["batch", "cleanup"])
+def test_locked_probe_error_escapes_and_releases_writer(tmp_path, monkeypatch, cleanup):
+    from concurrent.futures import ThreadPoolExecutor
+
+    folder, name = closed(tmp_path)
+    engine = make(tmp_path, Clock(), cleanup_enabled=cleanup)
+    entry = {"folder": folder, "name": name}
+    failure = RuntimeError("generated probe failure")
+
+    def fail_probe(*_args, **_kwargs):
+        raise failure
+
+    def acquire_from_another_thread():
+        # A same-thread check could pass even if the reentrant lock leaked.
+        with results.writer(tmp_path):
+            return True
+
+    monkeypatch.setattr(engine, "_probe", fail_probe)
+    try:
+        with pytest.raises(RuntimeError) as caught:
+            if cleanup:
+                engine._cleanup_unit(entry)
+            else:
+                engine._batch([entry])
+        assert caught.value is failure
+        assert engine._active == 0 and not engine.path.exists()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            assert pool.submit(acquire_from_another_thread).result(timeout=5)
+    finally:
+        engine.close()
+
+
+def test_cleanup_rechecks_source_under_writer_after_discovery(tmp_path, monkeypatch):
+    from scripts import audio_cleanup
+
+    folder, name = closed(tmp_path)
+    assert results.process_segment(tmp_path, folder, name, recognized, "fake")["completed_now"]
+    assert results.rebuild_projection(tmp_path, folder)["projection_ready"]
+    engine = make(tmp_path, Clock(), cleanup_enabled=True)
+    monkeypatch.setattr(audio_cleanup, "cleanup_segment", lambda *_: pytest.fail("stale cleanup decision"))
+    try:
+        _, entry = engine._probe(folder, name)
+        assert engine._cleanup_ready(entry)
+        source = folder / name
+        source.write_bytes(b"changed after discovery")
+        engine._cleanup_unit(entry)
+        assert source.read_bytes() == b"changed after discovery"
+        assert not engine.path.exists()
+    finally:
+        engine.close()
+
+
 def test_projection_only_repairs_without_model_and_keeps_matching_pending(tmp_path):
     folder, name = closed(tmp_path)
     results.process_segment(tmp_path, folder, name, recognized, "old-location")
@@ -97,6 +162,77 @@ def test_projection_only_repairs_without_model_and_keeps_matching_pending(tmp_pa
         assert results.result_path(tmp_path, folder, name).read_bytes() == original
         assert results.attempt_path(tmp_path, folder, name).read_bytes() == intent
         assert engine.snapshot()["last_completed_at"] is not None
+    finally:
+        engine.close()
+
+
+def test_inline_then_standalone_projection_charge_once_per_failure(tmp_path, monkeypatch):
+    folder, name = closed(tmp_path)
+    clock, calls = Clock(), []
+    engine = make(tmp_path, clock, recognize=lambda path: calls.append(path) or recognized(path))
+    key = folder.name + "/" + name
+
+    def fail_projection(*_args):
+        raise results.ResultError("projection_failed")
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(results, "rebuild_projection", fail_projection)
+            for attempt in (1, 2):
+                engine.step()
+                record = audio.read_json(engine.path)["entries"][key]
+                assert record["attempts"] == record["lifetime"] == 1
+                assert record["projection_attempts"] == attempt
+                assert record["wait_seconds"] == engine.delays[attempt - 1]
+                assert record["last_error"] == "projection_failed"
+                engine.close()
+                clock.advance(record["wait_seconds"])
+                engine = make(tmp_path, clock, prepare_model=lambda: pytest.fail("repair loaded model"))
+        engine.step()
+        assert calls == [folder / name]
+        assert results.validate_success(tmp_path, folder, name)["projection_ready"]
+        assert audio.read_json(engine.path)["entries"] == {}
+    finally:
+        engine.close()
+
+
+@pytest.mark.parametrize("cancel", ["busy", "stop"])
+def test_cleanup_refund_restores_previous_attempt_and_deadline(tmp_path, monkeypatch, cancel):
+    from scripts import audio_cleanup
+
+    folder, name = closed(tmp_path)
+    assert results.process_segment(tmp_path, folder, name, recognized, "fake")["completed_now"]
+    assert results.rebuild_projection(tmp_path, folder)["projection_ready"]
+    clock, calls = Clock(), []
+    engine = make(tmp_path, clock, cleanup_enabled=True)
+
+    def cleanup(*_args):
+        calls.append(name)
+        return {"state": "pending", "reason": "cleanup_unconfirmed"} if len(calls) == 1 else {"state": "busy"}
+
+    monkeypatch.setattr(audio_cleanup, "cleanup_segment", cleanup)
+    try:
+        engine.step()
+        before = audio.read_json(engine.path)["cleanup"]
+        deadlines = dict(engine._cleanup_due)
+        assert len(before) == len(deadlines) == 1
+        clock.advance(engine.delays[0])
+        stopped = []
+        if cancel == "stop":
+            def stop_after_reservation():
+                if any(record["attempts"] == 2 for record in engine._cleanup_entries.values()):
+                    stopped.append(audio.read_json(engine.path)["cleanup"])
+                return bool(stopped)
+
+            engine.should_stop = stop_after_reservation
+        _, entry = engine._probe(folder, name, fresh=True)
+        engine._cleanup_unit(entry)
+        assert len(calls) == (1 if cancel == "stop" else 2)
+        if cancel == "stop":
+            assert next(iter(stopped[0].values()))["attempts"] == 2
+        assert engine._cleanup_entries == audio.read_json(engine.path)["cleanup"] == before
+        assert engine._cleanup_due == deadlines
+        assert (folder / name).exists()
     finally:
         engine.close()
 
@@ -155,6 +291,27 @@ def test_bad_evidence_and_legacy_do_not_load_model_or_starve_a_good_source(tmp_p
         engine.close()
 
 
+def test_snapshot_chooses_earliest_available_retry_across_budgets(tmp_path):
+    clock = Clock()
+    engine = make(tmp_path, clock)
+    try:
+        engine._due.update(text=1, later=60, earlier=25, expired=0)
+        for key in engine._due:
+            engine._cache[key] = {"category": "projection_pending" if key == "text" else "retryable"}
+            engine._entries[key] = {"attempts": 1, "projection_attempts": 0}
+        engine._entries["text"]["projection_attempts"] = engine.attempt_limit
+        engine._model_due = 15
+        summary = engine.snapshot()
+        assert summary["next_retry_at"] == clock.wall + 15
+        assert summary["next_condition"] == "explicit_retry_or_dependency_change"
+        engine._model["attempts"] = engine.attempt_limit
+        assert engine.snapshot()["next_retry_at"] == clock.wall + 25
+        clock.advance(60)
+        assert engine.snapshot()["next_retry_at"] is None
+    finally:
+        engine.close()
+
+
 def test_finite_retry_survives_restart_and_wall_clock_jumps(tmp_path):
     folder, name = closed(tmp_path)
     clock, calls = Clock(), []
@@ -189,6 +346,44 @@ def test_finite_retry_survives_restart_and_wall_clock_jumps(tmp_path):
         engine.close()
 
 
+@pytest.mark.parametrize("schema", [1, 2])
+def test_legacy_cooldown_without_error_does_not_block_another_segment(tmp_path, schema):
+    from scripts.asr_sweep import _sealed
+
+    clock, calls = Clock(), []
+    first = closed(tmp_path, "A")
+
+    def recognize(path):
+        calls.append((path.parent, path.name))
+        if calls[-1] == first:
+            raise ValueError("generated failure")
+        return recognized(path)
+
+    engine = make(tmp_path, clock, recognize=recognize)
+    try:
+        pump(engine, clock, lambda: len(calls) == 1)
+    finally:
+        engine.close()
+    record = audio.read_json(engine.path)
+    record.pop("checksum")
+    record["schema"] = schema
+    if schema == 1:
+        record.pop("cleanup")
+    for entry in record["entries"].values():
+        entry.pop("last_error")
+    audio.atomic_json(engine.path, _sealed(record))
+
+    second = closed(tmp_path, "B")
+    engine = make(tmp_path, clock, recognize=recognize)
+    try:
+        pump(engine, clock, lambda: second in calls, maximum=20)
+        assert calls == [first, second]
+        clock.advance(30)
+        pump(engine, clock, lambda: calls.count(first) == 2)
+    finally:
+        engine.close()
+
+
 def test_global_model_failure_has_one_budget_and_projection_still_completes(tmp_path):
     sources = [closed(tmp_path, "A"), closed(tmp_path, "B")]
     projected = closed(tmp_path, "C")
@@ -208,6 +403,26 @@ def test_global_model_failure_has_one_budget_and_projection_still_completes(tmp_
         assert engine.snapshot()["next_condition"] == "explicit_retry_or_dependency_change"
         raw = engine.path.read_text(encoding="utf-8")
         assert "private detail" not in raw
+    finally:
+        engine.close()
+
+
+def test_final_model_dependency_failure_blocks_recognition(tmp_path):
+    folder, name = closed(tmp_path)
+    loads = []
+
+    def dependency_token():
+        if loads:
+            raise OSError("generated dependency read failure after load")
+        return "before"
+
+    engine = make(tmp_path, Clock(), dependency_token=dependency_token, prepare_model=lambda: loads.append(1),
+                  recognize=lambda _: pytest.fail("missing final dependency confirmation"))
+    try:
+        engine.step()
+        assert loads == [1] and not engine._model_ready
+        assert audio.read_json(engine.path)["model"]["attempts"] == 1
+        assert not results.attempt_path(tmp_path, folder, name).exists()
     finally:
         engine.close()
 
@@ -418,3 +633,176 @@ def test_scope_changed_during_recognition_never_writes_retry_into_new_root(tmp_p
         assert not any(data.iterdir())
     finally:
         engine.close()
+
+
+@pytest.mark.parametrize("after_replace", [False, True])
+def test_failed_intent_does_not_occupy_the_only_retry_slot(tmp_path, monkeypatch, after_replace):
+    first = closed(tmp_path, "A")
+    target = results.attempt_path(tmp_path, *first)
+    clock, denied, calls = Clock(), [], []
+    replace = os.replace
+
+    def fail_intent(source, destination):
+        if Path(destination) == target:
+            denied.append(clock.mono)
+            if after_replace:
+                replace(source, destination)
+            raise PermissionError("generated intent write failure")
+        return replace(source, destination)
+
+    def recognize(path):
+        calls.append((path.parent, path.name))
+        return recognized(path)
+
+    engine = make(tmp_path, clock, recognize=recognize, retry_limit=1, scan_interval=1, verify_interval=.5)
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "replace", fail_intent)
+            pump(engine, clock, lambda: bool(denied))
+            second = closed(tmp_path, "B")
+            pump(engine, clock, lambda: second in calls, maximum=12)
+            for _ in range(5):
+                clock.advance()
+                engine.step()
+            assert calls == [second]
+            assert len(denied) == 1
+            assert target.exists() is after_replace
+            assert audio.read_json(engine.path)["entries"] == {}
+            assert engine.snapshot()["next_retry_at"] == 1000 + denied[0] + engine.delays[0]
+        clock.advance(engine.delays[0])
+        pump(engine, clock, lambda: first in calls)
+        assert calls == [second, first]
+        assert all(results.validate_success(tmp_path, *source)["cleanup_eligible"] for source in (first, second))
+    finally:
+        engine.close()
+
+    restarted = make(tmp_path, clock, recognize=recognize, retry_limit=1)
+    try:
+        pump(restarted, clock, lambda: restarted.snapshot()["scan"]["last_complete_at"] is not None)
+        assert calls == [second, first]
+    finally:
+        restarted.close()
+
+
+def test_restart_reclaims_only_an_exact_unused_source_reservation(tmp_path):
+    clock = Clock()
+    engine = make(tmp_path, clock)
+    empty = {"attempts": 0, "projection_attempts": 0, "lifetime": 0, "wait_seconds": 0,
+             "next_at": 0, "last_error": "", "source_token": "a" * 64}
+    retained = {
+        "old": {key: value for key, value in empty.items() if key != "last_error"},
+        "extended": dict(empty, extension=0),
+        "lifetime": dict(empty, lifetime=1),
+        "inference": dict(empty, attempts=1, lifetime=1),
+        "projection": dict(empty, projection_attempts=1),
+        "cooldown": dict(empty, wait_seconds=30, next_at=clock.wall + 30),
+        "error": dict(empty, last_error="source_unconfirmed"),
+    }
+    cleanup = {"source_id": "a" * 64, "generation": "b" * 32, "result_sha256": "c" * 64,
+               "attempts": 1, "lifetime": 1, "wait_seconds": 30, "next_at": clock.wall + 30,
+               "last_error": "cleanup_unconfirmed"}
+    try:
+        engine._entries = dict(retained, unused=empty)
+        engine._model.update(attempts=1, lifetime=1, last_error="model_unavailable")
+        engine._cleanup_entries[engine._cleanup_key(cleanup)] = cleanup
+        engine._save_state()
+        original = engine.path.read_bytes()
+    finally:
+        engine.close()
+
+    restarted = make(tmp_path, clock, retry_limit=len(retained) + 1)
+    try:
+        assert restarted.path.read_bytes() == original
+        assert restarted._entries == retained
+        assert set(restarted._due) == set(retained)
+        assert restarted._due["cooldown"] == clock.mono + 30
+        assert restarted._model == engine._model
+        assert restarted._cleanup_entries == engine._cleanup_entries
+        assert restarted._cleanup_due[engine._cleanup_key(cleanup)] == clock.mono + 30
+        source = closed(tmp_path)
+        pump(restarted, clock, lambda: results.validate_success(tmp_path, *source)["cleanup_eligible"])
+        assert audio.read_json(restarted.path)["entries"] == retained
+    finally:
+        restarted.close()
+
+
+def test_failed_preparation_preserves_the_previous_inference_budget(tmp_path, monkeypatch):
+    closed(tmp_path)
+    clock, calls, denied = Clock(), [], []
+
+    def fail_decode(path):
+        calls.append(path)
+        raise ValueError("generated decode failure")
+
+    def fail_prepare(*_args):
+        denied.append(clock.mono)
+        raise PermissionError("generated intent write failure")
+
+    engine = make(tmp_path, clock, recognize=fail_decode, attempt_limit=2)
+    try:
+        pump(engine, clock, lambda: len(calls) == 1)
+        saved = audio.read_json(engine.path)["entries"]
+        assert [entry["attempts"] for entry in saved.values()] == [1]
+        clock.advance(engine.delays[0])
+        with monkeypatch.context() as patch:
+            patch.setattr(results, "prepare_segment", fail_prepare)
+            pump(engine, clock, lambda: bool(denied))
+            assert engine.snapshot()["next_retry_at"] == clock.wall + engine.delays[0]
+            clock.advance(10)
+            engine.step()
+            assert len(denied) == 1
+            assert engine._entries == saved
+            assert audio.read_json(engine.path)["entries"] == saved
+    finally:
+        engine.close()
+
+    restarted = make(tmp_path, clock, recognize=fail_decode, attempt_limit=2)
+    try:
+        pump(restarted, clock, lambda: len(calls) == 2)
+        for _ in range(5):
+            clock.advance(600)
+            restarted.step()
+        assert len(calls) == 2
+        assert restarted.snapshot()["next_condition"] == "explicit_retry_or_dependency_change"
+    finally:
+        restarted.close()
+
+
+def test_oversized_closure_time_blocks_only_the_damaged_segment(tmp_path):
+    folder, bad = closed(tmp_path)
+    _, good = closed(tmp_path)
+    path = folder / audio.CLOSED / (Path(bad).stem + ".json")
+    audio.atomic_json(path, dict(audio.read_json(path), start_ts=10 ** 400))
+    original = path.read_bytes()
+    clock, calls = Clock(), []
+    engine = make(tmp_path, clock, recognize=lambda source: calls.append(source.name) or recognized(source))
+    try:
+        pump(engine, clock, lambda: engine.snapshot()["scan"]["last_complete_at"] is not None)
+        assert calls == [good]
+        assert results.validate_success(tmp_path, folder, good)["cleanup_eligible"]
+        assert engine.snapshot()["counts"]["blocked"] == 1
+        assert not results.attempt_path(tmp_path, folder, bad).exists()
+        assert path.read_bytes() == original and (folder / bad).exists()
+    finally:
+        engine.close()
+
+
+def test_oversized_retry_deadline_blocks_restart_without_resetting_budget(tmp_path):
+    source = closed(tmp_path)
+    clock = Clock()
+    engine = make(tmp_path, clock)
+    try:
+        engine._model.update(attempts=1, lifetime=1, wait_seconds=30, next_at=10 ** 400)
+        engine._save_state()
+        original = engine.path.read_bytes()
+    finally:
+        engine.close()
+    restarted = make(tmp_path, clock, prepare_model=lambda: pytest.fail("invalid budget loaded model"))
+    try:
+        restarted.step()
+        assert restarted.snapshot()["error"] == "retry_state_unavailable"
+        assert not restarted.retry()
+        assert restarted.path.read_bytes() == original
+        assert not results.attempt_path(tmp_path, *source).exists()
+    finally:
+        restarted.close()

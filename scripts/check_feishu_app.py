@@ -36,7 +36,6 @@
 from __future__ import annotations
 
 import argparse
-import json
 import os
 import sys
 import time
@@ -50,8 +49,12 @@ from feishu_sink import (  # noqa: E402
     FeishuConfigError,
     FeishuSinkConfig,
     TenantTokenProvider,
+    _api_response,
+    _auth_headers,
     build_row,
     build_record_payload,
+    field_type_code as _expected_type_code,
+    table_url,
     load_feishu_config,
     resolve_table_id,
     row_to_fields,
@@ -78,18 +81,7 @@ def _http(method: str, url: str, headers: Dict[str, str],
 
     resp = requests.request(method, url, headers=headers, json=payload,
                             timeout=timeout)
-    try:
-        body = resp.json()
-    except Exception:  # noqa: BLE001 - 网关 5xx 可能返回 HTML
-        body = {}
-    if not isinstance(body, dict):
-        body = {}
-    return int(resp.status_code), body
-
-
-def _auth_headers(token: str) -> Dict[str, str]:
-    return {"Authorization": f"Bearer {token}",
-            "Content-Type": "application/json; charset=utf-8"}
+    return _api_response(resp)  # 网关 5xx 可能返回 HTML
 
 
 def _api_transport(url: str, headers: Dict[str, str],
@@ -122,21 +114,18 @@ def _planned_targets(cfg_path: str, only_tag: Optional[str] = None
     rooms, multi = main_mod._resolve_rooms(cfg, args)
     fcfg = load_feishu_config(cfg_path)
 
-    targets: List[Tuple[Optional[str], str, str]] = []
-    if multi:
-        for i, room in enumerate(rooms):
-            tag = room.file_tag(i)
-            if only_tag and tag != only_tag:
-                continue
-            label = room.label or tag
-            targets.append((tag, f"{label}（{room.room_id}）",
-                            resolve_table_id(fcfg, tag)))
-    else:
+    if not multi:
         if only_tag:
             print(f"{_WARN} --tag {only_tag} 只对多房间模式有意义；"
                   f"当前配置没有 rooms 数组，忽略该参数")
         rid = getattr(cfg, "web_rid", "") or "(未填)"
-        targets.append((None, f"单房间（{rid}）", resolve_table_id(fcfg, None)))
+        return [(None, f"单房间（{rid}）", resolve_table_id(fcfg, None))], multi
+
+    targets = []
+    for i, room in enumerate(rooms):
+        tag = room.file_tag(i)
+        if not only_tag or tag == only_tag:
+            targets.append((tag, f"{room.label or tag}（{room.room_id}）", resolve_table_id(fcfg, tag)))
     return targets, multi
 
 
@@ -145,16 +134,7 @@ def _expected_fields() -> Dict[str, Any]:
 
     这样列清单永远和 build_row 同步，不会因为字段改名而失准。
     """
-    row = build_row({}, room_id="probe", platform="probe")
-    return row_to_fields(row)
-
-
-def _expected_type_code(value: Any) -> int:
-    if isinstance(value, bool):
-        return 7          # 复选框
-    if isinstance(value, (int, float)):
-        return 2          # 数字
-    return 1              # 多行文本
+    return row_to_fields(build_row({}, room_id="probe", platform="probe"))
 
 
 # ================================================================ 各步检查
@@ -202,11 +182,7 @@ def step1_config(cfg: FeishuSinkConfig, targets, multi: bool) -> bool:
 def step2_token(cfg: FeishuSinkConfig
                 ) -> Tuple[bool, Optional[TenantTokenProvider], Optional[str]]:
     print("\n[2] 凭证与权限（换取 tenant_access_token）")
-    provider = TenantTokenProvider(
-        app_id=cfg.app_id, app_secret=cfg.app_secret,
-        transport=_api_transport, api_base=cfg.api_base, timeout=cfg.timeout_seconds,
-        refresh_margin_seconds=cfg.token_refresh_margin_seconds,
-    )
+    provider = TenantTokenProvider.from_config(cfg, _api_transport)
     try:
         token = provider.get()
     except FeishuApiError as e:
@@ -224,28 +200,44 @@ def step2_token(cfg: FeishuSinkConfig
     return True, provider, token
 
 
+def _table_urls(cfg, targets, suffix):
+    for _, label, tid in targets:
+        print(f"    --- {label} → {tid} ---")
+        yield table_url(cfg, tid, suffix)
+
+
+def _table_request(cfg, token, method, url, payload=None, *, cleanup_id=None):
+    """自检不做重试。清理失败仅告警并给出记录号，避免重发探针。"""
+    action, network_error = {
+        "GET": ("读字段", "请求失败"),
+        "POST": ("写入", "写入请求异常"),
+        "DELETE": ("删除", "删除请求异常"),
+    }[method]
+    level = _WARN if cleanup_id else _BAD
+    note = f" → 请手动删 record_id={cleanup_id}" if cleanup_id else ""
+    try:
+        status, body = _http(method, url, _auth_headers(token), payload, cfg.timeout_seconds)
+    except Exception as e:
+        print(f"{level} {network_error}：{type(e).__name__}: {e}{note}")
+        return None
+    code = body.get("code")
+    if status == 200 and code == 0:
+        return body
+    print(f"{level} {action}失败：HTTP {status} code={code} msg={body.get('msg')!r}{note}")
+    if method == "POST":
+        _explain_write_error(code)
+    return None
+
+
 def step3_fields(cfg: FeishuSinkConfig, token: str, targets) -> bool:
     print("\n[3] 数据表字段核对（表 ID、应用是否已加入、列名与列类型）")
-    expected = _expected_fields()
+    expected = {key: _expected_type_code(value) for key, value in _expected_fields().items()}
     all_ok = True
-    for tag, label, tid in targets:
-        print(f"    --- {label} → {tid} ---")
-        url = (f"{cfg.api_base.rstrip('/')}/open-apis/bitable/v1/apps/"
-               f"{cfg.app_token}/tables/{tid}/fields?page_size=100")
-        try:
-            status, body = _http("GET", url, _auth_headers(token), None,
-                                 cfg.timeout_seconds)
-        except Exception as e:  # noqa: BLE001 - 网络层异常也要转成人话
-            print(f"{_BAD} 请求失败：{type(e).__name__}: {e}")
+    for url in _table_urls(cfg, targets, "fields?page_size=100"):
+        body = _table_request(cfg, token, "GET", url)
+        if body is None:
             all_ok = False
             continue
-
-        code = body.get("code")
-        if status != 200 or code != 0:
-            print(f"{_BAD} 读字段失败：HTTP {status} code={code} msg={body.get('msg')!r}")
-            all_ok = False
-            continue
-
         items = ((body.get("data") or {}).get("items")) or []
         actual = {str(it.get("field_name")): int(it.get("type") or 0)
                   for it in items if isinstance(it, dict)}
@@ -255,25 +247,19 @@ def step3_fields(cfg: FeishuSinkConfig, token: str, targets) -> bool:
         if missing:
             print(f"{_BAD} 缺 {len(missing)} 列：{'、'.join(missing)}")
             print("      照下面这份列清单在表里补列（列名必须逐字符一致）：")
-            for k, v in expected.items():
+            for k, want in expected.items():
                 mark = "缺" if k in missing else "有"
-                print(f"        [{mark}] {k:<26s} 应为 {_TYPE_NAMES[_expected_type_code(v)]}")
+                print(f"        [{mark}] {k:<26s} 应为 {_TYPE_NAMES[want]}")
             all_ok = False
         else:
             print(f"{_OK} {len(expected)} 列全部存在")
 
-        type_bad = []
-        for k, v in expected.items():
-            if k not in actual:
-                continue
-            want = _expected_type_code(v)
-            got = actual[k]
-            if got != want:
-                type_bad.append((k, _TYPE_NAMES.get(got, f"type={got}"),
-                                 _TYPE_NAMES[want]))
+        type_bad = [k for k, want in expected.items() if k in actual and actual[k] != want]
         if type_bad:
             print(f"{_WARN} {len(type_bad)} 列类型不一致（飞书可能报 1254015）：")
-            for k, got, want in type_bad[:10]:
+            for k in type_bad[:10]:
+                got = _TYPE_NAMES.get(actual[k], f"type={actual[k]}")
+                want = _TYPE_NAMES[expected[k]]
                 print(f"        {k:<26s} 线上是「{got}」，应为「{want}」")
         elif not missing:
             print(f"{_OK} 列类型与落盘值一致")
@@ -291,10 +277,7 @@ def step4_write(cfg: FeishuSinkConfig, provider: TenantTokenProvider, targets) -
     row["ts"] = int(time.time())          # 带真实时间，便于在表里找到
     row["date"] = time.strftime("%Y-%m-%d")
     all_ok = True
-    for tag, label, tid in targets:
-        print(f"    --- {label} → {tid} ---")
-        base = (f"{cfg.api_base.rstrip('/')}/open-apis/bitable/v1/apps/"
-                f"{cfg.app_token}/tables/{tid}/records")
+    for base in _table_urls(cfg, targets, "records"):
         try:
             token = provider.get()
         except Exception as e:  # noqa: BLE001
@@ -302,46 +285,18 @@ def step4_write(cfg: FeishuSinkConfig, provider: TenantTokenProvider, targets) -
             all_ok = False
             continue
 
-        # 幂等键：探针也带上，防超时重试插重复行
-        payload = build_record_payload(row)
-        try:
-            status, body = _http("POST", base, _auth_headers(token), payload,
-                                 cfg.timeout_seconds)
-        except Exception as e:  # noqa: BLE001
-            print(f"{_BAD} 写入请求异常：{type(e).__name__}: {e}")
+        body = _table_request(cfg, token, "POST", base, build_record_payload(row))
+        if body is None:
             all_ok = False
             continue
-
-        code = body.get("code")
-        if status != 200 or code != 0:
-            print(f"{_BAD} 写入失败：HTTP {status} code={code} msg={body.get('msg')!r}")
-            _explain_write_error(code)
-            all_ok = False
-            continue
-
-        rec = ((body.get("data") or {}).get("record")) or {}
+        rec = (body.get("data") or {}).get("record") or {}
         record_id = rec.get("record_id")
         print(f"{_OK} 写入成功 record_id={record_id}")
-
         if not record_id:
             print(f"{_WARN} 响应里没有 record_id，无法自动删除 —— "
                   f"请到表里搜 platform=probe 手动删掉这一行")
-            continue
-
-        durl = f"{base}/{record_id}"
-        try:
-            dstatus, dbody = _http("DELETE", durl, _auth_headers(token), None,
-                                   cfg.timeout_seconds)
-        except Exception as e:  # noqa: BLE001
-            print(f"{_WARN} 删除请求异常：{type(e).__name__}: {e} → "
-                  f"请手动删 record_id={record_id}")
-            continue
-        dcode = dbody.get("code")
-        if dstatus == 200 and dcode == 0:
+        elif _table_request(cfg, token, "DELETE", f"{base}/{record_id}", cleanup_id=record_id) is not None:
             print(f"{_OK} 探针已删除，表已复原")
-        else:
-            print(f"{_WARN} 删除失败：HTTP {dstatus} code={dcode} msg={dbody.get('msg')!r}"
-                  f" → 请手动删 record_id={record_id}")
     return all_ok
 
 

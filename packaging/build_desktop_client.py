@@ -3,20 +3,16 @@ from __future__ import annotations
 
 import argparse
 import hashlib
-import json
 import os
 from pathlib import Path
 import subprocess
-import sys
-import zipfile
 
-from bundle_inputs import (PackagingError, ValidatedBundle, digest_file, disjoint,
-                           fresh_path, json_bytes, ordinary, read_file, read_json_bytes, require)
+from bundle_inputs import (CLIENT_NAME, MANIFEST_TOKEN, PackagingError, ValidatedBundle,
+                           command_result, digest_file, disjoint, fresh_path, json_bytes,
+                           ordinary, read_file, read_json_bytes, require)
 
 ROOT = Path(__file__).absolute().parent
 SOURCE = ROOT / "desktop-client"
-CLIENT_NAME = "安装直播监控.exe"
-MANIFEST_TOKEN = "__BUNDLE_MANIFEST_SHA256__"
 SETUP_TOKEN = "__CUSTOMER_SETUP_SHA256__"
 REFERENCES = ("mscorlib.dll", "System.dll", "System.Core.dll", "System.Drawing.dll",
               "System.Windows.Forms.dll", "System.Web.Extensions.dll",
@@ -39,13 +35,9 @@ def build(bundle, bundle_sha256, output_dir, *, compiler=None, run_harness=False
     backend = raw_sources["ClientBackend.cs"].decode("utf-8-sig")
     require(backend.count(MANIFEST_TOKEN) == backend.count(SETUP_TOKEN) == 1, "binding_template_invalid")
     with ValidatedBundle(bundle_path, bundle_sha256) as archive:
-        manifest_sha, setup_sha = archive.manifest_sha256, archive.setup_sha256
-        manifest_version, manifest_channel = archive.manifest["version"], archive.manifest["channel"]
-    bound = backend.replace(MANIFEST_TOKEN, manifest_sha).replace(SETUP_TOKEN, setup_sha).encode("utf-8")
-    receipt = {"schema": 1, "kind": "desktop_client_build", "ok": False,
-               "bundle_sha256": bundle_sha256, "bundle_manifest_sha256": manifest_sha,
-               "setup_sha256": setup_sha, "bundle_version": manifest_version,
-               "bundle_channel": manifest_channel,
+        binding = archive.binding()
+    bound = backend.replace(MANIFEST_TOKEN, binding["bundle_manifest_sha256"]).replace(SETUP_TOKEN, binding["setup_sha256"]).encode("utf-8")
+    receipt = {"schema": 1, "kind": "desktop_client_build", "ok": False, **binding,
                "compiler": {"name": compiler.name, "sha256": digest_file(compiler, allow_hardlinks=True)},
                "sources": {name: {"template_sha256": hashlib.sha256(raw).hexdigest()}
                            for name, raw in raw_sources.items()},
@@ -62,15 +54,19 @@ def build(bundle, bundle_sha256, output_dir, *, compiler=None, run_harness=False
     env["PATH"] = str(Path(os.environ.get("SystemRoot", "C:/Windows")) / "System32")
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
+    def run_logged(label, args, timeout, *, env=None):
+        result = subprocess.run(args, cwd=output, env=env, capture_output=True, timeout=timeout, creationflags=flags)
+        (output / (label + ".stdout.txt")).write_bytes(result.stdout)
+        (output / (label + ".stderr.txt")).write_bytes(result.stderr)
+        return result
+
     def compile_one(name, target, main, filenames):
         executable = output / name
         args = [str(compiler), "/nologo", "/noconfig", "/nostdlib+", "/optimize+", "/debug-", "/codepage:65001",
                 "/platform:x64", "/target:" + target, "/main:" + main, "/out:" + str(executable),
                 *("/reference:" + str(path) for path in references),
                 *(str(sources_out / filename) for filename in filenames)]
-        result = subprocess.run(args, cwd=output, env=env, capture_output=True, timeout=90, creationflags=flags)
-        (output / (name + ".stdout.txt")).write_bytes(result.stdout)
-        (output / (name + ".stderr.txt")).write_bytes(result.stderr)
+        result = run_logged(name, args, 90, env=env)
         require(result.returncode == 0, "desktop_compile_failed")
         return executable
 
@@ -86,10 +82,7 @@ def build(bundle, bundle_sha256, output_dir, *, compiler=None, run_harness=False
             disjoint(SOURCE, scratch)
             # The harness only creates redirected shortcuts and synthetic owners
             # under this fresh scratch root. It never runs CustomerSetup.exe.
-            result = subprocess.run([str(harness), str(scratch), str(bundle_path)], cwd=output,
-                                    capture_output=True, timeout=120, creationflags=flags)
-            (output / "harness.stdout.txt").write_bytes(result.stdout)
-            (output / "harness.stderr.txt").write_bytes(result.stderr)
+            result = run_logged("harness", [str(harness), str(scratch), str(bundle_path)], 120)
             parsed = read_json_bytes(result.stdout)
             require(isinstance(parsed, dict) and isinstance(parsed.get("cases"), list), "harness_result_invalid")
             receipt["harness"] = {"requested": True, "returncode": result.returncode,
@@ -115,15 +108,11 @@ def main(argv=None):
     parser.add_argument("--compiler", help="Explicit .NET Framework csc.exe, otherwise the system Framework64 compiler")
     parser.add_argument("--run-harness", action="store_true")
     parser.add_argument("--harness-root", help="Optional new short path whose final component starts with proof-")
-    args = parser.parse_args(argv)
-    try:
-        receipt = build(args.bundle, args.bundle_sha256, args.output_dir, compiler=args.compiler,
-                        run_harness=args.run_harness, harness_root=args.harness_root)
-        result = {"ok": True, "client": receipt["client"], "harness": receipt["harness"]}
-    except (OSError, ValueError, KeyError, zipfile.BadZipFile, subprocess.SubprocessError) as error:
-        result = {"ok": False, "code": str(error) if isinstance(error, PackagingError) else "desktop_build_failed"}
-    print(json.dumps(result, ensure_ascii=True))
-    return 0 if result["ok"] else 1
+    def summary(**options):
+        receipt = build(**options)
+        return {"ok": True, "client": receipt["client"], "harness": receipt["harness"]}
+
+    return command_result(summary, parser.parse_args(argv), "desktop_build_failed", subprocess.SubprocessError)
 
 
 if __name__ == "__main__":

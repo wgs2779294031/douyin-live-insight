@@ -1,3 +1,10 @@
+export const PRICE_AMOUNT = /^(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/
+export const CURRENCY = /^[A-Z]{3,8}$/
+
+export function fmtCount(value, fallback = '未知') {
+  return Number.isSafeInteger(value) && value >= 0 ? value.toLocaleString('zh-CN') : fallback
+}
+
 export function fmtN(n) {
   if (n == null) return '—'
   if (n >= 1e8) return (n / 1e8).toFixed(1) + '亿'
@@ -5,8 +12,8 @@ export function fmtN(n) {
   return String(n)
 }
 
-export function fmtTime(ts) {
-  if (!ts) return '—'
+export function fmtTime(ts, fallback = '—') {
+  if (!ts) return fallback
   return new Date(ts * 1000).toTimeString().slice(0, 8)
 }
 

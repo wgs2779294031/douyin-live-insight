@@ -1,4 +1,5 @@
-import { reactive, readonly } from 'vue'
+import { onMounted, onUnmounted, reactive, readonly } from 'vue'
+import { fmtCount as count, PRICE_AMOUNT, CURRENCY } from './utils.js'
 
 /**
  * 全局状态：一个 reactive 单例。只有 user / snapshot / conn 三块，
@@ -26,6 +27,12 @@ export function useBoard() {
   return readonly(state)
 }
 
+export function useInterval(callback, delay) {
+  let timer
+  onMounted(() => { timer = setInterval(callback, delay) })
+  onUnmounted(() => clearInterval(timer))
+}
+
 export function setAuthLostHandler(fn) {
   onAuthLost = fn
 }
@@ -37,15 +44,24 @@ function requestError(message, status = 0, code = '') {
   return error
 }
 
-function accessLost(status, generation = accessGeneration) {
-  if (generation !== accessGeneration) return
+function resetConnection() {
   ++accessGeneration
   localWriteToken = ''
   taskReadConfirmed = false
   stopSSE()
+  return accessGeneration
+}
+
+function clearIdentity() {
   state.user = null
   state.role = ''
   state.snapshot = null
+}
+
+function accessLost(status, generation = accessGeneration) {
+  if (generation !== accessGeneration) return
+  resetConnection()
+  clearIdentity()
   state.accessState = state.accessMode === 'local' ? 'expired' : 'login'
   state.accessError = state.accessMode === 'local'
     ? '本地会话已失效，请重新连接。刚才的操作不会自动重试，请连接后核对状态。' : ''
@@ -54,10 +70,7 @@ function accessLost(status, generation = accessGeneration) {
 
 function connectionLost(generation = accessGeneration) {
   if (generation !== accessGeneration) return
-  ++accessGeneration
-  localWriteToken = ''
-  taskReadConfirmed = false
-  stopSSE()
+  resetConnection()
   state.accessState = 'error'
   state.accessError = '暂时无法连接看板，请确认本地应用仍在运行后重新连接。刚才的操作不会自动重试。'
 }
@@ -77,16 +90,11 @@ export async function fetchMe() {
 
 /** Explicit initial connect/reconnect. Never repeat a prior business request. */
 export async function initializeAccess() {
-  const generation = ++accessGeneration
-  localWriteToken = ''
-  taskReadConfirmed = false
   lastAuthCheck = 0
-  stopSSE()
+  const generation = resetConnection()
   state.accessState = 'loading'
   state.accessError = ''
-  state.user = null
-  state.role = ''
-  state.snapshot = null
+  clearIdentity()
   try {
     const response = await fetch('/api/access', { cache: 'no-store', credentials: 'same-origin' })
     if (!response.ok) throw requestError('无法读取看板访问模式（' + response.status + '）', response.status)
@@ -95,8 +103,7 @@ export async function initializeAccess() {
     if (generation !== accessGeneration) return false
     state.accessMode = access.mode
     if (access.mode === 'local') {
-      const session = await fetch('/api/local/session', { method: 'POST', cache: 'no-store',
-        credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: '{}' })
+      const session = await fetch('/api/local/session', { ...jsonBody({}), cache: 'no-store', credentials: 'same-origin' })
       if (!session.ok) throw requestError('无法建立本地会话（' + session.status + '）', session.status)
       const me = await session.json()
       if (generation !== accessGeneration) return false
@@ -122,12 +129,7 @@ export async function initializeAccess() {
 
 export async function login(username, password) {
   if (state.accessMode !== 'account') throw requestError('当前访问模式不使用账号登录')
-  const r = await fetch('/api/login', {
-    method: 'POST',
-    cache: 'no-store',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ username, password })
-  })
+  const r = await fetch('/api/login', { ...jsonBody({ username, password }), cache: 'no-store' })
   if (!r.ok) {
     const body = await r.json().catch(() => ({}))
     throw new Error(body.error || '登录失败（' + r.status + '）')
@@ -147,9 +149,7 @@ export async function logout() {
     /* 忽略：清本地态即可 */
   }
   stopSSE()
-  state.user = null
-  state.role = ''
-  state.snapshot = null
+  clearIdentity()
   state.accessState = 'login'
 }
 
@@ -202,6 +202,10 @@ export function startSSE() {
 
 // ---------------- 通用请求 ----------------
 
+function jsonBody(body, method = 'POST') {
+  return { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }
+}
+
 async function jsonFetch(url, options) {
   const generation = accessGeneration
   const method = (options?.method || 'GET').toUpperCase()
@@ -246,35 +250,18 @@ async function jsonFetch(url, options) {
   return r.json()
 }
 
-async function reviewTaskFetch(url, options) {
-  const controller = new AbortController()
-  const timer = setTimeout(() => controller.abort(), 12000)
-  try {
-    return await jsonFetch(url, { ...(options || {}), signal: controller.signal })
-  } finally {
-    clearTimeout(timer)
-  }
-}
-
-async function browserLoginFetch(options) {
-  const controller = new AbortController()
-  const timer = setTimeout(() => controller.abort(), options?.method === 'POST' ? 20000 : 6000)
-  try {
-    return await jsonFetch('/api/browser-login', { ...(options || {}), signal: controller.signal })
-  } finally {
-    clearTimeout(timer)
-  }
-}
-
-async function asrFetch(options = {}) {
+async function timedFetch(url, timeout, options = {}, handleError) {
   const controller = new AbortController()
   const external = options.signal
+  let timedOut = false
   const abort = () => controller.abort()
-  if (external?.aborted) controller.abort()
+  if (external?.aborted) abort()
   else external?.addEventListener('abort', abort, { once: true })
-  const timer = setTimeout(abort, 6000)
+  const timer = setTimeout(() => { timedOut = true; abort() }, timeout)
   try {
-    return await jsonFetch('/api/asr', { ...options, signal: controller.signal })
+    return await jsonFetch(url, { ...options, signal: controller.signal })
+  } catch (error) {
+    throw handleError ? handleError(error, timedOut, controller.signal.aborted) : error
   } finally {
     clearTimeout(timer)
     external?.removeEventListener('abort', abort)
@@ -285,26 +272,15 @@ async function asrFetch(options = {}) {
 async function materialsFetch(url, options = {}) {
   if (state.accessMode !== 'local') throw requestError('本地材料仅在客户本地应用中可用', 0, 'materials_local_only')
   const generation = accessGeneration
-  const controller = new AbortController()
-  const external = options.signal
-  let timedOut = false
-  const abort = () => controller.abort()
-  if (external?.aborted) abort()
-  else external?.addEventListener('abort', abort, { once: true })
-  const timer = setTimeout(() => { timedOut = true; abort() }, options.method === 'POST' ? 45000 : 6000)
-  try {
-    const result = await jsonFetch(url, { ...options, signal: controller.signal })
-    if (generation !== accessGeneration) throw requestError('材料请求所属连接已失效', 0, 'materials_stale')
-    return result
-  } catch (error) {
-    const code = timedOut ? 'materials_timeout' : controller.signal.aborted ? 'materials_aborted'
+  const timeout = options.method === 'POST' ? 45000 : 6000
+  const result = await timedFetch(url, timeout, options, (error, timedOut, aborted) => {
+    const code = timedOut ? 'materials_timeout' : aborted ? 'materials_aborted'
       : error.code || error.result?.code
-    throw requestError('材料请求未确认，请只读核对状态', error.status || 0,
+    return requestError('材料请求未确认，请只读核对状态', error.status || 0,
       typeof code === 'string' && /^[a-z][a-z0-9_]{0,63}$/.test(code) ? code : 'materials_unavailable')
-  } finally {
-    clearTimeout(timer)
-    external?.removeEventListener('abort', abort)
-  }
+  })
+  if (generation !== accessGeneration) throw requestError('材料请求未确认，请只读核对状态', 0, 'materials_stale')
+  return result
 }
 
 function materialsParams(filters, names) {
@@ -326,16 +302,18 @@ export const materialsAPI = {
     + materialsParams(filters, ['view', 'room', 'date', 'platform', 'stream', 'time_from', 'time_until', 'cursor', 'limit']),
   { signal: options.signal }),
   refresh: (requestId, options = {}) => materialsFetch('/api/materials/refresh', {
-    method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ request_id: requestId }), signal: options.signal
+    ...jsonBody({ request_id: requestId }), signal: options.signal
   })
 }
 
 // Presentation only: totals and currency amounts are computed by the read API.
 export function usageDisplay(summary) {
-  const count = (value) => Number.isSafeInteger(value) && value >= 0 ? value.toLocaleString('zh-CN') : '未知'
   if (!summary?.scope || !summary?.totals || !summary?.coverage) return { available: false }
-  const totals = summary.totals, coverage = summary.coverage, scope = summary.scope
+  const { totals, coverage, scope } = summary
+  const breakdown = (rows, identity) => (Array.isArray(rows) ? rows : []).map((row) => ({
+    ...identity(row), attempts: count(row.sdk_attempts),
+    input: count(row.known_prompt_tokens), output: count(row.known_completion_tokens)
+  }))
   const labels = { complete: '已记录指标内的 usage 完整', partial: 'usage 仅部分已知',
     unknown: 'usage 未知', no_records: '没有用量记录' }
   const gaps = [['unknown_usage_records', 'usage 未知记录'], ['legacy_records', '旧口径记录'],
@@ -344,8 +322,8 @@ export function usageDisplay(summary) {
     .map(([field, label]) => `${label} ${count(coverage[field])}`)
   if (coverage.pending_task) gaps.push('任务仍有待确认的发送阶段，任务状态与费用覆盖分别判断')
   const estimates = (Array.isArray(summary.estimates) ? summary.estimates : []).map((row) => ({
-    currency: /^[A-Z]{3,8}$/.test(row.currency) ? row.currency : '币种未知',
-    amount: typeof row.amount === 'string' && /^(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(row.amount) ? row.amount : '未知',
+    currency: CURRENCY.test(row.currency) ? row.currency : '币种未知',
+    amount: typeof row.amount === 'string' && PRICE_AMOUNT.test(row.amount) ? row.amount : '未知',
     partial: row.partial !== false,
     versions: Array.isArray(row.price_versions) ? row.price_versions.filter((v) => typeof v === 'string') : [],
     snapshots: (Array.isArray(row.price_snapshots) ? row.price_snapshots : []).map((snapshot) => ({
@@ -363,55 +341,35 @@ export function usageDisplay(summary) {
     knownRecords: count(coverage.known_usage_records), estimates,
     probeRecords: count(summary.diagnostics?.probe_records), testRecords: count(summary.diagnostics?.test_records),
     diagnosticsExcluded: summary.diagnostics?.excluded === true,
-    days: (Array.isArray(summary.by_call_date) ? summary.by_call_date : []).map((row) => ({
-      day: row.call_date, attempts: count(row.sdk_attempts), input: count(row.known_prompt_tokens), output: count(row.known_completion_tokens)
-    })),
-    providers: (Array.isArray(summary.by_provider) ? summary.by_provider : []).map((row) => ({
-      provider: row.provider, model: row.model, records: count(row.metric_records), attempts: count(row.sdk_attempts),
-      input: count(row.known_prompt_tokens), output: count(row.known_completion_tokens)
+    days: breakdown(summary.by_call_date, (row) => ({ day: row.call_date })),
+    providers: breakdown(summary.by_provider, (row) => ({
+      provider: row.provider, model: row.model, records: count(row.metric_records)
     })) }
 }
 
 export const api = {
   feishuNotifications: () => jsonFetch('/api/notifications/feishu'),
-  feishuNotificationAction: async (body) => {
-    const controller = new AbortController()
-    const timer = setTimeout(() => controller.abort(), 25000)
-    try {
-      return await jsonFetch('/api/notifications/feishu', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body), signal: controller.signal
-      })
-    } finally { clearTimeout(timer) }
-  },
-  asrStatus: (options = {}) => asrFetch(options),
-  asrRetry: (options = {}) => asrFetch({ ...options, method: 'POST',
-    headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'retry' }) }),
-  asrSetLimit: (limit, options = {}) => asrFetch({ ...options, method: 'POST',
-    headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'set_limit', limit }) }),
-  browserLoginStatus: () => browserLoginFetch(),
-  browserLoginAction: (action, tag) => browserLoginFetch({
-    method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ action, ...(action === 'check' ? { tag } : {}) })
-  }),
+  feishuNotificationAction: async (body) => timedFetch('/api/notifications/feishu', 25000, jsonBody(body)),
+  asrStatus: (options = {}) => timedFetch('/api/asr', 6000, options),
+  asrRetry: (options = {}) => timedFetch('/api/asr', 6000, { ...options, ...jsonBody({ action: 'retry' }) }),
+  asrSetLimit: (limit, options = {}) =>
+    timedFetch('/api/asr', 6000, { ...options, ...jsonBody({ action: 'set_limit', limit }) }),
+  browserLoginStatus: () => timedFetch('/api/browser-login', 6000),
+  browserLoginAction: (action, tag) =>
+    timedFetch('/api/browser-login', 20000, jsonBody(action === 'check' ? { action, tag } : { action })),
   llmUsage: (filters = {}) => {
     const query = new URLSearchParams()
     for (const name of ['call_date', 'tag', 'task_id', 'data_date', 'purpose']) {
       if (filters[name] !== undefined && filters[name] !== null && filters[name] !== '') query.set(name, String(filters[name]))
     }
-    return reviewTaskFetch('/api/llm/usage?' + query)
+    return timedFetch('/api/llm/usage?' + query, 12000)
   },
   llmPrices: () => jsonFetch('/api/llm/prices'),
-  llmSavePrices: (body) => jsonFetch('/api/llm/prices', {
-    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body)
-  }),
+  llmSavePrices: (body) => jsonFetch('/api/llm/prices', jsonBody(body)),
   reviewDates: () => jsonFetch('/api/review/dates'),
   reviewTags: (date) => jsonFetch('/api/review/tags?date=' + encodeURIComponent(date)),
-  reviewBackfill: (tag, date, force, requestId) => reviewTaskFetch('/api/review/backfill', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ tag, date, force: !!force, request_id: requestId })
-  }),
+  reviewBackfill: (tag, date, force, requestId) =>
+    timedFetch('/api/review/backfill', 12000, jsonBody({ tag, date, force: !!force, request_id: requestId })),
   reviewBackfillStatus: (tag, date, { taskId = '', requestId = '', userInitiated = false } = {}) => {
     if (state.accessMode === 'local' && !taskReadConfirmed) {
       if (!userInitiated || state.accessState !== 'ready') {
@@ -419,55 +377,21 @@ export const api = {
       }
       taskReadConfirmed = true
     }
-    return reviewTaskFetch('/api/review/backfill?tag=' + encodeURIComponent(tag)
+    return timedFetch('/api/review/backfill?tag=' + encodeURIComponent(tag)
       + '&date=' + encodeURIComponent(date)
       + (taskId ? '&task_id=' + encodeURIComponent(taskId) : '')
-      + (requestId ? '&request_id=' + encodeURIComponent(requestId) : ''))
+      + (requestId ? '&request_id=' + encodeURIComponent(requestId) : ''), 12000)
   },
   review: (date, tag) =>
     jsonFetch('/api/review?date=' + encodeURIComponent(date) + '&tag=' + encodeURIComponent(tag)),
   llm: () => jsonFetch('/api/llm'),
-  llmSettings: (body) => jsonFetch('/api/llm/settings', {
-    method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body)
-  }),
-  llmDeleteKey: (provider) => jsonFetch('/api/llm/key/delete', {
-    method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ provider })
-  }),
-  llmTest: async (body) => {
-    const controller = new AbortController()
-    const timer = setTimeout(() => controller.abort(), 12000)
-    try {
-      return await jsonFetch('/api/llm/test', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body), signal: controller.signal
-      })
-    } finally {
-      clearTimeout(timer)
-    }
-  },
-  llmGate: (enabled) => jsonFetch('/api/llm/gate', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ enabled: !!enabled })
-  }),
-  llmProvider: (provider) => jsonFetch('/api/llm/provider', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ provider })
-  }),
-  llmBudget: (capTokens) => jsonFetch('/api/llm/budget', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ cap_tokens: capTokens })
-  }),
-  passwd: (oldPwd, newPwd) =>
-    jsonFetch('/api/passwd', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ old: oldPwd, new: newPwd })
-    }),
+  llmSettings: (body) => jsonFetch('/api/llm/settings', jsonBody(body)),
+  llmDeleteKey: (provider) => jsonFetch('/api/llm/key/delete', jsonBody({ provider })),
+  llmTest: async (body) => timedFetch('/api/llm/test', 12000, jsonBody(body)),
+  llmGate: (enabled) => jsonFetch('/api/llm/gate', jsonBody({ enabled: !!enabled })),
+  llmProvider: (provider) => jsonFetch('/api/llm/provider', jsonBody({ provider })),
+  llmBudget: (capTokens) => jsonFetch('/api/llm/budget', jsonBody({ cap_tokens: capTokens })),
+  passwd: (oldPwd, newPwd) => jsonFetch('/api/passwd', jsonBody({ old: oldPwd, new: newPwd })),
 
   // ---- 主播管理（P6）----
   anchors: () => jsonFetch('/api/anchors'),
@@ -480,18 +404,9 @@ export const api = {
       '&persist=' + (persist ? 1 : 0), { method: 'POST' }),
   anchorRestart: (tag) =>
     jsonFetch('/api/anchors/restart?tag=' + encodeURIComponent(tag), { method: 'POST' }),
-  anchorAdd: (body) =>
-    jsonFetch('/api/anchors', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body)
-    }),
+  anchorAdd: (body) => jsonFetch('/api/anchors', jsonBody(body)),
   anchorUpdate: (tag, body) =>
-    jsonFetch('/api/anchors?tag=' + encodeURIComponent(tag), {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body)
-    }),
+    jsonFetch('/api/anchors?tag=' + encodeURIComponent(tag), jsonBody(body, 'PATCH')),
   anchorDelete: (tag) =>
     jsonFetch('/api/anchors?tag=' + encodeURIComponent(tag) + '&confirm=' + encodeURIComponent(tag),
       { method: 'DELETE' })

@@ -7,7 +7,6 @@ an unverified PID or deleting their durable work.
 from __future__ import annotations
 
 import argparse
-import copy
 import importlib.util
 import json
 import os
@@ -19,22 +18,26 @@ import subprocess
 import sys
 import threading
 import time
-import urllib.request
+from contextlib import closing
+from functools import partial
+from http.client import HTTPConnection
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 from scripts.local_installation import (bootstrap_installed, bootstrap_entry, installed_child_environment,
-    validate_installed_context, bind_customer_context, installed_launcher_command)
+    validate_installed_context, bind_customer_context, installed_launcher_command, launcher_arguments, _CLI_PATHS)
 bootstrap_entry()
 from scripts import asr_capacity
-from file_lock import FileLock
-from backfill_tasks import process_identity, process_parent_pid
+from file_lock import FileLock, atomic_stream
+from scripts.process_info import process_identity, process_parent_pid
+from scripts.record_io import observed_by
 from local_autostart import instance_id, manage as autostart_manage
 from local_process import OwnedProcess, listener_pid, same_identity
 
 
 BROWSER_START_TIMEOUT_SECONDS = 60
+_ROLE_KINDS = ("watch", "record")
 
 
 class AppError(ValueError):
@@ -46,28 +49,23 @@ def atomic_json(path, value):
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.parent.is_symlink():
         raise AppError("runtime_path_unavailable")
-    temporary = path.with_name(path.name + "." + secrets.token_hex(8) + ".tmp")
-    try:
-        with temporary.open("x", encoding="utf-8", newline="\n") as handle:
-            json.dump(value, handle, ensure_ascii=False, allow_nan=False)
-            handle.flush()
-            os.fsync(handle.fileno())
-        with FileLock(path):
-            if path.is_symlink():
+
+    def replace(temporary, target):
+        with FileLock(target):
+            if target.is_symlink():
                 raise AppError("runtime_path_unavailable")
+            # An outside Windows reader can briefly deny delete sharing.
             deadline = time.monotonic() + 2.0
             while True:
                 try:
-                    os.replace(temporary, path)
-                    break
+                    return os.replace(temporary, target)
                 except PermissionError:
-                    # Windows readers outside this protocol may briefly hold a
-                    # non-delete-sharing handle. A status read must not crash us.
                     if time.monotonic() >= deadline:
                         raise
                     time.sleep(.02)
-    finally:
-        temporary.unlink(missing_ok=True)
+
+    with atomic_stream(path, "w", encoding="utf-8", newline="\n", replace=replace) as handle:
+        json.dump(value, handle, ensure_ascii=False, allow_nan=False)
 
 
 def read_json(path, default=None):
@@ -92,7 +90,7 @@ def context_from_args(args):
     installed = bootstrap_installed()
     if installed:
         # Refuse foreign/remote CLI paths before resolve can probe them.
-        for name in ("root", "config", "data", "roster", "dist", "python"):
+        for name in _CLI_PATHS:
             value = getattr(args, name)
             if value is None:
                 continue
@@ -171,50 +169,70 @@ def process_fact(receipt):
     return "alive" if same_identity(receipt, actual) else "reused"
 
 
-def status(context, *, probe=True):
-    value = read_json(runtime_dir(context) / "instance.json")
-    if value is None:
-        return {"ok": True, "state": "stopped", "instance_id": context["instance_id"]}
-    if value.get("instance_id") != context["instance_id"]:
-        return {"ok": False, "state": "instance_conflict"}
-    if value.get("context") != context:
-        return {"ok": False, "state": "instance_context_conflict"}
-    fact = process_fact(value.get("owner"))
-    result = copy.deepcopy(value)
-    result["process_state"] = fact
-    if fact == "dead" or fact == "reused" and value.get("state") == "stopped":
-        result.update(ok=value.get("state") == "stopped", state=("stopped" if value.get("state") == "stopped" else "exited"))
-        for role in result.get("roles", {}).values():
-            role.update(state="stopped" if value.get("state") == "stopped" else "unknown", running=False)
-    elif fact != "alive" or type(value.get("updated_at")) not in (int, float) or time.time() - value["updated_at"] > 10:
-        result.update(ok=False, state="identity_unknown" if fact == "unknown" else "stale_instance")
-        for role in result.get("roles", {}).values():
-            role.update(state="unknown", running=False)
-    elif probe and value.get("board_ready"):
-        endpoint = listener_pid(context["port"])
-        if endpoint["state"] != "listening" or endpoint["pids"] != [value["owner"]["pid"]]:
-            result.update(ok=False, state="board_identity_unavailable")
-        else:
-            try:
-                # A local service must never redirect this identity probe elsewhere.
-                class NoRedirect(urllib.request.HTTPRedirectHandler):
-                    def redirect_request(self, *unused):
-                        return None
-                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
-                with opener.open("http://127.0.0.1:%s/api/health" % context["port"], timeout=.8) as response:
+def _verify_board(context, owner):
+    port = context["port"]
+    endpoint = listener_pid(port)
+    if endpoint["state"] != "listening" or endpoint["pids"] != [owner["pid"]]:
+        return "board_identity_unavailable"
+    # Direct loopback only. HTTPConnection never follows a proxy or a redirect.
+    try:
+        with closing(HTTPConnection("127.0.0.1", port, timeout=.8)) as conn:
+            conn.request("GET", "/api/health")
+            with conn.getresponse() as response:
+                if 200 <= response.status < 300:
                     health = json.loads(response.read(16384))
-                if health.get("instance_id") != context["instance_id"] or health.get("owner") != value["owner"]:
-                    raise ValueError
-            except Exception:
-                result.update(ok=False, state="board_unavailable")
+                    if health.get("instance_id") == context["instance_id"] and health.get("owner") == owner:
+                        return ""
+    except Exception:
+        pass
+    return "board_unavailable"
+
+
+def status(context, *, probe=True):
+    # read_json decodes a private snapshot on every read. It is safe to redact it in place.
+    result = read_json(runtime_dir(context) / "instance.json")
+    if result is None:
+        return {"ok": True, "state": "stopped", "instance_id": context["instance_id"]}
+    if result.get("instance_id") != context["instance_id"]:
+        return {"ok": False, "state": "instance_conflict"}
+    if result.get("context") != context:
+        return {"ok": False, "state": "instance_context_conflict"}
+    fact = process_fact(result.get("owner"))
+    result["process_state"] = fact
+    updated = result.get("updated_at")
+    stopped = result.get("state") == "stopped"
+
+    def fresh():
+        now = time.time()
+        return observed_by(updated, now) and now - updated <= 10
+
+    error = ""
+    if fact == "alive" and fresh():
+        if not (probe and result.get("board_ready")):
+            return result
+        error = _verify_board(context, result["owner"])
+        if fresh():  # A probe can outlast the snapshot, even if the Board answers.
+            if error:
+                result.update(ok=False, state=error)
+            return result
+    exited = fact == "dead" or fact == "reused" and stopped
+    if exited:
+        result.update(ok=stopped, state="stopped" if stopped else "exited")
+    else:
+        result.update(ok=False, state=error or ("identity_unknown" if fact == "unknown" else "stale_instance"))
+    for role in result.get("roles", {}).values():
+        role.update(state="stopped" if exited and stopped else "unknown", running=False)
     asr = result.get("asr")
-    if isinstance(asr, dict) and (fact != "alive" or type(value.get("updated_at")) not in (int, float)
-                                  or not 0 <= time.time() - value["updated_at"] <= 10):
-        asr.update(state="stopped" if value.get("state") == "stopped" else "snapshot_unconfirmed",
-                   verified=False, stale=True)
+    if isinstance(asr, dict):
+        asr.update(state="stopped" if stopped else "snapshot_unconfirmed", verified=False, stale=True)
         if isinstance(asr.get("counts"), dict):
             asr["counts"] = dict.fromkeys(asr["counts"], None)
         asr.pop("parallel", None)
+        storage = asr.get("storage")
+        if isinstance(storage, dict):
+            storage.update(verified=False, stale=True)
+            if isinstance(storage.get("disk"), dict):
+                storage["disk"].update(verified=False, stale=True, low_space=None)
     return result
 
 
@@ -274,14 +292,19 @@ class RoleManager:
     def command(self, kind, entry):
         if self.command_builder:
             return self.command_builder(kind, entry)
-        root = Path(self.context["root"])
-        command = [self.context["python"], "-B", str(root / "scripts" / (
-            "run_watchdog.py" if kind == "watch" else "stream_recorder.py")), "--tag", entry["tag"]]
+        script = "run_watchdog.py" if kind == "watch" else "stream_recorder.py"
+        command = [self.context["python"], "-B", str(Path(self.context["root"]) / "scripts" / script),
+                   "--tag", entry["tag"]]
         if kind == "watch":
             command += ["--sec-uid", entry["sec_uid"], "--start", "--python", self.context["python"]]
             if entry.get("llm"):
                 command.append("--llm")
         return command
+
+    def _defer_role(self, role):
+        role["failures"] += 1
+        role["retry_at"] = self.now() + min(30, 2 ** role["failures"])
+        return role
 
     def start_role(self, kind, entry, *, explicit=True):
         from local_context import role_receipt_path
@@ -291,7 +314,7 @@ class RoleManager:
                 return {"ok": False, "state": "stopping"}
             if self.intent_error:
                 return {"ok": False, "state": "role_intent_unavailable"}
-            if kind not in ("watch", "record") or not entry.get("enabled") or not entry.get(kind):
+            if kind not in _ROLE_KINDS or not entry.get("enabled") or not entry.get(kind):
                 return {"ok": False, "state": "disabled"}
             if explicit and key in self.suppressed:
                 self.suppressed.remove(key)
@@ -301,9 +324,6 @@ class RoleManager:
             if not self.command_builder and kind == "record" and importlib.util.find_spec("curl_cffi") is None:
                 self.last_error = "record_dependency_missing_curl_cffi"
                 return {"ok": False, "state": "dependency_missing", "dependency": "curl_cffi"}
-            failed = self.launch_failures.get(key, {"failures": 0, "retry_at": 0})
-            if failed["failures"] >= 3 or self.now() < failed["retry_at"]:
-                return {"ok": False, "state": "restart_limited"}
             existing = self.roles.get(key)
             if existing:
                 count = existing["owned"].active_count()
@@ -313,11 +333,12 @@ class RoleManager:
                 if count != 0:
                     return {"ok": existing["state"] not in ("stopping", "draining", "identity_unknown"), "state": existing["state"],
                             "pid": (existing.get("worker") or {}).get("pid", 0)}
-                if self.now() < existing["retry_at"] or existing["failures"] >= 3:
-                    return {"ok": False, "state": "restart_limited"}
-                if not existing["owned"].close():
-                    return {"ok": False, "state": "identity_unknown"}
-            failures = existing["failures"] if existing else failed["failures"]
+            previous = existing or self.launch_failures.get(key)
+            failures = previous["failures"] if previous else 0
+            if previous and (failures >= 3 or self.now() < previous["retry_at"]):
+                return {"ok": False, "state": "restart_limited"}
+            if existing and not existing["owned"].close():
+                return {"ok": False, "state": "identity_unknown"}
             legacy = Path(self.context["data"]) / (("watchdog_" if kind == "watch" else "stream_") + entry["tag"] + ".pid")
             if legacy.exists():
                 try:
@@ -331,7 +352,8 @@ class RoleManager:
                     self.last_error = "existing_role_identity_unavailable"
                     return {"ok": False, "state": "identity_unverified"}
             nonce = secrets.token_hex(24)
-            stop_path = self.directory / "stops" / (Path(role_receipt_path(self.context, kind, entry["tag"])).stem + ".json")
+            receipt = role_receipt_path(self.context, kind, entry["tag"])
+            stop_path = self.directory / "stops" / receipt.name
             env = self.child_env()
             env.update(DY_CUSTOMER_ROLE_NONCE=nonce, DY_CUSTOMER_STOP=str(stop_path))
             try:
@@ -339,19 +361,23 @@ class RoleManager:
                                    log_path=self.directory / "logs" / (stop_path.stem + ".log"))
             except Exception:
                 self.last_error = "role_start_failed"
-                failures += 1
-                self.launch_failures[key] = {"failures": failures, "retry_at": self.now() + min(30, 2 ** failures)}
+                self.roles.pop(key, None)  # The previous Job was verified empty and closed.
+                self.launch_failures[key] = self._defer_role({"failures": failures})
                 return {"ok": False, "state": "failed", "error": self.last_error}
             self.launch_failures.pop(key, None)
             self.roles[key] = {"owned": owned, "kind": kind, "tag": entry["tag"], "nonce": nonce,
-                "stop_path": stop_path, "receipt": Path(role_receipt_path(self.context, kind, entry["tag"])),
+                "stop_path": stop_path, "receipt": receipt,
                 "worker": None, "state": "starting", "started": self.now(), "failures": failures,
                 "retry_at": 0, "stop_requested": False}
             return {"ok": True, "state": "starting", "pid": 0}
 
+    def _write_stop(self, path, identity):
+        atomic_json(path, {"schema": 1, "action": "stop", "instance_id": self.context["instance_id"],
+                           "pid": identity["pid"], "created": identity["created"]})
+
     def stop_role(self, kind, tag, *, suppress=True):
         from local_context import validate_role_tag
-        if kind not in ("watch", "record"):
+        if kind not in _ROLE_KINDS:
             return {"ok": False, "state": "invalid_role"}
         validate_role_tag(tag)
         with self.lock:
@@ -367,8 +393,7 @@ class RoleManager:
             role["state"] = "stopping"
             worker = role.get("worker")
             if worker and same_identity(worker, process_identity(worker["pid"])):
-                atomic_json(role["stop_path"], {"schema": 1, "action": "stop",
-                    "instance_id": self.context["instance_id"], "pid": worker["pid"], "created": worker["created"]})
+                self._write_stop(role["stop_path"], worker)
             if role["owned"].active_count() == 0 and role["owned"].close():
                 role["state"] = "stopped"
                 return {"ok": True, "state": "stopped", "pid": 0}
@@ -393,6 +418,19 @@ class RoleManager:
             self.manual.append(owned)
             return owned.proc
 
+    def _browser_alive(self):
+        browser = self.browser
+        return browser.proc.poll() is None and same_identity(browser.identity, process_identity(browser.proc.pid))
+
+    def _browser_failed(self, reason, *, retry=False):
+        self.browser_manual = False
+        self.browser_error = reason
+        if reason != "browser_closed":
+            self.last_error = reason
+        if retry:
+            self.browser_failures += 1
+            self.browser_retry = self.now() + min(30, 2 ** self.browser_failures)
+
     def _browser_tick(self, wanted):
         role_wanted = wanted
         wanted = wanted or self.browser_manual
@@ -402,12 +440,9 @@ class RoleManager:
             count = self.browser.active_count()
             if count == 0 and self.browser.close():
                 self.browser = None
-                self.browser_manual = False
                 wanted = role_wanted
-                self.browser_error = "browser_closed"
-                self.browser_failures += 1
-                self.browser_retry = self.now() + min(30, 2 ** self.browser_failures)
-            elif self.browser.proc.poll() is None and same_identity(self.browser.identity, process_identity(self.browser.proc.pid)):
+                self._browser_failed("browser_closed", retry=True)
+            elif self._browser_alive():
                 endpoint = listener_pid(self.context["cdp_port"])
                 if endpoint["state"] == "listening" and endpoint["pids"] == [self.browser.proc.pid]:
                     atomic_json(self.directory / "browser-owner.json", {"schema": 1,
@@ -419,16 +454,12 @@ class RoleManager:
                         self.last_error = ""
                 else:
                     atomic_json(self.directory / "browser-owner.json", {"schema": 1, "verified": False})
-                    self.last_error = "browser_waiting_for_owned_port"
-                    self.browser_error = self.last_error
-                    if self.now() - self.browser_started > BROWSER_START_TIMEOUT_SECONDS:
-                        self.last_error = "browser_start_timeout"
-                        self.browser_error = self.last_error
-                        if self.browser.close(force=True):
-                            self.browser = None
-                            self.browser_manual = False
-                            self.browser_failures += 1
-                            self.browser_retry = self.now() + min(30, 2 ** self.browser_failures)
+                    timed_out = self.now() - self.browser_started > BROWSER_START_TIMEOUT_SECONDS
+                    reason = "browser_start_timeout" if timed_out else "browser_waiting_for_owned_port"
+                    self.last_error = self.browser_error = reason
+                    if timed_out and self.browser.close(force=True):
+                        self.browser = None
+                        self._browser_failed(reason, retry=True)
                 return
             else:
                 return  # Unknown descendants cannot authorize a second browser.
@@ -436,9 +467,7 @@ class RoleManager:
             return
         endpoint = listener_pid(self.context["cdp_port"])
         if endpoint["state"] != "vacant":
-            self.last_error = "browser_port_conflict" if endpoint["state"] == "listening" else "browser_identity_unavailable"
-            self.browser_error = self.last_error
-            self.browser_manual = False
+            self._browser_failed("browser_port_conflict" if endpoint["state"] == "listening" else "browser_identity_unavailable")
             return
         import run_watchdog
         env = self.child_env()
@@ -446,9 +475,7 @@ class RoleManager:
                    CDP_PORT=str(self.context["cdp_port"]))
         executable = run_watchdog.resolve_chrome(env)
         if not executable:
-            self.last_error = "browser_missing"
-            self.browser_error = self.last_error
-            self.browser_manual = False
+            self._browser_failed("browser_missing")
             return
         command = [executable, "--remote-debugging-address=127.0.0.1",
             "--remote-debugging-port=" + str(self.context["cdp_port"]),
@@ -459,11 +486,7 @@ class RoleManager:
             self.browser_generation = secrets.token_hex(24)
             self.browser_error = ""
         except Exception:
-            self.browser_failures += 1
-            self.browser_retry = self.now() + min(30, 2 ** self.browser_failures)
-            self.last_error = "browser_start_failed"
-            self.browser_error = self.last_error
-            self.browser_manual = False
+            self._browser_failed("browser_start_failed", retry=True)
 
     def login_owner(self):
         """Current exact owned browser; no HTTP/CDP probe or process adoption."""
@@ -472,9 +495,7 @@ class RoleManager:
             browser = self.browser
             if self.stopping or browser is None or not self.browser_generation:
                 return None
-            if browser.active_count() in (0, None) or browser.proc.poll() is not None:
-                return None
-            if not same_identity(browser.identity, process_identity(browser.proc.pid)):
+            if browser.active_count() in (0, None) or not self._browser_alive():
                 return None
             endpoint = listener_pid(self.context["cdp_port"])
             if endpoint.get("state") != "listening" or endpoint.get("pids") != [browser.proc.pid]:
@@ -493,8 +514,7 @@ class RoleManager:
                 count = self.browser.active_count()
                 if count == 0:
                     return {"state": "closed", "reason": "browser_closed"}
-                if (count is None or self.browser.proc.poll() is not None
-                        or not same_identity(self.browser.identity, process_identity(self.browser.proc.pid))):
+                if count is None or not self._browser_alive():
                     return {"state": "identity_unknown", "reason": "browser_identity_unavailable"}
                 endpoint = listener_pid(self.context["cdp_port"])
                 if endpoint.get("state") == "unknown":
@@ -521,8 +541,7 @@ class RoleManager:
                 count = self.browser.active_count()
                 if count == 0 and self.browser.close():
                     self.browser = None
-                elif (count is None or self.browser.proc.poll() is not None
-                        or not same_identity(self.browser.identity, process_identity(self.browser.proc.pid))):
+                elif count is None or not self._browser_alive():
                     self.browser_error = "browser_identity_unavailable"
                     return False
             self.browser_manual = True
@@ -532,55 +551,57 @@ class RoleManager:
                 self.last_error = ""
             return True
 
+    def _tick_role(self, role):
+        owned = role["owned"]
+        count = owned.active_count()
+        if count == 0:
+            if owned.close():
+                if not role["stop_requested"] and role["state"] not in ("stopped", "failed"):
+                    self._defer_role(role)
+                role["state"] = "stopped" if role["stop_requested"] else "failed"
+            return
+        if count is None:
+            role["state"] = "identity_unknown"
+            return
+        try:
+            receipt = read_json(role["receipt"], {})
+            valid = (receipt.get("instance_id") == self.context["instance_id"]
+                     and receipt.get("role") == role["kind"] + ":" + role["tag"]
+                     and receipt.get("nonce") == role["nonce"])
+            worker = owned.worker_identity(receipt) if valid else None
+        except AppError:
+            worker = None
+        if worker:
+            role["worker"] = worker
+            if role["stop_requested"]:
+                self.stop_role(role["kind"], role["tag"], suppress=False)
+            else:
+                role["state"] = "running"
+        elif role.get("worker"):
+            role["state"] = "stopping" if role["stop_requested"] else "draining"
+        elif role["state"] not in ("failed", "stopped") and self.now() - role["started"] > 20:
+            # Before an ACK there is no verified worker to ask to stop.
+            # The private Job still proves every resource was ours.
+            owned.close(force=True)
+            role["state"] = "failed"
+            self._defer_role(role)
+
     def tick(self, roster):
         # ASR owns its metadata/Job state independently of the short role lock.
         # It never scans audio or loads a model in this supervisor process.
         self.asr.tick()
         with self.lock:
             desired = {(kind, entry["tag"]): entry for entry in roster["anchors"]
-                if entry.get("enabled") for kind in ("watch", "record")
+                if entry.get("enabled") for kind in _ROLE_KINDS
                 if entry.get(kind) and kind + ":" + entry["tag"] not in self.suppressed and not self.intent_error}
             for role in list(self.roles.values()):
                 if self.stopping or (role["kind"], role["tag"]) not in desired:
                     self.stop_role(role["kind"], role["tag"], suppress=False)
-                count = role["owned"].active_count()
-                if count == 0:
-                    if role["owned"].close():
-                        if role["state"] not in ("stopped", "failed"):
-                            role["failures"] += 1
-                            role["retry_at"] = self.now() + min(30, 2 ** role["failures"])
-                        role["state"] = "stopped" if role["stop_requested"] else "failed"
-                    continue
-                if count is None:
-                    role["state"] = "identity_unknown"
-                    continue
-                try:
-                    receipt = read_json(role["receipt"], {})
-                    valid = (receipt.get("instance_id") == self.context["instance_id"]
-                        and receipt.get("role") == role["kind"] + ":" + role["tag"]
-                        and receipt.get("nonce") == role["nonce"])
-                    worker = role["owned"].worker_identity(receipt) if valid else None
-                except AppError:
-                    worker = None
-                if worker:
-                    role["worker"] = worker
-                    if role["stop_requested"]:
-                        self.stop_role(role["kind"], role["tag"], suppress=False)
-                    else:
-                        role["state"] = "running"
-                elif role.get("worker"):
-                    role["state"] = "stopping" if role["stop_requested"] else "draining"
-                elif not role.get("worker") and role["state"] not in ("failed", "stopped") and self.now() - role["started"] > 20:
-                    # Before an ACK there is no verified worker to ask to stop.
-                    # The private Job still proves every resource was ours.
-                    role["owned"].close(force=True)
-                    role["state"] = "failed"
-                    role["failures"] += 1
-                    role["retry_at"] = self.now() + min(30, 2 ** role["failures"])
+                self._tick_role(role)
             self.manual = [owned for owned in self.manual if not (owned.active_count() == 0 and owned.close())]
             self._browser_tick(bool(desired))
             if not self.stopping:
-                for (kind, tag), entry in desired.items():
+                for (kind, _), entry in desired.items():
                     self.start_role(kind, entry, explicit=False)
 
     def begin_stop(self):
@@ -589,8 +610,7 @@ class RoleManager:
             owner = process_identity(os.getpid())
             if owner["state"] == "alive":
                 try:
-                    atomic_json(self.directory / "application-stop.json", {"schema": 1, "action": "stop",
-                        "instance_id": self.context["instance_id"], "pid": owner["pid"], "created": owner["created"]})
+                    self._write_stop(self.directory / "application-stop.json", owner)
                 except (AppError, OSError):
                     self.last_error = "stop_request_unavailable"
             for role in self.roles.values():
@@ -647,16 +667,14 @@ def create_board(context, manager, owner):
     from http.server import ThreadingHTTPServer
     from backfill_tasks import TaskStore
     from local_access import LocalAccess
-    from scripts.local_material_api import MaterialAPI, MAX_BODY_BYTES
+    from scripts.local_material_api import MaterialAPI, MAX_BODY_BYTES, ROUTES, error_body
     from scripts.notification_settings import NotificationSettingsAPI
     anchor_roster.ROSTER_PATH = Path(context["roster"])
     anchor_manager.DATA, anchor_manager.ROOT = Path(context["data"]), Path(context["root"])
     anchor_manager.PY = Path(context["python"])
     anchor_manager.configure_customer(manager)
     class LocalStore(board.Store):
-        def _live_roster(self):
-            with anchor_roster.transaction(context["roster"]):
-                return super()._live_roster()
+        _live_roster = board._roster_transaction(board.Store._live_roster)
     store = LocalStore(context["data"], roster_path=context["roster"])
     access = LocalAccess(context["instance_id"] + ":" + str(context["port"]))
     materials = MaterialAPI(context, stopping=lambda: manager.stopping)
@@ -674,18 +692,9 @@ def create_board(context, manager, owner):
         auth_db = None
         throttle = None
 
-        def _send(self, code, ctype, body, extra_headers=None):
-            headers = {"X-Frame-Options": "DENY", "Content-Security-Policy": "frame-ancestors 'none'",
-                       "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer"}
-            headers.update(extra_headers or {})
-            return super()._send(code, ctype, body, headers)
-
-        def _reject_json(self, code, obj):
-            if (code == 503 and self.path.split("?", 1)[0] == "/api/materials/refresh"
-                    and manager.stopping and isinstance(obj, dict) and set(obj) == {"error"}):
-                from scripts.local_material_api import error_body
-                obj = error_body("materials_stopping")
-            return super()._reject_json(code, obj)
+        require_dist = True
+        response_headers = {"X-Frame-Options": "DENY", "Content-Security-Policy": "frame-ancestors 'none'",
+                            "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer"}
 
         def _auth_user(self):
             return "本机用户" if access.authenticated(self) else None
@@ -693,110 +702,81 @@ def create_board(context, manager, owner):
         def _csrf_ok(self):
             return access.source_ok(self) and access.write_allowed(self)
 
-        def _serve_index(self):
-            # A missing dist must never fall back to the legacy password page.
-            try:
-                path = self._dist_index()
-                if not path:
-                    raise FileNotFoundError
-                return self._send(200, "text/html; charset=utf-8", Path(path).read_bytes())
-            except OSError:
-                return self._json(503, {"error": "本地看板前端不可用，请检查应用安装。"})
+        def _bootstrap(self):
+            self._request_body()  # Keep the existing bounded body/transport rules.
+            body, cookie = access.bootstrap(self)
+            return self._json(200, body, {"Set-Cookie": cookie})
 
-        def _local_request(self, callback, *, mutation=False):
+        def _local_request(self):
             if not access.source_ok(self):
                 return self._reject_json(403, {"code": "local_origin", "error": "仅允许本机同源访问。"})
             path = self.path.split("?", 1)[0]
+            get = self.command == "GET"
             if path == "/legacy" or path.startswith("/legacy/"):
                 return self._reject_json(410, {"error": "本地模式请使用新版看板。"})
             if path in ("/api/login", "/api/logout", "/api/passwd"):
                 return self._reject_json(404, {"error": "本地模式无需看板账号密码。"})
-            if path == "/api/access" and self.command == "GET":
+            if path == "/api/access" and get:
                 return self._json(200, {"mode": "local"})
             if path == "/api/local/session" and self.command == "POST":
-                def bootstrap():
-                    try:
-                        self._request_body()  # Keep the existing bounded body/transport rules.
-                    except board.RequestBodyError as error:
-                        return self._reject_json(error.code, {"error": error.message})
-                    body, cookie = access.bootstrap(self)
-                    return self._json(200, body, {"Set-Cookie": cookie})
-                return self._mutation(bootstrap)
-            if self.command == "GET" and (path == "/api/health" or
-                    not (path.startswith("/api/") or path in ("/snapshot", "/sse"))):
-                if path == "/api/health" or path.startswith(board.STATIC_PREFIXES) or path == "/favicon.ico":
-                    return callback()
-                return self._serve_index()
+                return self._mutation(self._bootstrap)
+            dispatch = getattr(super(), "do_" + self.command, self._unsupported)
+            if get and (path == "/api/health" or not board.api_path(path)):
+                return dispatch() if path == "/api/health" or board.static_path(path) else self._serve_index()
+            # Even a GET can reconcile a durable task. Never hold the shutdown
+            # counter for the long-lived SSE reader.
+            mutation = not get or path == "/api/review/backfill"
             if not access.authenticated(self):
                 return self._reject_json(401, {"code": "local_session_required", "error": "本地会话已失效，请重新连接。"})
             if mutation and not access.write_allowed(self):
                 return self._reject_json(403, {"code": "local_token_required", "error": "操作凭证已失效，请重新连接后再次操作。"})
-            if path == "/api/me" and self.command == "GET":
+            if path == "/api/me" and get:
                 return self._json(200, {"mode": "local", "user": "本机用户", "role": "local"})
-            if path == "/api/browser-login":
-                if self.command == "GET":
-                    return self._browser_login()
-                if self.command == "POST":
-                    return self._mutation(self._browser_login)
-                return self._reject_json(405, {"error": "不支持此登录辅助操作。"})
-            if path == "/api/notifications/feishu":
-                if self.command == "GET":
-                    code, body = notifications.get()
-                    return self._json(code, body)
-                if self.command == "POST":
-                    return self._mutation(self._notifications)
-                return self._reject_json(405, {"code": "invalid_request", "error": "不支持此通知操作。"})
-            if path == "/api/asr":
-                if self.command == "GET":
-                    return self._asr_status()
-                if self.command == "POST":
-                    return self._mutation(self._asr_status)
-                return self._reject_json(405, {"error": "不支持此转写操作。"})
-            if path == "/api/materials" or path.startswith("/api/materials/"):
-                if path == "/api/materials/refresh" and self.command == "POST":
-                    return self._mutation(self._materials)
-                return self._materials()
-            return self._mutation(callback) if mutation else callback()
+            if path in self._operations:
+                handler, rejected = self._operations[path]
+                if not get and self.command != "POST":
+                    return self._reject_json(405, rejected)
+                dispatch = partial(handler, self)
+            elif path == "/api/materials" or path.startswith("/api/materials/"):
+                if path != "/api/materials/refresh" or self.command != "POST":
+                    return self._materials()
+                dispatch = self._materials
+            return self._mutation(dispatch) if mutation else dispatch()
 
         def _materials(self):
-            from scripts.local_material_api import ROUTES, error_body
             path, _, query = self.path.partition("?")
             if path not in ROUTES:
                 return self._reject_json(404, error_body("material_route_not_found"))
             if self.command == "GET" and path != "/api/materials/refresh":
-                code, body = materials.get(path, query)
-                return self._json(code, body)
+                return self._json(*materials.get(path, query))
             if self.command != "POST" or path != "/api/materials/refresh":
                 return self._reject_json(405, error_body("material_method_not_allowed"))
-            try:
-                if self._declared_length() > MAX_BODY_BYTES:
-                    return self._reject_json(413, error_body("invalid_refresh_request"))
-                raw = self._request_body()
-            except board.RequestBodyError as error:
-                return self._reject_json(error.code, error_body("invalid_refresh_request"))
-            code, body = materials.post(query, raw)
-            return self._json(code, body)
+            return self._bounded_post(MAX_BODY_BYTES, self._request_body, partial(materials.post, query),
+                                      error_body("invalid_refresh_request"))
 
         def _notifications(self):
-            try:
-                if self._declared_length() > 16384:
-                    return self._reject_json(413, {"ok": False, "code": "invalid_request", "delivered": False})
-                body = self._read_json()
-            except board.RequestBodyError:
-                return self._reject_json(400, {"ok": False, "code": "invalid_request", "delivered": False})
-            code, body = notifications.post(body)
-            return self._json(code, body)
-
-        def _asr_status(self):
-            lane = getattr(manager, "asr", None)
-            if lane is None:
-                return self._reject_json(503, {"code": "asr_unavailable", "error": "本实例转写状态尚不可用。"})
             if self.command == "GET":
-                return self._json(200, {"ok": True, "status": lane.snapshot()})
+                return self._json(*notifications.get())
+            return self._bounded_post(16384, self._read_json, notifications.post,
+                                      {"ok": False, "code": "invalid_request", "delivered": False}, 400)
+
+        def _bounded_post(self, limit, read, post, invalid, transport_error=None):
             try:
-                body = self._read_json()
+                if self._declared_length() > limit:
+                    return self._reject_json(413, invalid)
+                body = read()
             except board.RequestBodyError as error:
-                return self._reject_json(error.code, {"error": error.message})
+                return self._reject_json(transport_error or error.code, invalid)
+            return self._json(*post(body))
+
+        def _status_action(self, service, unavailable, action):
+            if service is None:
+                return self._reject_json(503, unavailable)
+            if self.command == "GET":
+                return self._json(200, {"ok": True, "status": service.snapshot()})
+            return action(service, self._read_json())
+
+        def _asr_action(self, lane, body):
             if body == {"action": "retry"}:
                 return self._json(200, lane.retry())
             if (isinstance(body, dict) and set(body) == {"action", "limit"} and body["action"] == "set_limit"
@@ -808,25 +788,17 @@ def create_board(context, manager, owner):
                 return self._json(200, result)
             return self._reject_json(400, {"code": "invalid_asr_action", "error": "转写操作或并发上限无效。"})
 
-        def _browser_login(self):
-            guide = getattr(manager, "login", None)
-            if guide is None:
-                return self._reject_json(503, {"code": "login_guide_unavailable", "error": "本实例登录辅助尚不可用。"})
-            if self.command == "GET":
-                return self._json(200, {"ok": True, "status": guide.snapshot()})
-            try:
-                body = self._read_json()
-            except board.RequestBodyError as error:
-                return self._reject_json(error.code, {"error": error.message})
+        def _login_action(self, guide, body):
             if (not isinstance(body, dict) or set(body) - {"action", "tag"}
                     or body.get("action") not in ("prepare", "open", "check")
                     or body["action"] != "check" and "tag" in body):
                 return self._reject_json(400, {"code": "invalid_login_action", "error": "登录辅助参数无效。"})
-            action, entry = body["action"], None
-            if action == "check" and body.get("tag"):
-                tag = body["tag"]
-                if (not isinstance(tag, str) or not 1 <= len(tag) <= 40
-                        or any(c in '/\\:*?"<>|' or ord(c) < 32 for c in tag)):
+            action, entry, tag = body["action"], None, body.get("tag", "")
+            if tag != "":
+                from local_context import validate_role_tag
+                try:
+                    validate_role_tag(tag)
+                except ValueError:
                     return self._reject_json(400, {"code": "invalid_login_target", "error": "请选择已登记的主播。"})
                 try:
                     rows = [row for row in self._roster()["anchors"] if row.get("tag") == tag]
@@ -835,9 +807,17 @@ def create_board(context, manager, owner):
                     entry = {"tag": tag, "sec_uid": rows[0]["sec_uid"]}
                 except (OSError, ValueError, TypeError, KeyError):
                     return self._reject_json(503, {"code": "roster_unavailable", "error": "主播名册暂不可读，请重新确认。"})
-            elif action == "check" and "tag" in body and not isinstance(body["tag"], str):
-                return self._reject_json(400, {"code": "invalid_login_target", "error": "请选择已登记的主播。"})
             return self._json(200, guide.request(action, entry))
+
+        _operations = {
+            "/api/browser-login": (lambda self: self._status_action(getattr(manager, "login", None),
+                {"code": "login_guide_unavailable", "error": "本实例登录辅助尚不可用。"}, self._login_action),
+                {"error": "不支持此登录辅助操作。"}),
+            "/api/asr": (lambda self: self._status_action(getattr(manager, "asr", None),
+                {"code": "asr_unavailable", "error": "本实例转写状态尚不可用。"}, self._asr_action),
+                {"error": "不支持此转写操作。"}),
+            "/api/notifications/feishu": (_notifications, {"code": "invalid_request", "error": "不支持此通知操作。"}),
+        }
 
         def _health(self):
             return dict(super()._health(), instance_id=context["instance_id"], owner=owner)
@@ -845,51 +825,33 @@ def create_board(context, manager, owner):
         def _backfill_store(self):
             return TaskStore(context["config"], context["data"], python_exe=context["python"], spawn=manager.spawn_manual)
 
-        def _llm_model_settings(self, action):
-            if action != "test":
-                return super()._llm_model_settings(action)
-            body = self._read_json()
-            if not isinstance(body, dict):
-                return self._reject_json(400, {"error": "请求体必须是 JSON 对象"})
-            result = board.board_llm.test_provider_connection(context["config"], context["data"], body,
+        def _test_provider(self, body):
+            return board.board_llm.test_provider_connection(context["config"], context["data"], body,
                 application_guard=lambda: not manager.stopping)
-            return self._json(200, result)
 
+        @board._roster_transaction
         def _roster(self):
-            with anchor_roster.transaction(context["roster"]):
-                return anchor_roster.load(context["roster"])
+            return anchor_roster.load(self.roster_path)
 
         def _mutation(self, callback):
             with manager.lock:
                 if manager.stopping:
+                    if self.path.partition("?")[0] == "/api/materials/refresh":
+                        return self._reject_json(503, error_body("materials_stopping"))
                     return self._reject_json(503, {"error": "应用正在停止，请等待写入任务收尾。"})
                 manager.inflight += 1
             try:
                 return callback()
+            except board.RequestBodyError as error:
+                return self._reject_json(error.code, {"error": error.message})
             finally:
                 with manager.lock:
                     manager.inflight -= 1
 
-        def do_POST(self):
-            return self._local_request(super().do_POST, mutation=True)
+        def _unsupported(self):
+            return self._json(405, {"error": "method not allowed"})
 
-        def do_PATCH(self):
-            return self._local_request(super().do_PATCH, mutation=True)
-
-        def do_DELETE(self):
-            return self._local_request(super().do_DELETE, mutation=True)
-
-        def do_GET(self):
-            # This GET may reconcile its durable task receipt. SSE remains an
-            # unbounded read stream and must not hold the shutdown counter.
-            return self._local_request(super().do_GET,
-                mutation=self.path.split("?", 1)[0] == "/api/review/backfill")
-
-        def do_HEAD(self):
-            return self._local_request(lambda: self._json(405, {"error": "method not allowed"}), mutation=True)
-
-        def do_OPTIONS(self):
-            return self._local_request(lambda: self._json(405, {"error": "method not allowed"}), mutation=True)
+        do_GET = do_POST = do_PATCH = do_DELETE = do_HEAD = do_OPTIONS = _local_request
 
     Handler.store, Handler.broadcaster = store, broadcaster
 
@@ -927,8 +889,27 @@ def supervise(context):
     manager = RoleManager(context)
     server = thread = broadcaster = None
     nonce = os.environ.get("DY_LOCAL_LAUNCH_NONCE", "")
-    def publish(state, error="", error_type="", dependency=""):
-        atomic_json(directory / "instance.json", dict(manager.snapshot(), schema=1, owner=owner,
+    def close_board():
+        nonlocal server
+        if server is not None:
+            server.shutdown()
+            server.server_close()
+            server = None
+        if broadcaster is not None:
+            broadcaster.stop()
+
+    def publish(state=None, error="", error_type="", dependency=""):
+        snapshot = manager.snapshot()
+        if state is None:
+            unhealthy = {"failed", "draining", "restart_limited", "identity_unknown"}
+            if snapshot["stopping"]:
+                state = "stopping"
+            elif (snapshot["intent_error"] or snapshot["last_error"]
+                  or any(role["state"] in unhealthy for role in snapshot["roles"].values())):
+                state = "degraded"
+            else:
+                state = "running" if snapshot["roles"] else "waiting"
+        atomic_json(directory / "instance.json", dict(snapshot, schema=1, owner=owner,
             instance_id=context["instance_id"], context=context, launch_nonce=nonce, updated_at=time.time(),
             state=state, ok=state in ("waiting", "running", "stopped"), error=error, error_type=error_type,
             dependency=dependency, board_ready=server is not None))
@@ -958,22 +939,14 @@ def supervise(context):
                 roster = {"anchors": []}
             manager.tick(roster)
             if manager.stopping and manager.drained():
-                server.shutdown()
-                server.server_close()
-                server = None
-                broadcaster.stop()
+                close_board()
                 thread.join(2)
                 publish("stopped")
                 return 0
-            snapshot = manager.snapshot()
-            state = "stopping" if manager.stopping else "waiting" if not snapshot["roles"] else "running"
-            if not manager.stopping and (manager.intent_error or manager.last_error or any(r["state"] in ("failed", "draining", "restart_limited", "identity_unknown") for r in snapshot["roles"].values())):
-                state = "degraded"
             if not thread.is_alive():
                 manager.begin_stop()
                 manager.last_error = "board_thread_exited"
-                state = "stopping"
-            publish(state)
+            publish()
             time.sleep(.2)
     except (KeyboardInterrupt, Exception) as error:
         manager.begin_stop()
@@ -988,12 +961,7 @@ def supervise(context):
             except (AppError, OSError):
                 pass  # Retain Job handles and writers even when state storage fails.
             time.sleep(.2)
-        if server:
-            server.shutdown()
-            server.server_close()
-            server = None
-        if broadcaster:
-            broadcaster.stop()
+        close_board()
         publish("error", str(error) if isinstance(error, AppError) else "dependency_missing" if isinstance(error, ModuleNotFoundError) else "startup_failed",
                 type(error).__name__, (error.name or "") if isinstance(error, ModuleNotFoundError) else "")
         return 1
@@ -1019,14 +987,11 @@ def start(context, *, wait=15.0):
         guard = FileLock(directory / "run")
         if not guard.acquire(blocking=False):
             deadline = time.monotonic() + 2.0
-            acquired = False
-            if current.get("process_state") in ("dead", "reused"):
-                while time.monotonic() < deadline:
-                    time.sleep(.02)
-                    if guard.acquire(blocking=False):
-                        acquired = True
-                        break
-            if not acquired:
+            while current.get("process_state") in ("dead", "reused") and time.monotonic() < deadline:
+                time.sleep(.02)
+                if guard.acquire(blocking=False):
+                    break
+            else:
                 return {"ok": False, "state": "starting_or_identity_unknown"}
         guard.release()
         check_configuration(context)
@@ -1036,9 +1001,7 @@ def start(context, *, wait=15.0):
         nonce = secrets.token_hex(24)
         command = installed_launcher_command(context)
         if command is None:
-            command = [context["python"], "-B", str(ROOT / "scripts/local_app.py"), "run"]
-            for name in ("root", "config", "data", "roster", "dist", "python", "port", "cdp_port"):
-                command += ["--" + name.replace("_", "-"), str(context[name])]
+            command = [context["python"], "-B", str(ROOT / "scripts/local_app.py"), "run", *launcher_arguments(context)]
         env = dict(installed_child_environment(context), DY_LOCAL_LAUNCH_NONCE=nonce, PYTHONUTF8="1", PYTHONDONTWRITEBYTECODE="1")
         with (directory / "app.log").open("ab", buffering=0) as output:
             try:
@@ -1089,7 +1052,7 @@ def main(argv=None):
     parser.add_argument("action", choices=("start", "stop", "status", "recover", "run", "autostart"))
     parser.add_argument("autostart_action", nargs="?", choices=("plan", "status", "enable", "disable"))
     parser.add_argument("--root", default=str(ROOT))
-    for name in ("config", "data", "roster", "dist", "python"):
+    for name in _CLI_PATHS[1:]:
         parser.add_argument("--" + name)
     parser.add_argument("--port", type=int, default=installed["port"] if installed else 8765)
     parser.add_argument("--cdp-port", type=int, default=installed["cdp_port"] if installed else 29222)

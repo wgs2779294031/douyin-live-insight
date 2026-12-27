@@ -1,16 +1,8 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
-"""回填历史冷场事件（2026-10-26）。
+"""用当前规则配置重放历史弹幕，按原日期补写 cold_start / cold_end。
 
-为什么需要
-----------
-`cold_events_<date>.jsonl` 是 2026-10-26 才开始写的。在那之前「冷场次数」只有
-LLM 层那份 `coldline_<date>.jsonl` —— 没开 LLM 的场次恒为 0（冤种小徐 10-25
-就被误读成「全程没冷过场」，实际日志里冷过三次）。
-
-这里用落盘的弹幕把 analyzer 重放一遍，按**原日期**补出规则层的 cold_start /
-cold_end。与实时版是同一套判定（同一 AnalyzerConfig、同一 DanmuAnalyzer），
-所以补出来的数字等同于「当时规则层一直在跑」。零 API 成本。
+规则事件独立于模型台词。已有标签默认跳过，--force 会追加记录。
 
 用法：
   python scripts/backfill_cold_events.py --tag 就业-冤种小徐 --date 2026-10-25
@@ -21,8 +13,7 @@ from __future__ import annotations
 
 import argparse
 import glob
-import json
-import os
+from contextlib import closing, suppress
 import re
 import sys
 from pathlib import Path
@@ -33,6 +24,7 @@ sys.path.insert(0, str(REPO_ROOT))
 
 import analyzer as az  # noqa: E402
 from room_runtime import ColdEventLog  # noqa: E402
+from report_utils import iter_jsonl  # noqa: E402
 
 RE_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
@@ -42,93 +34,65 @@ def _today_str() -> str:
     return _t.strftime("%Y-%m-%d")
 
 
+def _records(path, limit=None):
+    yield from iter_jsonl(path, errors="replace", skip_errors=ValueError, max_lines=limit)
+
+
 def _first_room_id(path: Path) -> str:
     """从弹幕文件里取平台房间号（第一行有 room_id 的）。"""
-    try:
-        with open(path, "r", encoding="utf-8", errors="replace") as f:
-            for _, line in zip(range(200), f):
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    rid = json.loads(line).get("room_id")
-                except ValueError:
-                    continue
-                if rid:
-                    return str(rid)
-    except OSError:
-        pass
+    with suppress(OSError):
+        return next((str(r["room_id"]) for r in _records(path, 200) if r.get("room_id")), "")
     return ""
 
 
 def _already_has(out: Path, tag: str) -> bool:
-    """该文件里已经有这个 tag 的行？（json.dumps 的分隔符固定，直接找子串）"""
-    if not out.exists():
-        return False
-    try:
-        txt = out.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return False
-    return ('"room_tag": "%s"' % tag) in txt
+    """沿用已落盘 JSON 的分隔符，遇到首条匹配就停止读取。"""
+    marker = '"room_tag": "%s"' % tag
+    with suppress(OSError):
+        with out.open(encoding="utf-8", errors="replace") as rows:
+            return any(marker in line for line in rows)
+    return False
 
 
 def backfill_one(data_dir: Path, tag: str, date: str,
                  force: bool = False) -> Dict[str, Any]:
     out = data_dir / ("cold_events_%s.jsonl" % date)
     danmu = data_dir / ("danmu_douyin_%s_%s.jsonl" % (tag, date))
+    result = {"status": "no_danmu", "tag": tag, "date": date, "sessions": 0}
     if not danmu.exists():
-        return {"status": "no_danmu", "tag": tag, "date": date, "sessions": 0}
+        return result
     if not force and _already_has(out, tag):
-        return {"status": "skipped", "tag": tag, "date": date, "sessions": 0}
+        result["status"] = "skipped"
+        return result
 
     room_id = _first_room_id(danmu)
-    # ★ 用 config.json 里的规则层配置，别用 dataclass 默认值：
-    #   阈值口径（cold_floor_enter/exit、基线窗口、抖动过滤）都在配置里，
-    #   回填必须与生产一致，否则复盘页的新旧数字对不上。
+    # 与生产共用配置文件中的阈值、基线和最短时长。
     cfg = az.load_analyzer_config()
     log = ColdEventLog(str(data_dir), tag, room_id, date=date,
                        min_duration=getattr(cfg, "cold_min_duration_seconds", 0))
-    try:
+    with closing(log):
         az.replay_jsonl(str(danmu), cfg, on_event=log)
-    finally:
-        log.close()
 
-    # 数一下写进去多少段（cold_start 行数）
-    sessions = 0
-    if out.exists():
-        with open(out, "r", encoding="utf-8", errors="replace") as f:
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    rec = json.loads(line)
-                except ValueError:
-                    continue
-                if rec.get("room_tag") == tag and rec.get("event") == "cold_start":
-                    sessions += 1
-    return {"status": "done", "tag": tag, "date": date,
-            "sessions": sessions, "room_id": room_id}
+    # 强制追加时仍汇总文件中该主播的全部历史段。
+    rows = _records(out) if out.exists() else ()
+    sessions = sum(r.get("room_tag") == tag and r.get("event") == "cold_start" for r in rows)
+    result.update(status="done", sessions=sessions, room_id=room_id)
+    return result
 
 
 def _all_tags(data_dir: Path) -> List[str]:
     tags = set()
-    for p in glob.glob(os.path.join(str(data_dir), "danmu_douyin_*.jsonl")):
-        name = os.path.basename(p)[len("danmu_douyin_"):-len(".jsonl")]
-        m = re.match(r"^(.+)_(\d{4}-\d{2}-\d{2})$", name)
-        if m:
-            tags.add(m.group(1))
+    for path in glob.iglob(str(Path(data_dir) / "danmu_douyin_*.jsonl")):
+        stem = Path(path).name[len("danmu_douyin_"):-len(".jsonl")]
+        if match := re.match(r"^(.+)_(\d{4}-\d{2}-\d{2})$", stem):
+            tags.add(match[1])
     return sorted(tags)
 
 
 def _all_dates(data_dir: Path, tag: Optional[str] = None) -> List[str]:
-    pat = "danmu_douyin_%s_*.jsonl" % (tag if tag else "*")
-    dates = set()
-    for p in glob.glob(os.path.join(str(data_dir), pat)):
-        m = re.search(r"_(\d{4}-\d{2}-\d{2})\.jsonl$", os.path.basename(p))
-        if m:
-            dates.add(m.group(1))
-    return sorted(dates)
+    paths = glob.iglob(str(Path(data_dir) / ("danmu_douyin_%s_*.jsonl" % (tag or "*"))))
+    suffix = re.compile(r"_(\d{4}-\d{2}-\d{2})\.jsonl$")
+    return sorted({match[1] for path in paths if (match := suffix.search(Path(path).name))})
 
 
 def main() -> int:
@@ -152,7 +116,7 @@ def main() -> int:
         print("没有指定 tag（用 --tag 或 --all-tags）", file=sys.stderr)
         return 2
 
-    total = {"done": 0, "skipped": 0, "no_danmu": 0, "sessions": 0}
+    total = dict.fromkeys(("done", "skipped", "no_danmu", "sessions"), 0)
     for tag in tags:
         dates = list(args.date) or (_all_dates(data_dir, tag) if args.all_dates else [])
         if not dates:

@@ -1,25 +1,10 @@
 #!/usr/bin/env python
-"""蹲一个抖音主播开播 → 抓 web_rid → （可选）直接起弹幕采集。
+"""通过已登录的同源浏览器页面查询主播资料，按需启动采集。
 
-为什么需要它（2026-10-01 实测结论）
---------------------------------
-抖音 web 里，「某个主播现在开没开播 / 他的直播间号」**只有一个可靠来源**：
-
-    GET https://www.douyin.com/aweme/v1/web/user/profile/other/?sec_user_id=<sec_uid>
-
-- 未开播：`user.live_status = 0`、`user.room_id_str = "0"`、**没有 `room_data`**
-- 已开播：`user.live_status = 1`、`user.room_id_str = <19 位内部房间号>`、
-  `user.room_data` 是一个 **JSON 字符串**，里面有 **`owner.web_rid`（= 直播间 URL 里那段）**
-
-⚠️ 两个坑（都实测过）：
-1. **采集端 `main.py` 要的是 `web_rid`，不是 19 位 `room_id`。**
-   把 19 位 room_id 灌进 `live.douyin.com/<id>` 时，页面会把 `web_rid` 回显成它自己，
-   `client._ROOM_ID_RE`（`roomId\":\"(\\d+)\"`）**取不到真 room_id** → 采集起不来。
-   所以必须从 `room_data.owner.web_rid` 拿。
-2. **接口带 `a_bogus` 签名，纯 requests 会被风控**（`status_msg=blocked`）。
-   本仓 `a_bogus.js` 生成的签名实测**过不了**（可能缺 webid/verifyFp 等环境绑定）。
-   → **走已登录浏览器通道**（CDP + 页面内 fetch，同源自带 cookie/签名）。
-   平台仍可能要求人工登录或验证，不能保证持续可用。
+profile/other 返回 live_status、room_id_str 和 JSON 字符串 room_data。
+main.py 需要 room_data.owner.web_rid，不能用 19 位内部房间号替代。
+资料受限时仅把缓存的 web_rid 当线索，房间接口须同时确认主播身份和直播状态。
+平台仍可能要求人工登录或验证，无法确认的探测不计入下播次数。
 
 用法
 ----
@@ -44,7 +29,6 @@ import json
 import os
 import subprocess
 import sys
-import tempfile
 import time
 import shutil
 from pathlib import Path
@@ -58,11 +42,12 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 from scripts.local_installation import bootstrap_entry, installed_layout
 bootstrap_entry()
-from file_lock import file_lock  # noqa: E402
+from file_lock import atomic_json, file_lock  # noqa: E402
 from scripts.local_context import (activate_customer_environment, browser_owner_valid,
     customer_stop_requested, load_customer_context)
 from scripts.monitoring_alerts import (MonitoringAlertState, deliver_event,
     business_filename_unique, latest_business_timestamp, target_watch_enabled)
+from scripts.watch_records import classify_env_failure, is_confirmed_offline, read_object
 from config import RoomConfig
 
 CUSTOMER = load_customer_context()
@@ -81,27 +66,19 @@ PROFILE_API = ("https://www.douyin.com/aweme/v1/web/user/profile/other/"
                "&publish_video_strategy_type=2&source=channel_pc_web"
                "&sec_user_id={sec}&update_version_code=170400")
 
-# ---------------------------------------------------------------- 可移植路径解析
-# 2026-10-04 移植准备：默认值不再绑定本机绝对路径，解析顺序 =
-#   环境变量（WATCH_NODE / WATCH_CDP）→ 仓内自持副本 → PATH 探测 → 本机遗留默认。
-# cdp.mjs 已拷入 scripts/（零依赖单文件），clone 仓库即可用，不再依赖 WorkBuddy 技能目录。
-
-
-def resolve_node(env: Optional[Dict[str, str]] = None) -> str:
-    """定位 node 可执行文件：环境变量 → PATH → 本机已知位置（Windows）。"""
-    env = os.environ if env is None else env
+def resolve_node(env: Optional[Dict[str, str]] = None, *, fallbacks=()) -> str:
+    """Prefer the installed runtime, then an explicit executable, then PATH."""
     installed = installed_layout()
     if installed is not None:
         selected = installed["node"]
         if not selected.is_file():
             raise NodeExecutableNotFound("客户安装缺少固定的 Node.js")
         return str(selected)
-    cand = [env.get("WATCH_NODE"), shutil.which("node")]
-    pass  # No machine-specific fallback; explicit configuration and bundled tools remain.
-    for c in cand:
-        if c and Path(c).exists():
-            return c
-    return "node"
+    for candidate in ((os.environ if env is None else env).get("WATCH_NODE"), *fallbacks):
+        if candidate and Path(candidate).exists():
+            return candidate
+    node = shutil.which("node")
+    return node if node and Path(node).exists() else "node"
 
 
 class NodeExecutableNotFound(RuntimeError):
@@ -109,16 +86,13 @@ class NodeExecutableNotFound(RuntimeError):
 
 
 def resolve_cdp(env: Optional[Dict[str, str]] = None) -> str:
-    """定位 cdp.mjs：环境变量 → 仓内自持副本 → WorkBuddy 技能目录（旧位置兜底）。"""
-    env = os.environ if env is None else env
+    bundled = ROOT / "scripts/cdp.mjs"
     if installed_layout() is not None:
-        return str(ROOT / "scripts/cdp.mjs")
-    cand = [env.get("WATCH_CDP"), str(ROOT / "scripts" / "cdp.mjs")]
-    pass  # No machine-specific fallback; explicit configuration and bundled tools remain.
-    for c in cand:
-        if c and Path(c).exists():
-            return c
-    return cand[0] or "cdp.mjs"
+        return str(bundled)
+    custom = (os.environ if env is None else env).get("WATCH_CDP")
+    if custom and Path(custom).exists():
+        return custom
+    return str(bundled) if bundled.exists() else custom or "cdp.mjs"
 
 _JS_TMPL = (
     "(async()=>{const sec=%s;const u=%s;"
@@ -139,28 +113,31 @@ def build_js(sec_uid: str) -> str:
     return _JS_TMPL % (_q(sec_uid), _q(PROFILE_API.format(sec=sec_uid)))
 
 
+def _run_command(command, timeout, **options):
+    # Node 的中文输出按 UTF-8 解码，避免 Windows 默认编码造成空响应。
+    return subprocess.run(command, cwd=str(ROOT), timeout=timeout, capture_output=True,
+                          encoding="utf-8", errors="replace",
+                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), **options)
+
+
 def cdp_eval(node: str, cdp: str, js: str, target_url: Optional[str], timeout: int = 40) -> str:
     if CUSTOMER and not browser_owner_valid(CUSTOMER):
         raise RuntimeError("customer browser ownership unavailable")
     env = dict(os.environ)
     if target_url:
         env["CDP_TARGET_URL"] = target_url
-    # encoding 必须显式 utf-8（2026-10-05 真机根因）：node 输出恒为 UTF-8 且含中文昵称，
-    # 默认按系统 locale（cp936）解码会 UnicodeDecodeError → 读取线程炸掉 → stdout=None
-    # → 被 (p.stdout or "") 防御吞成空串 → 报「浏览器返回非 JSON」这种误导性错误。
     try:
-        p = subprocess.run([node, cdp, "eval", js], capture_output=True, text=True,
-                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                           encoding="utf-8", errors="replace",
-                           timeout=timeout, env=env, cwd=str(ROOT))
+        p = _run_command([node, cdp, "eval", js], timeout, text=True, env=env)
     except FileNotFoundError as exc:
         raise NodeExecutableNotFound("未找到 Node.js 可执行文件，请安装 Node.js 或设置 WATCH_NODE") from exc
     if p.returncode != 0:
-        # 2026-10-05 真机出现过 p.stderr 为 None（原因未复现），防御掉，
-        # 让真实错误进 error 字段而不是被 AttributeError 掩盖
         raise RuntimeError((p.stderr or "").strip()
                            or "cdp eval 失败（浏览器没起 / 没有可定位的标签页？）")
     return (p.stdout or "").strip()
+
+
+def _stamp():
+    return {"ts": int(time.time()), "time": time.strftime("%Y-%m-%d %H:%M:%S")}
 
 
 def poll_once(node: str, cdp: str, sec_uid: str, target_url: Optional[str]) -> Dict[str, Any]:
@@ -172,20 +149,10 @@ def poll_once(node: str, cdp: str, sec_uid: str, target_url: Optional[str]) -> D
     if not data.get("ok"):
         raise RuntimeError("页面 fetch 失败：%s" % data.get("err"))
 
-    out = {
-        "ts": int(time.time()),
-        "time": time.strftime("%Y-%m-%d %H:%M:%S"),
-        "live_status": data.get("live_status"),
-        "room_id_str": data.get("room_id_str"),
-        "nick": data.get("nick"),
-        "fans": data.get("fans"),
-        "web_rid": None,
-        "room_status": None,
-        "user_count": None,
-        "title": None,
-        "api_code": data.get("code"),   # status_code 原值（0=正常）
-        "api_msg": data.get("msg"),     # status_msg 原值（如 blocked）
-    }
+    out = _stamp()
+    out.update((k, data.get(k)) for k in ("live_status", "room_id_str", "nick", "fans"))
+    out.update(web_rid=None, room_status=None, user_count=None, title=None,
+               api_code=data.get("code"), api_msg=data.get("msg"))  # 保留原值（如 blocked）
     rd = data.get("room_data")
     if rd:
         try:
@@ -206,11 +173,7 @@ def cached_web_rid(tag: str) -> Optional[str]:
     if not tag or any(c in '/\\:*?"<>|' for c in tag):
         return None
     path = DATA / ("watch_%s.config.json" % tag)
-    try:
-        config = json.loads(path.read_text(encoding="utf-8-sig"))
-    except (OSError, ValueError):
-        return None
-    rooms = config.get("rooms") if isinstance(config, dict) else None
+    rooms = read_object(path, "utf-8-sig").get("rooms")
     if not isinstance(rooms, list):
         return None
     matches = [r.get("room_id") for r in rooms if isinstance(r, dict) and r.get("label") == tag]
@@ -252,17 +215,15 @@ def poll_with_fallback(node: str, cdp: str, sec_uid: str, target_url: str, tag: 
     try:
         primary = poll_once(node, cdp, sec_uid, target_url)
         kind = classify_env_failure(primary)
-        if kind is None and primary.get("api_code") in (None, 0):
-            if (primary.get("is_live") is True and primary.get("web_rid")) or is_confirmed_offline(primary):
-                return primary
+        if _probe_status(primary, kind) != "unknown":
+            return primary
         reason = "profile_blocked_or_empty" if kind == "auth" else "profile_unconfirmed"
     except NodeExecutableNotFound:
         raise
     except (RuntimeError, ValueError, OSError, subprocess.SubprocessError, AttributeError, TypeError) as exc:
         reason = "profile_blocked_or_empty" if "blocked" in str(exc).lower() else "profile_request_failed"
 
-    result = {"ts": int(time.time()), "time": time.strftime("%Y-%m-%d %H:%M:%S"),
-              "profile_error": reason, "error": reason, "is_live": False}
+    result = {**_stamp(), "profile_error": reason, "error": reason, "is_live": False}
     rid = cached_web_rid(tag)
     if not rid:
         result["room_enter_result"] = "no_cached_room"
@@ -281,7 +242,7 @@ def poll_with_fallback(node: str, cdp: str, sec_uid: str, target_url: str, tag: 
                 "owner_unconfirmed", "live_unconfirmed", "request_failed")
         result["room_enter_result"] = outcome if outcome in safe else "request_failed"
         return result
-    return {"ts": int(time.time()), "time": time.strftime("%Y-%m-%d %H:%M:%S"),
+    return {**_stamp(),
             "is_live": True, "live_status": None, "room_status": 2, "web_rid": rid,
             "room_id_str": internal, "nick": details.get("nick"),
             "title": details.get("title"), "user_count": details.get("user_count"),
@@ -294,72 +255,23 @@ def _append(out_path: Path, rec: Dict[str, Any]) -> None:
         f.write(json.dumps(rec, ensure_ascii=False) + "\n")
 
 
-# ---------------------------------------------------------------- 环境异常判定
-# 老大 2026-10-04 拍板：遇到登录态/通道受限**不放弃任务**，暂停并请求人工协助，
-# 恢复后自动继续（脚本不退出，不丢采集）。
+# 登录态或通道受限时降频重试，恢复后继续采集。
 ASSIST_STREAK = 3        # 连续多少轮环境异常才判定「需要人工」
 ASSIST_RETRY_SECONDS = 300  # 等待人工期间的重试间隔（降频，别 60s 打一次风控）
 
-# ---- 采集进程自愈（2026-10-29） ----
-# main.py 会因外部原因被硬杀（日志无 traceback、rc=1）。以前这里用一次性
-# `started` 标志，杀了就再也不重生，形成「探测正常 / 直播中 / 零数据」的静默失效。
 COLLECTOR_FAST_EXIT_SECONDS = 180.0  # 存活短于这个算「刚起就退」
 COLLECTOR_FUSE = 4                   # 连续这么多次刚起就退 → 暂停自动重启
 COLLECTOR_PAUSE_SECONDS = 900.0      # 暂停多久后自动再试（不永久放弃）
 COLLECTOR_HEALTHY_SECONDS = 600.0    # 跑满这么久算健康，清零快速退出计数
 
 
-def classify_env_failure(rec: Dict[str, Any]) -> Optional[str]:
-    """把一轮探测结果分类：None=正常；'auth'=登录态/风控受限；'channel'=浏览器通道不可达。
-
-    判据（全部来自实测过的失败形态）：
-    - rec 带 `error`：cdp 不可达 / 页面 fetch 抛错 → channel；错误文本含 blocked → auth
-    - `api_msg == "blocked"`：接口被风控（登录态或环境异常）→ auth
-    - 三要素全空（live_status/nick/room_id_str 均为 None）：接口返回空壳，
-      多半是未登录或被风控 → auth（正常未开播时 live_status=0、nick 有值）
-    """
-    if "error" in rec:
-        return "auth" if "blocked" in str(rec["error"]) else "channel"
-    if str(rec.get("api_msg") or "").lower() == "blocked":
-        return "auth"
-    if rec.get("live_status") is None and rec.get("nick") is None \
-            and rec.get("room_id_str") is None:
-        return "auth"
-    if "room_data_parse_error" in rec:
-        return "channel"
-    if rec.get("is_live") and rec.get("web_rid"):
-        return None
-    # is_live=False also means "could not derive the room URL". A profile that
-    # says live, lacks its status, or has an unknown status is not an offline
-    # observation. Only the documented live_status=0 shape is affirmative.
-    if type(rec.get("live_status")) is not int or rec["live_status"] != 0 \
-            or rec.get("room_status") == 2:
-        return "channel"
-    return None
-
-
-def is_confirmed_offline(rec: Dict[str, Any], kind: Optional[str] = None) -> bool:
-    """本轮是否是「**有效响应**里明确未在播」—— 只有这种才允许累计下播。
-
-    ★ 2026-11-01 审计 P0：main 循环原来直接看 ``rec["is_live"]``，而探测抛异常时
-      except 分支会兜底造一个 ``is_live=False`` 的 rec。于是浏览器掉线 / CDP 端口
-      没响应 / 登录态被风控，两轮（约 2 分钟）就把一个**正在正常收弹幕**的采集器
-      杀掉（走 finally 的 proc.terminate()），整场数据断在这里；而 watch 子进程
-      本身还活着、看门狗看它活着判健康 →「进程活着 + 直播中 + 零数据」重演。
-
-      环境异常时探测结果无效：既不能累加 offline_streak（否则迟早凑够 2 次），
-      也不能动采集器（它跟探测通道是两条独立链路）。
-
-    :param rec: 本轮探测记录（含兜底 rec）
-    :param kind: 已算好的 classify_env_failure 结果；None 表示调用方没算，本函数自算
-    """
-    if kind is None:
-        kind = classify_env_failure(rec)
-    if kind is not None:
-        return False
-    return (not rec.get("is_live") and type(rec.get("live_status")) is int
-            and rec["live_status"] == 0 and rec.get("room_status") != 2
-            and "room_data_parse_error" not in rec)
+def _probe_status(rec, kind):
+    """资料接口和客户告警共用的有效响应判据。"""
+    if kind is not None or rec.get("api_code") not in (None, 0):
+        return "unknown"
+    if rec.get("is_live") is True and rec.get("web_rid"):
+        return "live"
+    return "offline" if is_confirmed_offline(rec, kind) else "unknown"
 
 
 def _announce_assist(streak: int) -> None:
@@ -372,53 +284,34 @@ def _customer_monitoring_step(state, tag, rec, kind, *, sec_uid, file_tag=None,
     """Observe one installed-role sample without changing collection decisions."""
     if not CUSTOMER:
         return None
-    if customer_stop_requested(CUSTOMER, allow_parent=True):
-        state.retire()
-        return state.snapshot()
-    enabled = target_watch_enabled(CUSTOMER["roster"], tag, sec_uid)
-    if enabled is None:
-        state.pause()
+
+    def active():
+        # A slow probe or delivery may span a disable/stop request.
+        current = False if _stopping() else target_watch_enabled(CUSTOMER["roster"], tag, sec_uid)
+        if current is False:
+            state.retire()
+        elif current is None:
+            state.pause()
+        return current is True
+
+    def permitted():
+        return (not customer_stop_requested(CUSTOMER, allow_parent=True, strict=True)
+                and target_watch_enabled(CUSTOMER["roster"], tag, sec_uid) is True)
+
+    if not active():
         return state.snapshot()
     now = time.monotonic() if now is None else now
     wall_now = time.time() if wall_now is None else wall_now
-    probe = "unknown"
-    if kind is None and rec.get("api_code") in (None, 0):
-        if rec.get("is_live") is True and rec.get("web_rid"):
-            probe = "live"
-        elif is_confirmed_offline(rec, kind):
-            probe = "offline"
-    event = state.observe(now=now, wall_now=wall_now, probe=probe,
-        probe_ts=rec.get("ts"), active=enabled,
+    event = state.observe(now=now, wall_now=wall_now, probe=_probe_status(rec, kind),
+        probe_ts=rec.get("ts"), active=True,
         business_ts=latest_business_timestamp(DATA, tag, wall_now, file_tag=file_tag)
-        if enabled and business_filename_unique(CUSTOMER["roster"], tag, file_tag) else None)
-    if event is not None:
-        # A target can be stopped or disabled while a slow browser query runs.
-        if customer_stop_requested(CUSTOMER, allow_parent=True):
-            state.retire()
+        if business_filename_unique(CUSTOMER["roster"], tag, file_tag) else None)
+    if event is not None and active():
+        if deliver_event(state, event, tag, now, _notify, permitted=permitted):
+            print("[通知] 持续异常%s已发送。" % ("恢复" if event.action == "recovery" else "提醒"))
         else:
-            current = target_watch_enabled(CUSTOMER["roster"], tag, sec_uid)
-            if current is False:
-                state.retire()
-            elif current is None:
-                state.pause()
-            else:
-                def permitted():
-                    return (not customer_stop_requested(CUSTOMER, allow_parent=True, strict=True)
-                            and target_watch_enabled(CUSTOMER["roster"], tag, sec_uid) is True)
-                delivered = deliver_event(state, event, tag, now, _notify, permitted=permitted)
-                if delivered:
-                    print("[通知] 持续异常%s已发送。" % (
-                        "恢复" if event.action == "recovery" else "提醒"))
-                else:
-                    if customer_stop_requested(CUSTOMER, allow_parent=True):
-                        state.retire()
-                    else:
-                        current = target_watch_enabled(CUSTOMER["roster"], tag, sec_uid)
-                        if current is False:
-                            state.retire()
-                        elif current is None:
-                            state.pause()
-                    print("[通知] 持续异常通知未送达；仅在目标仍启用时按限频重试。")
+            active()
+            print("[通知] 持续异常通知未送达；仅在目标仍启用时按限频重试。")
     return state.snapshot()
 
 
@@ -446,12 +339,12 @@ def heal_channel(node: str, cdp: str, target_url: str) -> Optional[str]:
         pass  # eval 本身失败（端口死/页面异常）也走修复；goto 再失败由下轮兜底
     if CUSTOMER and not browser_owner_valid(CUSTOMER):
         return "客户浏览器身份待确认，未导航未知浏览器"
-    r = subprocess.run([node, cdp, "goto", "https://www.douyin.com"],
-                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                       capture_output=True, text=True, encoding="utf-8",
-                       errors="replace", timeout=60, cwd=str(ROOT))
-    if r.returncode == 0 and '"url"' in (r.stdout or ""):
-        return "已发起监控页面重新导航，开播状态待下轮探测确认"
+    try:
+        r = _run_command([node, cdp, "goto", "https://www.douyin.com"], 60, text=True)
+        if r.returncode == 0 and '"url"' in (r.stdout or ""):
+            return "已发起监控页面重新导航，开播状态待下轮探测确认"
+    except (OSError, subprocess.SubprocessError):
+        pass  # 导航失败不代表下播，等待新探测，不中断已有采集。
     return "监控页面重新导航未成功，等下轮探测"
 
 
@@ -472,23 +365,12 @@ def make_config(web_rid: str, tag: str, llm: bool, template: Path) -> Path:
         cfg.pop("web_rid", None)
         out.parent.mkdir(parents=True, exist_ok=True)
         with file_lock(out):
-            fd, tmp = tempfile.mkstemp(prefix=out.name + ".", suffix=".tmp", dir=out.parent)
-            try:
-                with os.fdopen(fd, "w", encoding="utf-8") as f:
-                    json.dump(cfg, f, ensure_ascii=False, indent=2)
-                    f.flush()
-                    os.fsync(f.fileno())
-                os.replace(tmp, out)
-            finally:
-                try:
-                    os.unlink(tmp)
-                except FileNotFoundError:
-                    pass
+            atomic_json(out, cfg, indent=2)
     return out
 
 
 def start_collector(cfg_path: Path, llm: bool) -> subprocess.Popen:
-    if CUSTOMER and customer_stop_requested(CUSTOMER, allow_parent=True):
+    if _stopping():
         raise KeyboardInterrupt
     py = ROOT / ".venv" / "Scripts" / "python.exe"
     exe = CUSTOMER["python"] if CUSTOMER else str(py) if py.exists() else sys.executable
@@ -508,10 +390,7 @@ def rebuild_dashboard(timeout: float = 60.0) -> bool:
     """在 watch 退出前有界等待重算，避免后台构建被本轮 Job 一并回收。"""
     dash = str(Path(__file__).resolve().parent / "dashboard_build.py")
     try:
-        result = subprocess.run(
-            [sys.executable, dash], cwd=str(ROOT), capture_output=True,
-            encoding="utf-8", errors="replace", timeout=timeout,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        result = _run_command([sys.executable, dash], timeout)
     except subprocess.TimeoutExpired:
         print("[监控] 看板重算超时（不影响监控）")
         return False
@@ -531,27 +410,15 @@ def plan_collector(started: bool, rc: Optional[int], alive_seconds: float,
                    healthy_seconds: float = COLLECTOR_HEALTHY_SECONDS,
                    pause_seconds: float = COLLECTOR_PAUSE_SECONDS,
                    fast_exit_seconds: float = COLLECTOR_FAST_EXIT_SECONDS):
-    """本轮该对采集进程做什么（纯函数，零 IO，供单测）。
+    """按进程退出码和存活时间返回 (action, restarts, fast_exits, paused_until)。
 
-    为什么要有它：以前这里是 `if args.start and not started:` —— 一次性标志，
-    main.py 死掉后再也不会重生，而本进程照常探测、照常打「★开播」，
-    看门狗只看本进程活没活 → 「进程活着 + 直播中 + 零数据」可以静默几十分钟。
-
-    :return: (action, restarts, fast_exits, paused_until)
-        action:
-          ``alive``   上一轮还活着 → 什么都不做
-          ``start``   从未起过 → 首次启动
-          ``restart`` 上一轮已退出 → 重生
-          ``paused``  熔断冷却中 → 继续探测，本轮不起
-          ``fuse``    本次触发熔断（调用方发告警），本轮不起
+    start/restart 才能启动进程，alive/paused 继续探测，fuse 仅在进入冷却时告警。
     """
-    if started and rc is None:
-        # 活着：跑够久就把「刚起就退」计数清零（否则一个陈年计数会一直压着）
-        if alive_seconds >= healthy_seconds:
-            fast_exits = 0
-        return "alive", restarts, fast_exits, paused_until
     if not started:
         return "start", restarts, fast_exits, paused_until
+    if rc is None:
+        # 持续健康则清零历史秒退；暂停期间不重复统计同一次退出。
+        return "alive", restarts, 0 if alive_seconds >= healthy_seconds else fast_exits, paused_until
     if now < paused_until:
         return "paused", restarts, fast_exits, paused_until
 
@@ -561,6 +428,139 @@ def plan_collector(started: bool, rc: Optional[int], alive_seconds: float,
         # 熔断：计数归零 + 冷却一段时间。不永久放弃 —— 配置修好后自动恢复。
         return "fuse", restarts, 0, now + pause_seconds
     return "restart", restarts, fast_exits, paused_until
+
+
+def _stopping():
+    return CUSTOMER and customer_stop_requested(CUSTOMER, allow_parent=True)
+
+
+class _Collector:
+    """单场采集生命周期。只有确认直播才检查重启，未知探测不推进下播计数。"""
+
+    def __init__(self, args, tag):
+        self.args, self.tag = args, tag
+        self.proc = self.file_tag = None
+        self.started_at = self.paused_until = 0.0
+        self.restarts = self.fast_exits = self.offline = 0
+        self.resume_room = os.environ.get("WATCH_RESUME_ROOM_ID")
+        self.prompted = False
+        self.fail_streak = 0
+        self.failure = None
+        self.last_heal = 0.0
+
+    def record_probe(self, rec, rnd, out_path, alert):
+        """更新当前主播的探测状态，先落盘，再自愈和处理开下播。"""
+        kind = classify_env_failure(rec)
+        if alert is not None:
+            # 安装版由 watcher 负责持续异常通知，诊断异常不得变成下播或泄露上游异常。
+            try:
+                rec["monitoring_alert"] = _customer_monitoring_step(
+                    alert, self.tag, rec, kind, sec_uid=self.args.sec_uid, file_tag=self.file_tag)
+            except Exception:
+                rec["monitoring_alert"] = {"status": "check_unavailable"}
+        if kind is None:
+            if self.fail_streak >= ASSIST_STREAK:
+                rec["probe_transition"] = "confirmed_again"
+                print("[探测] 本轮已重新确认主播开播状态（轮 %d）。" % rnd)
+            self.fail_streak = 0
+        else:
+            self.fail_streak = self.fail_streak + 1 if kind == self.failure else 1
+            if self.fail_streak == ASSIST_STREAK:
+                rec["probe_transition"] = "sustained_unknown"
+                _announce_assist(self.fail_streak)
+        self.failure = kind
+        _append(out_path, rec)
+        if kind == "channel" and time.time() - self.last_heal >= HEAL_COOLDOWN_SECONDS:
+            self.last_heal = time.time()
+            action = heal_channel(self.args.node, self.args.cdp, self.args.target_url)
+            if action:
+                print("[页面检查] %s" % action)
+        return self.observe(rec, kind, rnd)
+
+    def observe(self, rec, kind, rnd):
+        """返回 True 表示已收到两次明确的下播响应，应结束本场。"""
+        if rec.get("is_live"):
+            self.offline = 0
+            print("[轮 %d] ★开播 %s | web_rid=%s room_id=%s 在线=%s | %s"
+                  % (rnd, rec.get("nick"), rec.get("web_rid"), rec.get("room_id_str"),
+                     rec.get("user_count"), rec.get("title")))
+            if self.args.start:
+                self.ensure_live(rec)
+            elif not self.prompted:
+                print("[监控] 采集命令（自取）：")
+                print("    .venv\\Scripts\\python.exe main.py --room %s  # 注意：--room 落盘文件名不带 tag"
+                      % rec.get("web_rid"))
+                print("    或（带 tag，推荐）：先写 rooms 再 python main.py --config <cfg>")
+                self.prompted = True
+        elif not is_confirmed_offline(rec, kind):
+            print("[轮 %d] 探测异常（%s），本轮不判定开播状态；采集器%s"
+                  % (rnd, kind, "保持运行" if self.proc is not None else "未启动"))
+        elif self.proc is None or not self.args.start:
+            print("[轮 %d] 未开播 live_status=%s nick=%s"
+                  % (rnd, rec.get("live_status"), rec.get("nick")))
+        else:
+            self.offline += 1
+            print("[轮 %d] 未在播（连续 %d 次）" % (rnd, self.offline))
+            if self.offline >= 2:
+                print("[监控] 已下播，停止采集。")
+                _notify("[竞品监控] 已确认下播，准备结束采集：%s" % self.tag,
+                        key="offline-%s" % self.tag, cooldown=600.0)
+                return True
+        return False
+
+    def ensure_live(self, rec):
+        proc, tag = self.proc, self.tag
+        alive = time.time() - self.started_at if proc is not None else 0.0
+        action, self.restarts, self.fast_exits, self.paused_until = plan_collector(
+            started=proc is not None, rc=proc.poll() if proc is not None else None,
+            alive_seconds=alive, restarts=self.restarts, fast_exits=self.fast_exits,
+            paused_until=self.paused_until, now=time.time())
+        if action == "fuse":
+            print("[采集] ⛔ 连续刚起就退，暂停自动重启 %.0fs（探测继续）" % COLLECTOR_PAUSE_SECONDS)
+            _notify("[竞品监控][需人工处理] %s：采集连续 %d 次刚起就退，"
+                    "已暂停自动重启 %.0f 分钟，之后自动再试"
+                    % (tag, COLLECTOR_FUSE, COLLECTOR_PAUSE_SECONDS / 60),
+                    key="collector-fuse-%s" % tag, cooldown=1800.0)
+            return
+        if action == "restart":
+            print("[采集] ⚠️ 上一轮采集已退出 rc=%s（存活 %.0fs，本场第 %d 次重启）"
+                  % (proc.returncode, alive, self.restarts))
+            _notify("[竞品监控][采集中断] %s：采集进程退出 rc=%s（存活 %.0fs），准备第 %d 次重启"
+                    % (tag, proc.returncode, alive, self.restarts),
+                    key="collector-restart-%s" % tag, cooldown=900.0)
+        elif action != "start":
+            return
+
+        web_rid = str(rec["web_rid"])
+        cfg_path = make_config(web_rid, tag, self.args.llm, Path(self.args.config))
+        print("[监控] 已生成配置：%s" % cfg_path)
+        self.proc = start_collector(cfg_path, self.args.llm)
+        self.file_tag = RoomConfig(room_id=web_rid, label=tag).file_tag()
+        self.started_at = time.time()
+        if proc is None:
+            if self.resume_room and self.resume_room == rec.get("room_id_str"):
+                print("[监控] 维护前已确认同一场直播，本次不重复推送开播消息。")
+            else:
+                _notify("[竞品监控] ★开播 %s | %s | web_rid=%s，采集进程已启动"
+                        % (rec.get("nick"), rec.get("title") or "无标题", web_rid),
+                        key="live-%s" % tag, cooldown=600.0)
+        self.resume_room = None
+
+    def stop(self):
+        proc = self.proc
+        if proc is None:
+            return
+        print("[监控] 终止采集进程 pid=%s" % proc.pid)
+        if _stopping():
+            # main sees the same exact ancestor request and runs rt.stop().
+            while proc.poll() is None:
+                time.sleep(.25)
+            return
+        proc.terminate()
+        try:
+            proc.wait(timeout=15)
+        except Exception:
+            proc.kill()
 
 
 def main() -> int:
@@ -581,188 +581,54 @@ def main() -> int:
                     help="监控浏览器的目标页面，默认定位抖音 www 主页")
     args = ap.parse_args()
     # 路径延迟解析：环境变量 → 仓内自持副本 → PATH / 旧位置兜底
-    if installed_layout() is not None:
-        try:
-            node = resolve_node()
-        except NodeExecutableNotFound:
-            print("客户安装缺少固定的 Node.js；请检查安装组件。", flush=True)
-            return 4
-        cdp = resolve_cdp()
-        if (args.node and Path(args.node).resolve() != Path(node).resolve()
-                or args.cdp and Path(args.cdp).resolve() != Path(cdp).resolve()):
-            ap.error("客户安装的 Node.js 或 CDP 脚本路径不匹配")
-        args.node, args.cdp = node, cdp
-    if not args.node:
-        args.node = resolve_node()
-    if not args.cdp:
-        args.cdp = resolve_cdp()
+    installed = installed_layout() is not None
+    try:
+        node = resolve_node() if installed or not args.node else args.node
+    except NodeExecutableNotFound:
+        if not installed:
+            raise
+        print("客户安装缺少固定的 Node.js；请检查安装组件。", flush=True)
+        return 4
+    cdp = resolve_cdp() if installed or not args.cdp else args.cdp
+    if installed and (args.node and Path(args.node).resolve() != Path(node).resolve()
+                      or args.cdp and Path(args.cdp).resolve() != Path(cdp).resolve()):
+        ap.error("客户安装的 Node.js 或 CDP 脚本路径不匹配")
 
+    args.node, args.cdp = node, cdp
     tag = args.tag or "watch"
     out_path = DATA / ("watch_%s.jsonl" % tag)
 
-    proc: Optional[subprocess.Popen] = None
-    resume_room = os.environ.get("WATCH_RESUME_ROOM_ID")
-    prompted = False          # 只在「不自动采集」模式下用于「命令只提示一次」
-    offline_streak = 0
-    # ---- 采集进程自愈状态（2026-10-29） ----
-    # ★ 原实现是 `started` 一次性标志：第一次开播起完 main.py 就再也不管了。
-    #   后果 —— main.py 被外部杀掉后，本进程仍每 60s 探测、每轮都打「★开播」，
-    #   但**永远不再起采集**；而看门狗只看本进程活没活，于是「进程活着 + 直播中 +
-    #   零数据」可以静默持续几十分钟（10-29 20:01 起框框就是这样丢的）。
-    #   现在改成每轮检查 proc.poll()，死了就重生。
-    collector_started_at = 0.0
-    collector_restarts = 0    # 本场累计重启次数（跑够 COLLECTOR_HEALTHY_SECONDS 才清零）
-    collector_fast_exits = 0  # 连续「刚起就死」次数，用于熔断防打爆
-    collector_paused_until = 0.0  # 熔断冷却截止时刻（过了自动再试）
-    collector_file_tag = None
-
+    collector = _Collector(args, tag)
     print("[监控] 目标 sec_uid=%s 间隔=%.0fs 自动采集=%s 状态文件=%s"
           % (args.sec_uid, args.interval, args.start, out_path))
 
     rnd = 0
-    fail_streak = 0
-    assist_kind: Optional[str] = None
-    announced = False
-    last_heal = 0.0
     monitoring_alert = MonitoringAlertState(time.monotonic()) if CUSTOMER else None
     try:
-        while True:
-            if CUSTOMER and customer_stop_requested(CUSTOMER, allow_parent=True):
-                break
+        while not _stopping():
             rnd += 1
             try:
-                rec = poll_with_fallback(args.node, args.cdp, args.sec_uid, args.target_url, tag)
+                rec = poll_with_fallback(node, cdp, args.sec_uid, args.target_url, tag)
             except NodeExecutableNotFound as e:
                 print("[配置错误] %s" % e)
                 return 2
             except Exception as e:
                 print("[轮 %d] 轮询失败：%s" % (rnd, e))
-                rec = {"ts": int(time.time()), "time": time.strftime("%Y-%m-%d %H:%M:%S"),
-                       "error": str(e), "is_live": False}
+                rec = {**_stamp(), "error": str(e), "is_live": False}
 
-            if CUSTOMER and customer_stop_requested(CUSTOMER, allow_parent=True):
+            if _stopping():
                 break
-            # The installed watcher owns sustained-unknown notifications; its
-            # legacy external Health probe is not installed or scheduled here.
-            kind = classify_env_failure(rec)
-            if monitoring_alert is not None:
-                try:
-                    rec["monitoring_alert"] = _customer_monitoring_step(
-                        monitoring_alert, tag, rec, kind, sec_uid=args.sec_uid,
-                        file_tag=collector_file_tag)
-                except Exception:
-                    # Notification diagnostics never turn an unknown probe into
-                    # offline, stop a collector, or expose an upstream exception.
-                    rec["monitoring_alert"] = {"status": "check_unavailable"}
-            if kind is None:
-                if announced:
-                    rec["probe_transition"] = "confirmed_again"
-                    print("[探测] 本轮已重新确认主播开播状态（轮 %d）。" % rnd)
-                fail_streak, announced, assist_kind = 0, False, None
-            else:
-                if kind != assist_kind:          # 异常类型变了，重新计数
-                    fail_streak, assist_kind, announced = 1, kind, False
-                else:
-                    fail_streak += 1
-                if fail_streak >= ASSIST_STREAK and not announced:
-                    rec["probe_transition"] = "sustained_unknown"
-                    _announce_assist(fail_streak)
-                    announced = True
-            _append(out_path, rec)
-            if kind == "channel" and time.time() - last_heal >= HEAL_COOLDOWN_SECONDS:
-                last_heal = time.time()
-                action = heal_channel(args.node, args.cdp, args.target_url)
-                if action:
-                    print("[页面检查] %s" % action)
-
-            if rec.get("is_live"):
-                offline_streak = 0
-                print("[轮 %d] ★开播 %s | web_rid=%s room_id=%s 在线=%s | %s"
-                      % (rnd, rec.get("nick"), rec.get("web_rid"), rec.get("room_id_str"),
-                         rec.get("user_count"), rec.get("title")))
-                if args.start:
-                    # ★ 每轮都检查采集进程死没死（不是一次性标志，见 plan_collector）
-                    alive = (time.time() - collector_started_at) if proc is not None else 0.0
-                    action, collector_restarts, collector_fast_exits, \
-                        collector_paused_until = plan_collector(
-                            started=proc is not None,
-                            rc=(proc.poll() if proc is not None else None),
-                            alive_seconds=alive,
-                            restarts=collector_restarts,
-                            fast_exits=collector_fast_exits,
-                            paused_until=collector_paused_until,
-                            now=time.time())
-
-                    if action == "restart":
-                        print("[采集] ⚠️ 上一轮采集已退出 rc=%s（存活 %.0fs，"
-                              "本场第 %d 次重启）"
-                              % (proc.returncode, alive, collector_restarts))
-                        _notify(
-                            "[竞品监控][采集中断] %s：采集进程退出 rc=%s（存活 %.0fs），"
-                                "准备第 %d 次重启"
-                            % (tag, proc.returncode, alive, collector_restarts),
-                            key="collector-restart-%s" % tag, cooldown=900.0)
-                    elif action == "fuse":
-                        print("[采集] ⛔ 连续刚起就退，暂停自动重启 %.0fs（探测继续）"
-                              % COLLECTOR_PAUSE_SECONDS)
-                        _notify(
-                            "[竞品监控][需人工处理] %s：采集连续 %d 次刚起就退，"
-                            "已暂停自动重启 %.0f 分钟，之后自动再试"
-                            % (tag, COLLECTOR_FUSE, COLLECTOR_PAUSE_SECONDS / 60),
-                            key="collector-fuse-%s" % tag, cooldown=1800.0)
-
-                    if action in ("start", "restart"):
-                        web_rid = str(rec["web_rid"])
-                        cfg_path = make_config(web_rid, tag, args.llm, Path(args.config))
-                        print("[监控] 已生成配置：%s" % cfg_path)
-                        was_restart = proc is not None
-                        proc = start_collector(cfg_path, args.llm)
-                        collector_file_tag = RoomConfig(room_id=web_rid, label=tag).file_tag()
-                        collector_started_at = time.time()
-                        # 首次开播才发「★开播」；重生已经在上面发过「采集中断」
-                        if not was_restart and resume_room and resume_room == rec.get("room_id_str"):
-                            print("[监控] 维护前已确认同一场直播，本次不重复推送开播消息。")
-                        elif not was_restart:
-                            _notify(
-                                "[竞品监控] ★开播 %s | %s | web_rid=%s，采集进程已启动"
-                                % (rec.get("nick"), rec.get("title") or "无标题",
-                                   web_rid),
-                                key="live-%s" % tag, cooldown=600.0)
-                        resume_room = None
-                elif not prompted:
-                    print("[监控] 采集命令（自取）：")
-                    print("    .venv\\Scripts\\python.exe main.py --room %s%s"
-                          % (rec.get("web_rid"), "  # 注意：--room 落盘文件名不带 tag"))
-                    print("    或（带 tag，推荐）：先写 rooms 再 python main.py --config <cfg>")
-                    prompted = True  # 只提示一次
-            elif not is_confirmed_offline(rec, kind):
-                # ★ 探测异常（登录态/通道坏）→ 本轮结果无效，不判定开播状态。
-                #   offline_streak 不动、采集器不动：下播只能是「有效响应里
-                #   明确未在播」，不能是「我们没探到」（2026-11-01 审计 P0）。
-                print("[轮 %d] 探测异常（%s），本轮不判定开播状态；采集器%s"
-                      % (rnd, kind, "保持运行" if proc is not None else "未启动"))
-            elif proc is not None and args.start:
-                offline_streak += 1
-                print("[轮 %d] 未在播（连续 %d 次）" % (rnd, offline_streak))
-                if offline_streak >= 2:
-                    print("[监控] 已下播，停止采集。")
-                    _notify("[竞品监控] 已确认下播，准备结束采集：%s" % tag,
-                                     key="offline-%s" % tag, cooldown=600.0)
-                    break
-            else:
-                print("[轮 %d] 未开播 live_status=%s nick=%s"
-                      % (rnd, rec.get("live_status"), rec.get("nick")))
-
-            if args.once:
+            if collector.record_probe(rec, rnd, out_path, monitoring_alert):
                 break
-            if args.max_rounds and rnd >= args.max_rounds:
+            if args.once or (args.max_rounds and rnd >= args.max_rounds):
                 break
-            # 等待人工协助期间降频重试（风控恢复需要时间，60s 打一次反而刺激风控）
-            delay = max(args.interval, ASSIST_RETRY_SECONDS) if announced else args.interval
+            delay = args.interval
+            if collector.fail_streak >= ASSIST_STREAK:
+                delay = max(delay, ASSIST_RETRY_SECONDS)
             if CUSTOMER:
                 deadline = time.monotonic() + delay
                 while time.monotonic() < deadline:
-                    if customer_stop_requested(CUSTOMER, allow_parent=True):
+                    if _stopping():
                         raise KeyboardInterrupt
                     time.sleep(min(.25, max(0, deadline - time.monotonic())))
             else:
@@ -772,19 +638,8 @@ def main() -> int:
     finally:
         if monitoring_alert is not None:
             monitoring_alert.retire()
-        if proc is not None:
-            print("[监控] 终止采集进程 pid=%s" % proc.pid)
-            if CUSTOMER and customer_stop_requested(CUSTOMER, allow_parent=True):
-                # main sees the same exact ancestor request and runs rt.stop().
-                while proc.poll() is None:
-                    time.sleep(.25)
-            else:
-                proc.terminate()
-                try:
-                    proc.wait(timeout=15)
-                except Exception:
-                    proc.kill()
-        # 2026-10-07：下播后重算看板（弹幕已 flush 完；失败只打日志不拖垮监控）
+        collector.stop()
+        # 采集落盘后重算看板，失败只记日志。
         if not CUSTOMER:
             rebuild_dashboard()
     return 0

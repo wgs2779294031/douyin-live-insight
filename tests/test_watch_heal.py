@@ -82,3 +82,14 @@ def test_heal_navigates_when_eval_unreachable(monkeypatch):
                         lambda *a, **k: ran.append(a) or FakeCompleted())
     out = w.heal_channel("node", "cdp.mjs", "douyin.com")
     assert out and "重新导航" in out
+
+
+def test_failed_navigation_is_not_a_reason_to_stop_collection(monkeypatch):
+    _fake_cdp_eval(monkeypatch, None)
+    monkeypatch.setattr(w, "CUSTOMER", None)
+    for error in (w.subprocess.TimeoutExpired("synthetic", 60), OSError("synthetic")):
+        def fail(*args, **kwargs):
+            raise error
+        monkeypatch.setattr(w.subprocess, "run", fail)
+        result = w.heal_channel("synthetic", "unused", "unused")
+        assert "未成功" in result and "下轮" in result

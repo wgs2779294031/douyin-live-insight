@@ -90,10 +90,19 @@ def _final_path(api, handle):
     return os.path.normcase(value)
 
 
+def _descriptor(api, handle, mode):
+    """Transfer ownership to the CRT, or close the native handle on failure."""
+    try:
+        import msvcrt
+        return msvcrt.open_osfhandle(handle, mode | os.O_BINARY)
+    except BaseException:
+        api.CloseHandle(handle)
+        raise
+
+
 @contextlib.contextmanager
 def _directory_leases(path, api):
     """Pin existing ordinary ancestors; never create or enumerate state content."""
-    import msvcrt
     fds = []
     try:
         for directory in reversed((path, *path.parents)):
@@ -103,11 +112,7 @@ def _directory_leases(path, api):
             handle = api.CreateFileW(str(directory), 0x81, 3, None, 3, 0x2200000, None)
             if handle in (None, ctypes.c_void_p(-1).value):
                 raise ctypes.WinError(ctypes.get_last_error())
-            try:
-                fd = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
-            except BaseException:
-                api.CloseHandle(handle)
-                raise
+            fd = _descriptor(api, handle, os.O_RDONLY)
             fds.append(fd)
             opened = os.fstat(fd)
             if ((opened.st_dev, opened.st_ino) != (before.st_dev, before.st_ino)
@@ -134,9 +139,8 @@ def _state_probe(state):
         return {"state": "missing", "created_directories": False}
     if os.name != "nt":
         return {"state": "not_checked", "reason": "windows_required"}
-    import msvcrt
     name = ".doctor-" + uuid.uuid4().hex + ".tmp"
-    probe, fd, created, may_mark = path / name, None, False, False
+    probe, created, may_mark = path / name, False, False
     try:
         api = _kernel()
         with _directory_leases(path, api):
@@ -144,11 +148,7 @@ def _state_probe(state):
             if handle in (None, ctypes.c_void_p(-1).value):
                 raise ctypes.WinError(ctypes.get_last_error())
             created = True
-            try:
-                fd = msvcrt.open_osfhandle(handle, os.O_RDWR | os.O_BINARY)
-            except BaseException:
-                api.CloseHandle(handle)
-                raise
+            fd = _descriptor(api, handle, os.O_RDWR)
             try:
                 before = os.fstat(fd)
                 expected = os.path.normcase(str(probe))
@@ -182,8 +182,7 @@ def _state_probe(state):
                         if not api.SetFileInformationByHandle(handle, 4, ctypes.byref(cancel), ctypes.sizeof(cancel)):
                             raise DoctorError("state_probe_cleanup_unconfirmed")
                 finally:
-                    closing, fd = fd, None
-                    os.close(closing)
+                    os.close(fd)
             try:
                 probe.lstat()
             except FileNotFoundError:
@@ -319,8 +318,10 @@ def _doctor(target, *, deep=False, inspect_install=None):
         steps.append("Check the Microsoft x64 VC runtime prerequisite: " + VC_URL)
     if facts["browser"]["state"] == "missing":
         steps.append("Install/select Edge before collection; board/materials do not require it: " + EDGE_URL)
-    if any(not present for present in components.values()):
+    if not all(components.values()):
         steps.append("Keep the installation unchanged and verify missing private components; do not fall back to PATH.")
+    # Only prerequisites and storage affect the limited result, not a busy port.
+    limited = bool(steps) or facts["disk"].get("low_space", True)
     if any(value["state"] != "bind_available_at_check" for value in facts["ports"].values()):
         steps.append("Query status/gate-status to identify existing owners; a used port alone is not a conflict or drain proof.")
     steps.append("For explicit native-import checks use CustomerLauncher.exe doctor-imports --target <target>.")
@@ -331,8 +332,6 @@ def _doctor(target, *, deep=False, inspect_install=None):
         return _result(False, "state_unwritable", facts, not_checked, steps)
     if facts["disk"].get("low_space"):
         steps.append("Provide space for audio and derived data; this warning is not the install/staging minimum.")
-    limited = (not all(components.values()) or facts["browser"]["state"] == "missing"
-               or facts["vc_runtime"]["state"] != "files_present_hint" or facts["disk"].get("low_space", True))
     return _result(True, "checks_passed_limited" if limited else "checks_passed", facts, not_checked, steps)
 
 
@@ -380,14 +379,24 @@ def doctor_imports(target, *, importer=importlib.import_module):
     except (OSError, ValueError, ImportError):
         return _result(False, "installation_unconfirmed", exit_code=78)
     # Suppress native as well as Python import chatter; emit only the final JSON.
-    saved, results, complete = [], None, True
     original = (sys.stdout, sys.stderr, sys.__stdout__, sys.__stderr__)
+    complete = True
+
+    def cleanup(operation, *args):
+        nonlocal complete
+        try:
+            operation(*args)
+        except OSError:
+            complete = False
+
     try:
         if not _flush_streams(original):
             raise OSError("stdio_flush_unconfirmed")
-        with open(os.devnull, "w", encoding="utf-8") as discard:
+        with contextlib.ExitStack() as restore, open(os.devnull, "w", encoding="utf-8") as discard:
             for descriptor in (1, 2):
-                saved.append((descriptor, os.dup(descriptor)))
+                copy = os.dup(descriptor)
+                restore.callback(cleanup, os.close, copy)
+                restore.callback(cleanup, os.dup2, copy, descriptor)
                 os.dup2(discard.fileno(), descriptor)
             with contextlib.redirect_stdout(discard), contextlib.redirect_stderr(discard):
                 try:
@@ -395,26 +404,10 @@ def doctor_imports(target, *, importer=importlib.import_module):
                 finally:
                     # A library may retain the original TextIOWrapper instead
                     # of consulting sys.stdout. Drain it before restoring fds.
-                    drained = _flush_streams(original)
-                    try:
-                        discard.flush()
-                    except (OSError, ValueError):
-                        drained = False
-                    if not drained:
+                    if not _flush_streams((*original, discard)):
                         raise OSError("stdio_flush_unconfirmed")
     except (OSError, ValueError):
-        complete = False
-    finally:
-        for descriptor, copy in reversed(saved):
-            try:
-                os.dup2(copy, descriptor)
-            except OSError:
-                complete = False
-            finally:
-                try:
-                    os.close(copy)
-                except OSError:
-                    complete = False
+        results = None
     if not complete or results is None:
         return _result(False, "native_imports_unconfirmed")
     passed = all(row["ok"] for row in results)
@@ -478,10 +471,8 @@ def _cli_main(argv=None):
         # shutdown or retained wrappers must continue writing to the sink.
         sys.stdout = sys.stderr = None
         if protocol is not None:
-            try:
+            with contextlib.suppress(OSError):
                 os.close(protocol)
-            except OSError:
-                pass
 
 
 if __name__ == "__main__":

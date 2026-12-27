@@ -1,6 +1,7 @@
 """Read-only validation shared by the public desktop and archive builders."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -9,6 +10,8 @@ import re
 import stat
 import zipfile
 
+CLIENT_NAME = "安装直播监控.exe"
+MANIFEST_TOKEN = "__BUNDLE_MANIFEST_SHA256__"
 BLOCK = 1024 * 1024
 MAX_MANIFEST = 8 * BLOCK
 MAX_FILE = 2 * 1024 * BLOCK
@@ -26,6 +29,15 @@ class PackagingError(ValueError):
 def require(condition, code):
     if not condition:
         raise PackagingError(code)
+
+
+def command_result(command, args, fallback, extra_error):
+    try:
+        result = command(**vars(args))
+    except (OSError, ValueError, KeyError, zipfile.BadZipFile, extra_error) as error:
+        result = {"ok": False, "code": str(error) if isinstance(error, PackagingError) else fallback}
+    print(json.dumps(result, ensure_ascii=True))
+    return 0 if result["ok"] else 1
 
 
 def hex_digest(value):
@@ -66,37 +78,52 @@ def disjoint(left, right):
     require(not left.is_relative_to(right) and not right.is_relative_to(left), "overlapping_paths")
 
 
-def digest_file(path, *, allow_hardlinks=False):
+def hash_stream(stream, output=None):
+    checksum, count = hashlib.sha256(), 0
+    while block := stream.read(BLOCK):
+        count += len(block)
+        checksum.update(block)
+        if output is not None:
+            output.write(block)
+    return count, checksum.hexdigest()
+
+
+def verify_members(archive, expected, scope):
+    for name, row in expected.items():
+        require(archive.getinfo(name).file_size == row["bytes"], scope + "_size_mismatch")
+        with archive.open(name) as member:
+            _, digest = hash_stream(member)
+        require(digest == row["sha256"], scope + "_sha256_mismatch")
+
+
+@contextmanager
+def checked_input(path, *, limit=None, allow_hardlinks=False):
     path = ordinary(path, allow_hardlinks=allow_hardlinks)
     before = signature(path.stat())
-    checksum = hashlib.sha256()
+    if limit is not None:
+        require(before[2] <= limit, "input_capacity")
     with path.open("rb") as stream:
         require(signature(os.fstat(stream.fileno())) == before, "input_changed")
-        for data in iter(lambda: stream.read(BLOCK), b""):
-            checksum.update(data)
+        yield stream, before[2]
         require(signature(os.fstat(stream.fileno())) == before, "input_changed")
     require(signature(path.stat()) == before, "input_changed")
-    return checksum.hexdigest()
+
+
+def digest_file(path, *, allow_hardlinks=False):
+    with checked_input(path, allow_hardlinks=allow_hardlinks) as (stream, _):
+        return hash_stream(stream)[1]
 
 
 def read_file(path, *, limit=MAX_MANIFEST):
-    path = ordinary(path)
-    before = signature(path.stat())
-    require(before[2] <= limit, "input_capacity")
-    with path.open("rb") as stream:
-        require(signature(os.fstat(stream.fileno())) == before, "input_changed")
+    with checked_input(path, limit=limit) as (stream, size):
         raw = stream.read(limit + 1)
-        require(len(raw) == before[2]
-                and signature(os.fstat(stream.fileno())) == before, "input_changed")
-    require(signature(path.stat()) == before, "input_changed")
-    return raw
+        require(len(raw) == size, "input_changed")
+        return raw
 
 
 def unique_pairs(pairs):
-    value = {}
-    for key, item in pairs:
-        require(key not in value, "duplicate_json_key")
-        value[key] = item
+    value = dict(pairs)
+    require(len(value) == len(pairs), "duplicate_json_key")
     return value
 
 
@@ -124,6 +151,20 @@ def json_bytes(value):
     return (json.dumps(value, ensure_ascii=True, sort_keys=True, indent=2, allow_nan=False) + "\n").encode("utf-8")
 
 
+def _component(name):
+    if name.startswith("payload/") and (name.split("/")[1] in {"app", "runtime", "assets", "notices"}
+            or name in {"payload/installation.json", "payload/payload-manifest.json"}):
+        return "product"
+    if name.startswith("manager/python/") or name in {
+            "manager/code/customer_bundle.py", "manager/code/customer_install.py",
+            "manager/code/local_doctor.py", "manager/code/customer_upgrade.py", "manager/code/customer_upgrade_gate.py"}:
+        return "manager"
+    if name in {"entry/CustomerLauncher.exe", "entry/CustomerLauncherW.exe"}:
+        return "entry"
+    require(name in {"CustomerSetup.exe", "AGENT_INSTALL.md"}, "invalid_manifest_component")
+    return "bootstrap" if name == "CustomerSetup.exe" else "guide"
+
+
 class ValidatedBundle:
     """Validate an explicitly trusted ZIP without extracting or executing it.
 
@@ -141,10 +182,8 @@ class ValidatedBundle:
             self.before = signature(self.path.stat())
             self.handle = self.path.open("rb")
             require(signature(os.fstat(self.handle.fileno())) == self.before, "input_changed")
-            checksum = hashlib.sha256()
-            for data in iter(lambda: self.handle.read(BLOCK), b""):
-                checksum.update(data)
-            require(checksum.hexdigest() == self.expected_sha256, "bundle_sha256_mismatch")
+            _, digest = hash_stream(self.handle)
+            require(digest == self.expected_sha256, "bundle_sha256_mismatch")
             self.stable()
             self.handle.seek(0)
             self.zip = zipfile.ZipFile(self.handle)
@@ -184,19 +223,18 @@ class ValidatedBundle:
             else:
                 require(kind != stat.S_IFDIR, "invalid_file_member")
                 files[name] = info
+        # Directory entries must have parents too. One exact lookup per member
+        # checks the entire chain, including the spelling of empty directories.
         for name in (*files, *directories):
-            parts = name.split("/")
-            require(all("/".join(parts[:n]) in directories for n in range(1, len(parts))),
-                    "missing_directory_member")
+            require("/" not in name or name.rpartition("/")[0] in directories, "missing_directory_member")
         require("bundle.manifest.json" in files and files["bundle.manifest.json"].file_size <= MAX_MANIFEST,
                 "bundle_manifest_missing")
         self.manifest_raw = self.zip.read("bundle.manifest.json")
         self.manifest = read_json_bytes(self.manifest_raw)
         manifest = self.manifest
         require(isinstance(manifest, dict) and type(manifest.get("schema")) is int
-                and manifest["schema"] == 1 and manifest.get("kind") == "customer_bundle",
-                "bundle_manifest_invalid")
-        require(isinstance(manifest.get("version"), str) and isinstance(manifest.get("channel"), str),
+                and manifest["schema"] == 1 and manifest.get("kind") == "customer_bundle"
+                and isinstance(manifest.get("version"), str) and isinstance(manifest.get("channel"), str),
                 "bundle_manifest_invalid")
         rows, dirs = manifest.get("files"), manifest.get("directories")
         require(isinstance(rows, list) and isinstance(dirs, list), "bundle_manifest_invalid")
@@ -205,21 +243,7 @@ class ValidatedBundle:
             require(isinstance(row, dict) and set(row) == {"path", "bytes", "sha256", "component"},
                     "invalid_manifest_row")
             name = relative_name(row["path"])
-            component = row["component"]
-            valid_component = (
-                (component == "product" and name.startswith("payload/")
-                 and (name.split("/")[1] in {"app", "runtime", "assets", "notices"}
-                      or name in {"payload/installation.json", "payload/payload-manifest.json"}))
-                or (component == "manager" and (name.startswith("manager/python/") or name in {
-                    "manager/code/customer_bundle.py", "manager/code/customer_install.py",
-                    "manager/code/local_doctor.py", "manager/code/customer_upgrade.py",
-                    "manager/code/customer_upgrade_gate.py"}))
-                or (component == "entry" and name in {
-                    "entry/CustomerLauncher.exe", "entry/CustomerLauncherW.exe"})
-                or (component == "bootstrap" and name == "CustomerSetup.exe")
-                or (component == "guide" and name == "AGENT_INSTALL.md")
-            )
-            require(valid_component, "invalid_manifest_component")
+            require(row["component"] == _component(name), "invalid_manifest_component")
             require(name != "bundle.manifest.json" and name.casefold() not in aliases, "duplicate_manifest_path")
             aliases.add(name.casefold())
             require(type(row["bytes"]) is int and 0 <= row["bytes"] <= MAX_FILE, "invalid_manifest_row")
@@ -227,24 +251,23 @@ class ValidatedBundle:
             declared[name] = row
         normalized = [relative_name(name) for name in dirs]
         require(len(normalized) == len(set(name.casefold() for name in normalized)), "duplicate_manifest_path")
-        require(set(files) == set(declared) | {"bundle.manifest.json"}
+        require(files.keys() == declared.keys() | {"bundle.manifest.json"}
                 and directories == set(normalized), "bundle_inventory_mismatch")
         self.manifest_sha256 = hashlib.sha256(self.manifest_raw).hexdigest()
-        self.expected_files = dict(declared)
+        self.expected_files = declared
         self.expected_files["bundle.manifest.json"] = {
             "path": "bundle.manifest.json", "bytes": len(self.manifest_raw), "sha256": self.manifest_sha256}
-        for name, row in self.expected_files.items():
-            require(files[name].file_size == row["bytes"], "member_size_mismatch")
-            checksum = hashlib.sha256()
-            with self.zip.open(name) as member:
-                for block in iter(lambda: member.read(BLOCK), b""):
-                    checksum.update(block)
-            require(checksum.hexdigest() == row["sha256"], "member_sha256_mismatch")
+        verify_members(self.zip, self.expected_files, "member")
         require("CustomerSetup.exe" in declared, "setup_missing")
         with self.zip.open("CustomerSetup.exe") as setup:
             require(setup.read(2) == b"MZ", "setup_not_windows_executable")
         self.setup_sha256 = declared["CustomerSetup.exe"]["sha256"]
         self.files, self.directories, self.infos = files, directories, infos
+
+    def binding(self):
+        return {"bundle_sha256": self.expected_sha256, "bundle_manifest_sha256": self.manifest_sha256,
+                "setup_sha256": self.setup_sha256, "bundle_version": self.manifest["version"],
+                "bundle_channel": self.manifest["channel"]}
 
     def close(self):
         if self.zip is not None:

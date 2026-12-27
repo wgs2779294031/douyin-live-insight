@@ -24,15 +24,14 @@ import argparse
 import json
 import sys
 from pathlib import Path
-from typing import Any, List, Tuple
+from typing import List, Tuple
 
 WIRE_NAMES = {0: "varint", 1: "fixed64", 2: "bytes", 5: "fixed32"}
 
 
 def _read_varint(buf: bytes, i: int) -> Tuple[int, int]:
-    shift = 0
     val = 0
-    while True:
+    for shift in range(0, 64, 7):
         if i >= len(buf):
             raise ValueError("varint 越界（数据可能被截断）")
         b = buf[i]
@@ -40,9 +39,19 @@ def _read_varint(buf: bytes, i: int) -> Tuple[int, int]:
         val |= (b & 0x7F) << shift
         if not (b & 0x80):
             return val, i
-        shift += 7
-        if shift > 63:
-            raise ValueError("varint 过长")
+    raise ValueError("varint 过长")
+
+
+def _bytes_field(raw, depth, max_depth):
+    """优先展示可读文本，其次尝试子消息；达到深度上限或无法判断时保留原字节。"""
+    if raw and depth < max_depth:
+        if (text := _try_text(raw)) is not None:
+            return "text", text
+        try:
+            return "msg", _parse(raw, depth + 1, max_depth)
+        except (ValueError, RecursionError):
+            pass
+    return "hex", raw.hex()
 
 
 def _parse(buf: bytes, depth: int = 0, max_depth: int = 6) -> List[dict]:
@@ -56,37 +65,19 @@ def _parse(buf: bytes, depth: int = 0, max_depth: int = 6) -> List[dict]:
             raise ValueError("字段号为 0")
         entry = {"f": fno, "wire": WIRE_NAMES.get(wtype, wtype)}
         if wtype == 0:
-            v, i = _read_varint(buf, i)
-            entry["varint"] = v
-        elif wtype == 1:
-            entry["fixed64"] = buf[i:i + 8].hex()
-            i += 8
-        elif wtype == 5:
-            entry["fixed32"] = buf[i:i + 4].hex()
-            i += 4
+            entry["varint"], i = _read_varint(buf, i)
+        elif wtype in (1, 5):
+            width = 8 if wtype == 1 else 4
+            entry[entry["wire"]] = buf[i:i + width].hex()
+            i += width
         elif wtype == 2:
-            ln, i = _read_varint(buf, i)
-            raw = buf[i:i + ln]
-            if len(raw) < ln:
+            length, i = _read_varint(buf, i)
+            if length > len(buf) - i:
                 raise ValueError("length-delimited 越界")
-            i += ln
-            entry["len"] = ln
-            if depth < max_depth and raw:
-                # 依次尝试：可打印文本 → 嵌套 message → hex
-                text = _try_text(raw)
-                if text is not None:
-                    entry["text"] = text
-                else:
-                    try:
-                        sub = _parse(raw, depth + 1, max_depth)
-                        if sub:
-                            entry["msg"] = sub
-                        else:
-                            entry["hex"] = raw.hex()
-                    except Exception:
-                        entry["hex"] = raw.hex()
-            else:
-                entry["hex"] = raw.hex()
+            key, value = _bytes_field(buf[i:i + length], depth, max_depth)
+            entry.update(len=length)
+            entry[key] = value
+            i += length
         else:
             raise ValueError(f"未知 wire type {wtype}（字段 {fno}）")
         fields.append(entry)
@@ -114,12 +105,9 @@ def _fmt(fields: List[dict], indent: int = 0) -> List[str]:
     out = []
     pad = "  " * indent
     for f in fields:
-        if "varint" in f:
-            out.append(f"{pad}#{f['f']} varint = {f['varint']}")
-        elif "fixed64" in f:
-            out.append(f"{pad}#{f['f']} fixed64 = {f['fixed64']}")
-        elif "fixed32" in f:
-            out.append(f"{pad}#{f['f']} fixed32 = {f['fixed32']}")
+        number = next((field for field in ("varint", "fixed64", "fixed32") if field in f), None)
+        if number:
+            out.append(f"{pad}#{f['f']} {number} = {f[number]}")
         elif "text" in f:
             out.append(f"{pad}#{f['f']} str({f['len']}) = {f['text']!r}")
         elif "msg" in f:
@@ -145,13 +133,12 @@ def main() -> int:
     elif args.probe:
         data = json.loads(Path(args.probe).read_text(encoding="utf-8"))
         raws = data.get("raw_unknown_methods") or {}
-        if args.method:
-            items = raws.get(args.method) or []
-        else:
+        if not args.method:
             print("可解的 method：")
             for k, v in raws.items():
                 print(f"  {k}: {len(v)} 条")
             return 0
+        items = raws.get(args.method) or []
         if not items:
             print(f"{args.method} 没有留存样本")
             return 1

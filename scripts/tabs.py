@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import urllib.request
 from pathlib import Path
@@ -27,7 +28,6 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def _profile() -> Path:
     """和 run_watchdog.resolve_profile 保持同一口径（换浏览器就换 profile）。"""
-    import os
     p = os.environ.get("WATCH_BROWSER_PROFILE")
     if p:
         return Path(p)
@@ -42,7 +42,6 @@ PROFILE = _profile()
 
 
 def _port() -> int:
-    import os
     return int(os.environ.get("WATCH_DEBUG_PORT") or 9222)
 
 
@@ -75,15 +74,22 @@ def main() -> int:
         return 1
 
     print("当前 %d 个页面：" % len(pages))
+    duplicates, live = [], []
+    seen = set()
     for i, t in enumerate(pages):
         kind = "?"
         u = t.get("url") or ""
         if "live.douyin.com" in u:
             kind = "直播"
+            live.append(t.get("id"))
         elif "douyin.com" in u:
             kind = "抖音"
         elif u.startswith("chrome://"):
             kind = "内置"
+        if "--sweep" in args and u and not u.startswith("chrome://"):
+            if u in seen:
+                duplicates.append(t.get("id"))
+            seen.add(u)
         print("  [%2d] %-4s %s" % (i, kind, u[:96]))
 
     if "--sessions" in args:
@@ -97,21 +103,11 @@ def main() -> int:
             print("\n会话目录不存在：%s" % sd)
 
     if "--sweep" in args:
-        seen, killed = set(), 0
-        for t in pages:
-            u = t.get("url") or ""
-            if not u or u.startswith("chrome://"):
-                continue
-            if u in seen and _close(t.get("id")):
-                killed += 1
-            seen.add(u)
+        killed = sum(_close(tid) for tid in duplicates)
         print("\n关掉重复页：%d 个" % killed)
 
     if "--close-live" in args:
-        killed = 0
-        for t in pages:
-            if "live.douyin.com" in (t.get("url") or "") and _close(t.get("id")):
-                killed += 1
+        killed = sum(_close(tid) for tid in live)
         print("\n关掉直播页：%d 个" % killed)
 
     return 0

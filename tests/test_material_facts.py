@@ -347,6 +347,38 @@ def test_bounded_shared_wrapper_matches_original_publish_bytes(case, tmp_path, m
     assert snapshot(data) == before and not list(version.rglob(".nas-export-*"))
 
 
+def test_repeated_and_cross_day_rows_keep_one_reference_in_every_view(case, monkeypatch):
+    data, version = case
+    committed(data)
+    start = datetime(2026, 1, 1, tzinfo=export_records.BEIJING).timestamp()
+    stamps = [start, start + 86400, start + 86399, start + 86401, start]
+    source = data / "danmu_douyin_A_2026-01-01.jsonl"
+    source.write_bytes(b"".join(common.encode({"type": "danmaku", "ts": ts}) for ts in stamps))
+    readonly(monkeypatch)
+    result = build(case)
+    groups = {item["date"]: item for item in result["groups"]}
+    assert sorted(groups) == ["2026-01-01", "2026-01-02"]
+    assert {item["view"] for item in result["files"]} == {"canonical", "shared"}
+    for item in result["files"]:
+        refs = item["source"]["data_refs"]
+        assert refs == sorted(set(refs)) == groups[item["date"]]["source"]["data_refs"]
+        assert source.name in refs
+        if item["view"] == "shared":
+            offset = 0 if item["date"] == "2026-01-01" else 86400
+            values = [row["ts"] for row in rows(version, item) if row["stream"] == "danmu"]
+            assert values == [ts for ts in stamps if start + offset <= ts < start + offset + 86400]
+
+
+def test_repeated_day_still_validates_every_row(case, monkeypatch):
+    data, _ = case
+    valid = {"type": "gift", "ts": STAMP}
+    (data / "danmu_douyin_A_2026-01-01.jsonl").write_bytes(
+        common.encode(valid) + common.encode(dict(valid, tag="wrong")))
+    readonly(monkeypatch)
+    with pytest.raises(common.MaterialError, match="source_identity_mismatch"):
+        build(case)
+
+
 def test_shared_reread_ignores_appended_oversize_tail_and_marks_partial(case, monkeypatch):
     data, version = case
     source = data / "watch_A.jsonl"

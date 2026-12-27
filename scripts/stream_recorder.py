@@ -39,14 +39,13 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import suppress
 import json
-import math
 import os
-import shutil
+import shutil  # Legacy resolver hook shared with watch_anchor_live.
 import signal
 import subprocess
 import sys
-import tempfile
 import urllib.parse
 import urllib.request
 import time
@@ -60,13 +59,15 @@ if str(ROOT) not in sys.path:
 from scripts.local_installation import bootstrap_entry, installed_layout
 bootstrap_entry()
 
-from watch_anchor_live import classify_env_failure, is_confirmed_offline
-from file_lock import FileLock, file_lock
+from watch_anchor_live import classify_env_failure, is_confirmed_offline, resolve_node as _resolve_node
+from file_lock import FileLock, atomic_json, file_lock
+from scripts.process_info import pid_alive, process_create_time as _process_created_at
+from scripts.record_io import aac_fields, finite, flv_offset, flv_tag
+from scripts.watch_records import recent_rows
 from scripts import audio_segments
 from scripts.local_context import (activate_customer_environment, browser_owner_valid, customer_stop_requested,
     load_customer_context, publish_role_ready, validate_role_tag)
 
-ROOT = Path(__file__).resolve().parents[1]
 CUSTOMER = load_customer_context()
 activate_customer_environment(CUSTOMER)
 DATA = Path(CUSTOMER["data"]) if CUSTOMER else ROOT / "data"
@@ -99,30 +100,8 @@ _NODE_FALLBACKS = []
 
 
 def resolve_node() -> str:
-    """定位 node：WATCH_NODE → 本机遗留位置 → PATH（shutil.which）→ 裸名兜底。
-
-    ★ 2026-11-01 审计 P0：原来在候选列表里直接写
-      ``os.popen("where node").read().strip().splitlines()[0]``。列表元素是**先全部
-      求值再赋值**的，所以 `where node` 一旦没有输出（PATH 里没有 node / nvm 未激活 /
-      PATH 被 launcher 截断），`splitlines()[0]` 直接 IndexError，`resolve_node()`
-      整个炸在录制启动路径上 —— 一台没配 node 的机器连「找不到 node」都报不出来。
-      改用 shutil.which：无输出就是 None，天然可判空，也不再拉一个 cmd 子进程。
-    """
-    installed = installed_layout()
-    if installed is not None:
-        selected = installed["node"]
-        if not selected.is_file():
-            raise RuntimeError("客户安装缺少固定的 Node.js")
-        return str(selected)
-    # ★ 逐个按顺序探测，**不要**把 which 写进列表字面量：列表元素先全部求值，
-    #   那样即使 WATCH_NODE 已经命中也会白探一次 PATH（原 bug 的同款形态）。
-    for c in (os.environ.get("WATCH_NODE"), *([] if CUSTOMER else _NODE_FALLBACKS)):
-        if c and Path(c).exists():
-            return c
-    which_node = shutil.which("node")
-    if which_node and Path(which_node).exists():
-        return which_node
-    return "node"
+    # A configured executable must short-circuit PATH lookup, including on machines without Node.
+    return _resolve_node(fallbacks=() if CUSTOMER else _NODE_FALLBACKS)
 
 
 class Log:
@@ -132,67 +111,25 @@ class Log:
 
     def __call__(self, msg: str) -> None:
         line = "[%s] %s" % (datetime.now().strftime("%Y-%m-%d %H:%M:%S"), msg)
-        try:
+        with suppress(Exception):
             with open(self.path, "a", encoding="utf-8") as f:
                 f.write(line + "\n")
-        except Exception:
-            pass
-        try:
+        with suppress(Exception):
             print(line, flush=True)
-        except Exception:
-            pass
-
-
-def pid_alive(pid: int) -> bool:
-    """⚠️ 绝不能用 os.kill(pid, 0) 判活：Windows 上 os.kill 对 0 号信号会直接
-    TerminateProcess，把正在跑的实例杀掉（本项目踩过）。"""
-    if pid <= 0:
-        return False
-    if os.name != "nt":
-        try:
-            os.kill(pid, 0)
-            return True
-        except Exception:
-            return False
-    import ctypes
-    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-    STILL_ACTIVE = 259
-    k32 = ctypes.windll.kernel32
-    h = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
-    if not h:
-        return False
-    try:
-        code = ctypes.c_ulong()
-        if not k32.GetExitCodeProcess(h, ctypes.byref(code)):
-            return False
-        return code.value == STILL_ACTIVE
-    finally:
-        k32.CloseHandle(h)
 
 
 # ------------------------------------------------------------------ 开播状态
 def read_watch_state(tag: str) -> Optional[Dict[str, Any]]:
     """读 data/watch_<tag>.jsonl 最后一行（watch_anchor_live.py 每轮一行）。"""
     p = DATA / ("watch_%s.jsonl" % tag)
-    if not p.exists():
-        return None
     try:
-        with open(p, "rb") as f:
-            f.seek(0, os.SEEK_END)
-            size = f.tell()
-            f.seek(max(0, size - 8192))
-            tail = f.read().decode("utf-8", "replace").strip().splitlines()
-        for line in reversed(tail):
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                return json.loads(line)
-            except Exception:
-                continue
+        return next(recent_rows(p, 8192, skip_errors=Exception), None)
     except Exception:
         return None
-    return None
+
+
+def _session_id(state):
+    return str(state.get("room_id_str") or state.get("room_id") or "")
 
 
 class SessionQuota:
@@ -211,19 +148,7 @@ class SessionQuota:
 
     def _save(self):
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        name = None
-        try:
-            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", delete=False,
-                                             dir=self.path.parent, prefix=self.path.name + ".",
-                                             suffix=".tmp") as fh:
-                name = fh.name
-                json.dump(self.state, fh, ensure_ascii=False)
-                fh.flush()
-                os.fsync(fh.fileno())
-            os.replace(name, self.path)
-        finally:
-            if name and os.path.exists(name):
-                os.unlink(name)
+        atomic_json(self.path, self.state)
 
     def observe(self, st: dict) -> bool:
         if classify_env_failure(st) is not None:
@@ -235,7 +160,7 @@ class SessionQuota:
             return False
         if not st.get("is_live") or not st.get("web_rid"):
             return False
-        sid = str(st.get("room_id_str") or st.get("room_id") or "")
+        sid = _session_id(st)
         old_sid = str(self.state.get("session_id") or "")
         new_session = (not self.state or self.state.get("offline_seen")
                        or (sid and old_sid and sid != old_sid)
@@ -264,42 +189,39 @@ class SessionQuota:
 
 
 # ------------------------------------------------------------------ 抓流地址
+def _pages():
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:%d/json/list" % CDP_PORT, timeout=3) as response:
+            targets = json.loads(response.read().decode("utf-8", "replace"))
+    except Exception:
+        return ()
+    return (tab for tab in targets if tab.get("type") == "page")
+
+
+def _page_ids() -> set:
+    return {tab.get("id") for tab in _pages()}
+
+
+def _close_pages_if(matches) -> int:
+    if CUSTOMER:
+        return 0  # A URL match is never evidence that we own a customer's tab.
+    closed = 0
+    for tab in _pages():
+        if matches(tab):
+            with suppress(Exception):
+                url = "http://127.0.0.1:%d/json/close/%s" % (CDP_PORT, tab.get("id"))
+                urllib.request.urlopen(urllib.request.Request(url, method="PUT"), timeout=3).read()
+                closed += 1
+    return closed
+
+
 def _close_tab_for(web_rid: str) -> None:
     """关掉这个直播间残留的标签页（2026-10-27）。
 
     capture_stream.mjs 带 --close-tab 会自己关，但超时被 kill 时走不到那一步；
     这里按 url 兜底扫一遍，避免一个没关掉的 tab 永久占着一个 renderer 进程。
     """
-    if CUSTOMER:
-        return  # URL guesses do not establish ownership of a customer's tab.
-    try:
-        with urllib.request.urlopen(
-                "http://127.0.0.1:%d/json/list" % CDP_PORT, timeout=3) as r:
-            targets = json.loads(r.read().decode("utf-8", "replace"))
-    except Exception:
-        return
-    for t in targets:
-        if t.get("type") != "page":
-            continue
-        if str(web_rid) not in (t.get("url") or ""):
-            continue
-        try:
-            req = urllib.request.Request(
-                "http://127.0.0.1:%d/json/close/%s" % (CDP_PORT, t.get("id")),
-                method="PUT")
-            urllib.request.urlopen(req, timeout=3).read()
-        except Exception:
-            pass
-
-
-def _page_ids() -> set:
-    try:
-        with urllib.request.urlopen(
-                "http://127.0.0.1:%d/json/list" % CDP_PORT, timeout=3) as r:
-            ts = json.loads(r.read().decode("utf-8", "replace"))
-    except Exception:
-        return set()
-    return {t.get("id") for t in ts if t.get("type") == "page"}
+    _close_pages_if(lambda tab: str(web_rid) in (tab.get("url") or ""))
 
 
 def _close_orphan_pages(before: set) -> int:
@@ -307,51 +229,32 @@ def _close_orphan_pages(before: set) -> int:
 
     `_close_tab_for` 按 web_rid 匹配，可直播间一结束/被风控，reload 会把页面
     跳到 www.douyin.com/jingxuan —— 那时 URL 里已经没有 web_rid，扫不到。
-    所以再做一次「前后快照 diff」：本次新冒出来、URL 又不是直播间的页面，
-    一定是这次抓流留下的孤儿，关掉绝不会碰到别的路正在用的 tab。
+    非客户模式才允许用前后快照清理从直播页跳到普通抖音页的新增标签。
     """
     if CUSTOMER or not before:
         return 0
-    try:
-        with urllib.request.urlopen(
-                "http://127.0.0.1:%d/json/list" % CDP_PORT, timeout=3) as r:
-            ts = json.loads(r.read().decode("utf-8", "replace"))
-    except Exception:
-        return 0
-    killed = 0
-    for t in ts:
-        if t.get("type") != "page" or t.get("id") in before:
-            continue
-        u = t.get("url") or ""
-        if "douyin.com" not in u or "live.douyin.com" in u:
-            continue          # 只清理「跳到普通抖音页」的那种残留
-        try:
-            req = urllib.request.Request(
-                "http://127.0.0.1:%d/json/close/%s" % (CDP_PORT, t.get("id")),
-                method="PUT")
-            urllib.request.urlopen(req, timeout=3).read()
-            killed += 1
-        except Exception:
-            pass
-    return killed
+
+    def orphan(tab):
+        url = tab.get("url") or ""
+        return tab.get("id") not in before and "douyin.com" in url and "live.douyin.com" not in url
+
+    return _close_pages_if(orphan)
 
 
 def capture_stream(web_rid: str, out_json: Path, node: str, wait_ms: int = 20000) -> Optional[Dict[str, Any]]:
-    if CUSTOMER:
-        if (customer_stop_requested(CUSTOMER, _CUSTOMER_IDENTITY)
-                or not browser_owner_valid(CUSTOMER)):
-            return None
-        out_json.parent.mkdir(parents=True, exist_ok=True)
-        return _capture_stream_inner(web_rid, out_json, node, wait_ms)
+    if CUSTOMER and (customer_stop_requested(CUSTOMER, _CUSTOMER_IDENTITY)
+                     or not browser_owner_valid(CUSTOMER)):
+        return None
     out_json.parent.mkdir(parents=True, exist_ok=True)
-    before = _page_ids()
+    before = None if CUSTOMER else _page_ids()
     try:
         return _capture_stream_inner(web_rid, out_json, node, wait_ms)
     finally:
         # 不管抓成没过都扫一遍：mjs 自己会关，但它异常退出（reload 超时之类）时
-        # 走不到收尾那行，tab 就留在浏览器里了。这里按 url + 快照 diff 双保险。
-        _close_tab_for(web_rid)
-        _close_orphan_pages(before)
+        # 走不到收尾那行，tab 就留在浏览器里了。只有旧版自管页面可用 URL + 快照清理。
+        if before is not None:
+            _close_tab_for(web_rid)
+            _close_orphan_pages(before)
 
 
 def _capture_stream_inner(web_rid: str, out_json: Path, node: str,
@@ -382,10 +285,8 @@ def _capture_stream_inner(web_rid: str, out_json: Path, node: str,
 def _windows_curl_ca_path(path: str) -> bytes:
     # The bundled PEM's relative path omits the Unicode part of the install root.
     # Curl opens narrow paths with the Windows ANSI code page, even in Python UTF-8 mode.
-    try:
+    with suppress(ValueError):  # Preserve a configured CA on a different drive.
         path = os.path.relpath(path)
-    except ValueError:
-        pass  # Preserve a configured CA on a different drive.
     encoded = path.encode("mbcs")
     if encoded.decode("mbcs") != path:
         raise UnicodeError("CA path is not representable in the Windows ANSI code page")
@@ -411,15 +312,11 @@ def build_session(cap: Dict[str, Any]):
         s.curl_options.update({CurlOpt.CAINFO: ca_path, CurlOpt.PROXY_CAINFO: ca_path})
     jar = {c["name"]: c["value"] for c in cap.get("cookies", []) if c.get("name")}
     for k, v in jar.items():
-        try:
+        with suppress(Exception):
             s.cookies.set(k, v, domain=".douyin.com")
-        except Exception:
-            pass
     if jar.get("ttwid"):
-        try:
+        with suppress(Exception):
             s.cookies.set("ttwid", jar["ttwid"], domain=".douyincdn.com")
-        except Exception:
-            pass
     # Direct media requests must use real addresses, rather than a proxy's
     # fake-IP DNS answers that cannot be reached through the normal route.
     from stream_network import wrap_session
@@ -433,19 +330,15 @@ QUALITY_ORDER = ["SD1", "SD2", "LD1", "HD1", "FULL_HD1"]
 def pick_stream_url(cap: Dict[str, Any], prefer: str = "auto"):
     """优先 enter_room 的 flv_pull_url（带签名，实测可直连）；兜底播放器 flv URL。"""
     flv = cap.get("flvPullUrl") or {}
-    if prefer and prefer != "auto":
-        for k in (prefer, prefer.upper()):
-            if k in flv:
-                return flv[k], k
-    for k in QUALITY_ORDER:
-        if k in flv:
-            return flv[k], k
+    preferred = (prefer, prefer.upper()) if prefer and prefer != "auto" else ()
+    for key in (*preferred, *QUALITY_ORDER):
+        if key in flv:
+            return flv[key], key
     if flv:
-        k = sorted(flv)[0]
-        return flv[k], k
-    urls = cap.get("playerFlvUrls") or []
-    if urls:
-        return sorted(urls, key=len)[0], "player"
+        key = min(flv)
+        return flv[key], key
+    if urls := cap.get("playerFlvUrls"):
+        return min(urls, key=len), "player"
     return None, None
 
 
@@ -502,6 +395,20 @@ class RecordingProgress:
         }
         self._saved_at = None
 
+    def attach(self, writer, st, process_created_at, should_stop):
+        """Carry only flushed AAC evidence across attempts in the same broadcast."""
+        previous = self.state
+        sid, rid = _session_id(st), str(st["web_rid"])
+        progress = RecordingProgress(self.path, session_id=sid, web_rid=rid,
+                                     process_created_at=process_created_at)
+        if (previous["session_id"] == sid and previous["web_rid"] == rid
+                and previous["phase"] != "offline"):
+            for key in ("last_valid_audio_at", "valid_audio_packets", "valid_audio_bytes"):
+                setattr(writer, key, previous[key])
+                progress.state[key] = previous[key]
+        writer.progress, writer.stop_check = progress, should_stop
+        return progress
+
     def publish(self, writer=None, *, phase=None, force=False):
         stamp = now()
         if not force and self._saved_at is not None and stamp - self._saved_at < self.INTERVAL_SEC:
@@ -520,19 +427,10 @@ class RecordingProgress:
             state["phase"] = phase
         state["updated_at"] = stamp
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = None
         try:
-            fd, tmp = tempfile.mkstemp(prefix=self.path.name + ".", suffix=".tmp", dir=self.path.parent)
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                json.dump(state, fh, ensure_ascii=False)
-                fh.flush()
-                os.fsync(fh.fileno())
-            os.replace(tmp, self.path)
+            atomic_json(self.path, state)
         except OSError as exc:
             raise ProgressWriteError("recording_progress_write_failed") from exc
-        finally:
-            if tmp and os.path.exists(tmp):
-                os.unlink(tmp)
         self.state, self._saved_at = state, stamp
 
 
@@ -549,8 +447,7 @@ def stop_requested(tag: str, process_created_at: Optional[float]) -> bool:
         created = request.get("process_created_at")
         return (request.get("schema") == 1 and request.get("action") == "stop"
                 and type(request.get("pid")) is int and request["pid"] == os.getpid()
-                and type(created) in (int, float) and math.isfinite(created)
-                and abs(created - process_created_at) < 0.000001)
+                and finite(created) and abs(created - process_created_at) < 0.000001)
     except (OSError, ValueError, TypeError, AttributeError):
         return False
 
@@ -593,24 +490,18 @@ class FlvSegWriter:
         self.seg_index = 0  # Allocation consults the durable counter at creation.
         self.seg_start_wall: Optional[float] = None
         self.seg_start_tagms: Optional[int] = None
-        self.seg_bytes = 0
-        self.total_bytes = 0
+        self.seg_bytes = self.total_bytes = 0
         self.segments: List[Dict[str, Any]] = []
         self._tags_in_seg = 0
-        self._script_init = None
-        self._aac_init = None
-        self._aac_config = None
+        self._script_init = self._aac_init = self._aac_config = None
         self.connection_id = 0
         self.connection_active = False
-        self.connection_started_at = None
-        self.connection_audio_at = None
-        self.last_valid_audio_at = None
-        self.valid_audio_packets = 0
-        self.valid_audio_bytes = 0
+        self.connection_started_at = self.connection_audio_at = self.last_valid_audio_at = None
+        self.valid_audio_packets = self.valid_audio_bytes = 0
         self.parser_error = None
-        self.progress = None
-        self.stop_check = None
+        self.progress = self.stop_check = None
         self.closure_errors = []
+        self._progress_phase = self._progress_failed_at = None
 
     # These caps reject a bogus multi-megabyte AUDIO length before buffering its body.
     MAX_TAG_BYTES = {TAG_AUDIO: 8192, TAG_SCRIPT: 64 * 1024, TAG_VIDEO: 8 * 1024 * 1024}
@@ -642,24 +533,25 @@ class FlvSegWriter:
         self._publish(phase=phase, force=True)
 
     def _publish(self, *, phase=None, force=False):
-        if self.progress is not None:
-            if phase is not None:
-                self._progress_phase = phase
-            phase = getattr(self, "_progress_phase", None)
-            failed_at = getattr(self, "_progress_failed_at", None)
-            if not force and failed_at is not None and now() - failed_at < self.progress.INTERVAL_SEC:
-                return
-            try:
-                self.progress.publish(self, phase=phase, force=force)
-                self._progress_failed_at = None
-            except ProgressWriteError:
-                # A sidecar outage must not skip the caller's quota/meta finalizer.
-                # Actual audio flush/write errors are deliberately not caught here.
-                self._progress_failed_at = now()
-                self.log("⚠️ 录音进度状态写入失败，保留音频并继续正常结算")
+        if self.progress is None:
+            return
+        if phase is not None:
+            self._progress_phase = phase
+        failed = self._progress_failed_at
+        if not force and failed is not None and now() - failed < self.progress.INTERVAL_SEC:
+            return
+        try:
+            self.progress.publish(self, phase=self._progress_phase, force=force)
+            self._progress_failed_at = None
+        except ProgressWriteError:
+            # A sidecar outage must not skip the caller's quota/meta finalizer.
+            # Actual audio flush/write errors are deliberately not caught here.
+            self._progress_failed_at = now()
+            self.log("⚠️ 录音进度状态写入失败，保留音频并继续正常结算")
 
     def _invalid(self, reason):
         self.parser_error = reason
+        # Preserve whether the header was accepted until the caller ends the connection.
         self.buf.clear()
         self._close_seg()
         self.connection_active = False
@@ -670,14 +562,13 @@ class FlvSegWriter:
     def _rotate(self) -> None:
         self._close_seg()
         self.seg_index, path = audio_segments.reserve_segment(self.dir.parent, self.dir)
-        name = path.name
         self.fh = open(path, "xb")
-        self.seg_start_wall = now()
-        self._cur_name = name
-        self.fh.write(FLV_HEADER)
-        for t in self.init_tags:
-            self.fh.write(t)
-        self.seg_bytes = len(FLV_HEADER) + sum(len(t) for t in self.init_tags)
+        self.seg_start_wall, self._cur_name = now(), path.name
+        # The header and bounded init tags are charged exactly once per segment.
+        parts = (FLV_HEADER, *self.init_tags)
+        for chunk in parts:
+            self.fh.write(chunk)
+        self.seg_bytes = sum(len(part) for part in parts)
         self.total_bytes += self.seg_bytes
         self._tags_in_seg = 0
 
@@ -690,6 +581,8 @@ class FlvSegWriter:
             os.fsync(handle.fileno())
             handle.close()
         except Exception:
+            # A failed close can leave the descriptor live. Retry release only,
+            # never publish a closure for this segment after an I/O failure.
             handle.close()
             raise
         end_ts = now()
@@ -716,59 +609,95 @@ class FlvSegWriter:
             self.log("⚠️ 分片闭合记录发布失败，音频保留且来源未确认：%s (%s)" % (self._cur_name, reason))
 
     def _need_rotate(self) -> bool:
-        if self.fh is None:
-            return True
-        return (now() - (self.seg_start_wall or now())) >= self.seg_seconds
+        return self.fh is None or now() - (self.seg_start_wall or now()) >= self.seg_seconds
 
     def _remember_init(self, raw: bytes, ttype: int, data: bytes) -> None:
         if ttype == TAG_SCRIPT and self._valid_metadata(data):
             self._script_init = raw
         elif ttype == TAG_AUDIO and data[1] == 0:
             self._aac_init, self._aac_config = raw, data[2:]
+        else:
+            return
         self.init_tags = [t for t in (self._script_init, self._aac_init) if t is not None]
 
     @staticmethod
     def _valid_metadata(data: bytes) -> bool:
         # Only the bounded metadata event is initialization, not arbitrary script
         # payloads accidentally found inside a damaged byte stream.
-        def amf_string(offset):
-            if len(data) < offset + 3 or data[offset] != 2:
-                return None, offset
-            length = int.from_bytes(data[offset + 1:offset + 3], "big")
-            end = offset + 3 + length
-            if not 1 <= length <= 128 or end > len(data):
-                return None, offset
-            return data[offset + 3:end], end
-        name, end = amf_string(0)
-        if name == b"@setDataFrame":
-            name, end = amf_string(end)
-        return name == b"onMetaData"
+        # Include each AMF0 string marker and its exact big-endian length.
+        wrapper = b"\x02\x00\x0d@setDataFrame"
+        event = b"\x02\x00\x0aonMetaData"
+        return data.startswith((event, wrapper + event))
 
     @staticmethod
     def _valid_aac_config(config: bytes) -> bool:
         if not 2 <= len(config) <= 64:
             return False
-        object_type = config[0] >> 3
-        frequency_index = ((config[0] & 7) << 1) | (config[1] >> 7)
-        channel_config = (config[1] >> 3) & 15
+        object_type, frequency_index, channel_config = aac_fields(config)
         # Reject reserved values; retain ordinary AAC LC, HE and other defined profiles.
-        if object_type not in (1, 2, 3, 4, 5, 6, 7, 17, 19, 20, 21, 22, 23, 29):
-            return False
-        if frequency_index in (13, 14) or channel_config > 7:
+        if channel_config > 7 or object_type not in (1, 2, 3, 4, 5, 6, 7, 17, 19, 20, 21, 22, 23, 29):
             return False
         if frequency_index == 15:
-            if len(config) < 5:
-                return False
             explicit_rate = (int.from_bytes(config[:5], "big") >> 7) & 0xFFFFFF
-            if not 1 <= explicit_rate <= 384000:
-                return False
+            return len(config) >= 5 and 1 <= explicit_rate <= 384000
+        return frequency_index <= 12
+
+    def _read_header(self):
+        if len(self.buf) < 9:
+            return
+        try:
+            offset = flv_offset(self.buf)
+        except ValueError as error:
+            self._invalid(str(error))
+        if len(self.buf) >= offset + 4:
+            if self.buf[offset:offset + 4] != b"\0\0\0\0":
+                self._invalid("invalid_first_previous_size")
+            del self.buf[:offset + 4]
+            self.header_seen = True
+
+    def _accept_audio(self, data):
+        """Validate before rotating. A repeated decoder configuration consumes no quota."""
+        if len(data) < 3 or data[0] >> 4 != 10 or data[1] not in (0, 1):
+            self._invalid("invalid_aac_tag")
+        if data[1] == 1:
+            if self._aac_config is None:
+                self._invalid("aac_config_missing")
+            return True
+        config = data[2:]
+        if not self._valid_aac_config(config):
+            self._invalid("invalid_aac_config")
+        if config == self._aac_config:
+            return False
+        if self._aac_config is not None:
+            self._close_seg()
+            self._aac_init = self._aac_config = None
+            self.init_tags = [self._script_init] if self._script_init else []
         return True
 
-    # -- 对外 --------------------------------------------------------
+    def _write_tag(self, raw, ttype, tagms):
+        data = raw[11:-4] if ttype != TAG_VIDEO else b""
+        if ttype == TAG_AUDIO and not self._accept_audio(data):
+            return False
+        # Replay old initialization before registering this tag, never twice.
+        if self._need_rotate():
+            self._rotate()
+            self.seg_start_tagms = tagms
+        self._remember_init(raw, ttype, data)
+        self.fh.write(raw)
+        self.seg_bytes += len(raw)
+        self.total_bytes += len(raw)
+        self._tags_in_seg += 1
+        if ttype == TAG_AUDIO and data[1] == 1:
+            self.last_valid_audio_at = self.connection_audio_at = now()
+            self.valid_audio_packets += 1
+            self.valid_audio_bytes += len(data) - 2
+            self.parser_error = None
+            self._publish(phase="recording")
+        return True
+
     def feed(self, chunk: bytes) -> None:
-        # Preserve the one-stream helper API, but all subsequent streams require
-        # explicit begin_connection(), including after an error or close.
-        if self.connection_id == 0:
+        """One implicit connection for compatibility. Errors and reconnects require begin_connection()."""
+        if not self.connection_id:
             self.begin_connection()
         if not self.connection_active:
             raise FlvParseError("connection_not_started")
@@ -776,81 +705,27 @@ class FlvSegWriter:
         if len(self.buf) > self.MAX_BUFFER_BYTES:
             self._invalid("buffer_limit")
         if not self.header_seen:
-            if len(self.buf) < 9:
+            self._read_header()
+            if not self.header_seen:
                 return
-            if self.buf[:3] != b"FLV" or self.buf[3] != 1 or self.buf[4] & ~5:
-                self._invalid("invalid_flv_header")
-            hdr_len = int.from_bytes(self.buf[5:9], "big")
-            if not 9 <= hdr_len <= 4096:
-                self._invalid("invalid_header_length")
-            if len(self.buf) < hdr_len + 4:
-                return
-            if self.buf[hdr_len:hdr_len + 4] != b"\0\0\0\0":
-                self._invalid("invalid_first_previous_size")
-            del self.buf[:hdr_len + 4]
-            self.header_seen = True
-        while True:
-            if len(self.buf) < 11:
-                self._publish()
-                return
-            ttype = self.buf[0]
-            if ttype not in (TAG_AUDIO, TAG_VIDEO, TAG_SCRIPT):
-                self._invalid("invalid_tag_type")
-            size = int.from_bytes(self.buf[1:4], "big")
-            if not 1 <= size <= self.MAX_TAG_BYTES[ttype]:
-                self._invalid("invalid_tag_size")
-            if self.buf[8:11] != b"\0\0\0":
-                self._invalid("invalid_stream_id")
-            tagms = int.from_bytes(self.buf[4:7], "big") | (self.buf[7] << 24)
-            total = 11 + size + 4
-            if len(self.buf) < total:
-                self._publish()
-                return
-            if int.from_bytes(self.buf[total - 4:total], "big") != 11 + size:
+        while len(self.buf) >= 11:
+            try:
+                ttype, size, tagms = flv_tag(self.buf, self.MAX_TAG_BYTES)
+            except ValueError as error:
+                self._invalid(str(error))
+            end = 11 + size
+            if len(self.buf) < end + 4:
+                break
+            if int.from_bytes(self.buf[end:end + 4], "big") != end:
                 self._invalid("invalid_previous_tag_size")
-            raw = bytes(self.buf[:total])
-            data = raw[11:11 + size]
-            del self.buf[:total]
-            is_audio = False
-            if ttype == TAG_AUDIO:
-                if len(data) < 3 or data[0] >> 4 != 10 or data[1] not in (0, 1):
-                    self._invalid("invalid_aac_tag")
-                if data[1] == 0:
-                    if not self._valid_aac_config(data[2:]):
-                        self._invalid("invalid_aac_config")
-                    if data[2:] == self._aac_config:
-                        # No need to append identical initialization, even when
-                        # timestamps differ. Rotation replays the cached one once.
-                        continue
-                    if self._aac_config is not None and data[2:] != self._aac_config:
-                        # A configuration change starts a new independently decodable
-                        # segment; never replay the obsolete sequence header into it.
-                        self._close_seg()
-                        self._aac_init = self._aac_config = None
-                        self.init_tags = [self._script_init] if self._script_init else []
-                else:
-                    if self._aac_config is None:
-                        self._invalid("aac_config_missing")
-                    is_audio = True
-            if ttype != TAG_VIDEO or self.keep_video:
-                # 先决定是否换片（换片会重放 init_tags），再登记 init tag —— 顺序不能反，
-                # 否则首片会把本条 tag 既当 init 重放一遍、又被写一遍（重复 28 字节）。
-                if self._need_rotate():
-                    self._rotate()
-                    self.seg_start_tagms = tagms
-                self._remember_init(raw, ttype, data)
-                self.fh.write(raw)
-                self.seg_bytes += len(raw)
-                self.total_bytes += len(raw)
-                self._tags_in_seg += 1
-                if is_audio:
-                    self.last_valid_audio_at = self.connection_audio_at = now()
-                    self.valid_audio_packets += 1
-                    self.valid_audio_bytes += len(data) - 2
-                    self.parser_error = None
-                    self._publish(phase="recording")
+            # Validate the trailer even for discarded video. Keep a single copy of retained tags.
+            raw = bytes(memoryview(self.buf)[:end + 4]) if ttype != TAG_VIDEO or self.keep_video else None
+            del self.buf[:end + 4]
+            if raw and not self._write_tag(raw, ttype, tagms):
+                continue
             if self.total_bytes >= self.quota_bytes:
                 raise QuotaExceeded()
+        self._publish()
 
     def close(self) -> None:
         self.end_connection("stopped")
@@ -886,20 +761,7 @@ def write_meta(out_dir: Path, session_meta: Dict[str, Any]) -> None:
         merged["segments"] = sorted(segs.values(), key=lambda x: x.get("file", ""))
         merged["sessions"] = sessions
         merged["total_mb_all"] = round(sum(float(s.get("bytes", 0)) for s in segs.values()) / 1048576, 2)
-        tmp = None
-        try:
-            fd, tmp = tempfile.mkstemp(prefix="meta.json.", suffix=".tmp", dir=out_dir)
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                json.dump(merged, fh, ensure_ascii=False, indent=1)
-                fh.flush()
-                os.fsync(fh.fileno())
-            os.replace(tmp, mp)
-        finally:
-            if tmp is not None:
-                try:
-                    os.unlink(tmp)
-                except FileNotFoundError:
-                    pass
+        atomic_json(mp, merged, indent=1)
 
 
 def spawn_transcribe(tag: str, day: str, log: Log) -> None:
@@ -927,25 +789,17 @@ def spawn_transcribe(tag: str, day: str, log: Log) -> None:
         log("⚠️ 找不到 transcribe_backfill.py，跳过转写")
         return
     try:
-        out = open(DATA / ("transcribe_%s.log" % tag), "a", encoding="utf-8")
         # ★ 必须显式给 utf-8：父进程是无窗口的 pythonw，环境里没有 PYTHONIOENCODING，
         #   子进程会按 locale(cp936) 写 stdout → 打印 `▶` 时 UnicodeEncodeError，
         #   一场直播的转写就这么静默失败（2026-10-26 实测：一天 5 场 643MB 全没转）。
-        env = os.environ.copy()
-        env["PYTHONIOENCODING"] = "utf-8"
-        env["PYTHONUTF8"] = "1"
-        if CUSTOMER:
-            env.pop("DY_CUSTOMER_STOP", None)
-            env.pop("DY_CUSTOMER_ROLE_NONCE", None)
-        proc = subprocess.Popen(
-            [CUSTOMER["python"] if CUSTOMER else sys.executable, str(script), "--tag", tag, "--date", day],
-            cwd=str(ROOT), stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
-            creationflags=NO_WINDOW, env=env,
-        )
-        out.close()  # Popen owns its copied handle; the recorder need not retain it.
-        if CUSTOMER:
-            _TRANSCRIBE_CHILDREN[:] = [child for child in _TRANSCRIBE_CHILDREN if child.poll() is None]
-            _TRANSCRIBE_CHILDREN.append(proc)
+        env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUTF8="1")
+        # Popen copies the handle. Also close our copy if process creation fails.
+        with open(DATA / ("transcribe_%s.log" % tag), "a", encoding="utf-8") as out:
+            proc = subprocess.Popen(
+                [sys.executable, str(script), "--tag", tag, "--date", day],
+                cwd=str(ROOT), stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                creationflags=NO_WINDOW, env=env,
+            )
         lock.write_text(str(proc.pid), encoding="utf-8")
         log("📝 已触发转写 pid=%d → data/speech_%s_%s.jsonl（日志 data/transcribe_%s.log）"
             % (proc.pid, tag, day, tag))
@@ -959,28 +813,27 @@ def pull_loop(tag: str, web_rid: str, writer: FlvSegWriter, log: Log,
               node: str, cap: Dict[str, Any], quit_flag: List[bool],
               quality: str = "auto", refresh_margin_sec: int = 900) -> str:
     """Own the current HTTP session through replacements and every exit path."""
-    current = [None]
+    current = None
 
     def close_session(session):
-        close = getattr(session, "close", None)
-        if close is not None:
-            try:
+        try:
+            if close := getattr(session, "close", None):
                 close()
-            except Exception:
-                log("⚠️ 录音网络会话清理失败")
+        except Exception:
+            log("⚠️ 录音网络会话清理失败")
 
     def new_session(captured):
-        replacement = build_session(captured)
-        previous, current[0] = current[0], replacement
+        nonlocal current
+        previous, current = current, build_session(captured)
         close_session(previous)
-        return replacement
+        return current
 
     try:
         return _pull_loop_impl(tag, web_rid, writer, log, refresh_min, poll_sec,
                                max_minutes, node, cap, quit_flag, quality,
                                refresh_margin_sec, new_session)
     finally:
-        close_session(current[0])
+        close_session(current)
 
 
 _STREAM_REQUEST_REASONS = frozenset({
@@ -1030,33 +883,29 @@ def _pull_loop_impl(tag: str, web_rid: str, writer: FlvSegWriter, log: Log,
     def should_stop() -> bool:
         return quit_flag[0] or bool(writer.stop_check and writer.stop_check())
 
-    def wait(seconds) -> bool:
-        return interruptible_wait(seconds, should_stop)
-
-    def recapture() -> bool:
-        """重抓 URL+cookie；成功则就地更新 url/session。"""
+    def recapture(*, refresh=False):
+        """Replace URL and session together, keeping the old pair on capture failure."""
         nonlocal url, session, last_cap
-        c2 = capture_stream(web_rid, DATA / "_cap" / ("cap_%s.json" % tag), node)
-        if not c2:
-            return False
-        u2, _ = pick_stream_url(c2, quality)
-        if not u2:
-            return False
-        url, session = u2, session_factory(c2)
-        last_cap = now()
-        return True
+        captured = capture_stream(web_rid, DATA / "_cap" / f"cap_{tag}.json", node)
+        candidate = captured and pick_stream_url(captured, quality)[0]
+        if candidate:
+            url, session = candidate, session_factory(captured)
+            last_cap = now()
+        if refresh:
+            log("🔄 已换新 URL" if candidate else "⚠️ 重抓失败，沿用旧 URL 继续")
 
-    def still_live() -> bool:
-        """连续失败时先问一句：人是不是已经下播了？
+    def offline_due():
+        nonlocal last_state_check
+        if now() - last_state_check > 30:
+            last_state_check = now()
+            st = read_watch_state(tag)
+            if st is not None and is_confirmed_offline(st):
+                log("📴 下播（watch jsonl is_live=false，%s）" % st.get("time"))
+                return True
+        return False
 
-        实测（2026-10-19 研途）：主播一关播，CDN 立刻回 404，三次失败就把进程判死退出；
-        但此时根本不是故障，而是正常下播。不区分的话每播完一场就要靠外部拉起，
-        中间的空档等于没守（当天框框就是这么丢了 11 分钟）。
-        """
-        st = read_watch_state(tag)
-        if st is None:
-            return True          # 读不到状态 → 保守当作还播着
-        return not is_confirmed_offline(st)
+    def time_limit():
+        return max_minutes and (now() - started) / 60 >= max_minutes
 
     def need_refresh() -> bool:
         """该不该重抓签名。
@@ -1079,154 +928,103 @@ def _pull_loop_impl(tag: str, web_rid: str, writer: FlvSegWriter, log: Log,
     while True:
         if should_stop():
             return "signal"
-        if max_minutes and (now() - started) / 60 >= max_minutes:
+        if time_limit():
             return "max_minutes"
-        if now() - last_state_check > 30:
-            last_state_check = now()
-            st = read_watch_state(tag)
-            if st is not None and is_confirmed_offline(st):
-                log("📴 下播（watch jsonl is_live=false，%s）" % st.get("time"))
-                return "offline"
+        if offline_due():
+            return "offline"
         if need_refresh():
             log("🔄 签名将到期，重抓 URL+cookie")
-            log("🔄 已换新 URL" if recapture() else "⚠️ 重抓失败，沿用旧 URL 继续")
+            recapture(refresh=True)
             last_cap = now()
         writer.begin_connection()
         request_started = time.monotonic()
+        response, got, rejected = None, 0, False
+        phase = "error"
         try:
-            r = session.get(url, headers={"Referer": "https://live.douyin.com/"},
-                            stream=True, timeout=(10, 30))
-        except Exception as error:
-            elapsed_ms = round((time.monotonic() - request_started) * 1000)
-            writer.end_connection("error")
-            fail_streak += 1
-            log("❌ 连接失败(%d/3) %s elapsed_ms=%d" %
-                (fail_streak, _request_error_details(error), elapsed_ms))
-            if fail_streak >= 3:
-                if not still_live():
-                    log("📴 连续失败但已下播 → 按正常下播收尾")
-                    return "offline"
-                return "error"
-            if wait(5 * fail_streak):
-                return "signal"
-            recapture()
-            continue
-        if r.status_code != 200:
-            elapsed_ms = round((time.monotonic() - request_started) * 1000)
-            status = _http_status(r.status_code)
-            r.close()
-            writer.end_connection("error")
-            fail_streak += 1
-            log("❌ HTTP %s(%d/3)，重抓地址 elapsed_ms=%d" % (status, fail_streak, elapsed_ms))
-            if fail_streak >= 3:
-                if not still_live():
-                    log("📴 CDN 回 %s 且已下播 → 按正常下播收尾" % status)
-                    return "offline"
-                return "error"
-            if wait(5 * fail_streak):
-                return "signal"
-            recapture()
-            continue
-        got = 0
-        refresh_due = False
-        connection_phase = "reconnecting"
-        try:
-            for chunk in r.iter_content(65536):
-                if not chunk:
-                    continue
-                if should_stop():
-                    return "signal"
-                before_audio = writer.valid_audio_packets
-                writer.feed(chunk)
-                got += len(chunk)
-                if writer.valid_audio_packets > before_audio:
-                    fail_streak = 0
-                # A video/metadata-only trickle must not masquerade as recording.
-                # This bounds progressing HTTP streams; a blocked iter_content()
-                # remains governed by curl's timeout and external health checks.
-                audio_since = (writer.connection_audio_at if writer.connection_audio_at is not None
-                               else writer.connection_started_at)
-                if now() - audio_since > 120:
-                    writer._invalid("audio_stalled")
-                if max_minutes and (now() - started) / 60 >= max_minutes:
-                    return "max_minutes"
-                # 长流中也要按时换签名：不 break 出去，refresh 永远不会触发（实测踩过）
-                if need_refresh():
-                    refresh_due = True
-                    break
-                if now() - last_state_check > 30:
-                    last_state_check = now()
-                    st = read_watch_state(tag)
-                    if st is not None and is_confirmed_offline(st):
-                        log("📴 下播（watch jsonl is_live=false，%s）" % st.get("time"))
+            response = session.get(url, headers={"Referer": "https://live.douyin.com/"},
+                                   stream=True, timeout=(10, 30))
+            if response.status_code != 200:
+                rejected = True
+                status = _http_status(response.status_code)
+                message = f"❌ HTTP {status}({fail_streak + 1}/3)，重抓地址"
+                offline_message = f"CDN 回 {status} 且已下播"
+                reason = "error"
+            else:
+                phase = "reconnecting"
+                for chunk in response.iter_content(65536):
+                    if not chunk:
+                        continue
+                    if should_stop():
+                        return "signal"
+                    before_audio = writer.valid_audio_packets
+                    writer.feed(chunk)
+                    got += len(chunk)
+                    if writer.valid_audio_packets > before_audio:
+                        fail_streak = 0
+                    # Video/metadata trickles are not progress. A blocked read
+                    # remains governed by curl's timeout and external health checks.
+                    since = writer.connection_audio_at
+                    if now() - (writer.connection_started_at if since is None else since) > 120:
+                        writer._invalid("audio_stalled")
+                    if time_limit():
+                        return "max_minutes"
+                    # 长流中也要换签名，若不退出读流循环就永远不会触发。
+                    if need_refresh():
+                        reason = "refresh"
+                        break
+                    if offline_due():
                         return "offline"
+                else:
+                    reason, offline_message = "stalled", "服务端反复关流且已下播"
         except QuotaExceeded:
             return "quota"
         except Exception as error:
-            elapsed_ms = round((time.monotonic() - request_started) * 1000)
-            connection_phase = "error"
-            writer.end_connection("error")
-            log("⚠️ 拉流中断（本轮收 %.1f MB）：%s elapsed_ms=%d" %
-                (got / 1048576, _request_error_details(error, r.status_code), elapsed_ms))
-            fail_streak += 1
-            if fail_streak >= 3:
-                if not still_live():
-                    log("📴 反复中断且已下播 → 按正常下播收尾")
-                    return "offline"
-                return "stalled"
-            if wait(3 * fail_streak):
-                return "signal"
-            recapture()
-            continue
+            phase = "error"
+            if response is None:
+                reason, offline_message = "error", "连续失败但已下播"
+                message = f"❌ 连接失败({fail_streak + 1}/3) {_request_error_details(error)}"
+            else:
+                reason, offline_message = "stalled", "反复中断且已下播"
+                detail = _request_error_details(error, response.status_code)
+                message = f"⚠️ 拉流中断（本轮收 {got / 1048576:.1f} MB）：{detail}"
         finally:
-            writer.end_connection(connection_phase)
+            elapsed_ms = round((time.monotonic() - request_started) * 1000)
             try:
-                r.close()
-            except Exception:
-                pass
-        if refresh_due:
+                # A parser failure has already sealed its segment and published the error.
+                if getattr(writer, "connection_active", True):
+                    writer.end_connection(phase)
+            finally:
+                if rejected:
+                    response.close()  # Preserve strict close errors on HTTP rejection.
+                elif response is not None:
+                    with suppress(Exception):
+                        response.close()
+
+        if phase == "error":
+            log(f"{message} elapsed_ms={elapsed_ms}")
+        elif reason == "refresh":
             log("🔄 到期换签名（流内触发，本轮收 %.1f MB）" % (got / 1048576))
-            log("🔄 已换新 URL" if recapture() else "⚠️ 重抓失败，沿用旧 URL 继续")
+            recapture(refresh=True)
             continue
-        # 正常结束（服务端关流，通常是换清晰度/换 CDN）
-        log("⚠️ 流被服务端结束（本轮收 %.1f MB），重抓" % (got / 1048576))
+        else:
+            log("⚠️ 流被服务端结束（本轮收 %.1f MB），重抓" % (got / 1048576))
+
+        # CDN errors after a broadcast ends are normal, but missing watch data
+        # must never count as confirmation that the broadcast ended.
         fail_streak += 1
         if fail_streak >= 3:
-            if not still_live():
-                log("📴 服务端反复关流且已下播 → 按正常下播收尾")
+            st = read_watch_state(tag)
+            if st is not None and is_confirmed_offline(st):
+                log("📴 %s → 按正常下播收尾" % offline_message)
                 return "offline"
-            return "stalled"
-        if wait(3 * fail_streak):
+            return reason
+        delay = 5 if reason == "error" else 3
+        if interruptible_wait(delay * fail_streak, should_stop):
             return "signal"
         recapture()
 
 
 # ------------------------------------------------------------------ 主流程
-def _process_created_at(pid: int) -> Optional[float]:
-    """Read process creation time, returning unknown on unsupported/denied access."""
-    if os.name != "nt":
-        return None
-    import ctypes
-    from ctypes import wintypes
-    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-    kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-    kernel.OpenProcess.restype = wintypes.HANDLE
-    kernel.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(ctypes.c_ulonglong)] * 4
-    kernel.GetProcessTimes.restype = wintypes.BOOL
-    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
-    kernel.CloseHandle.restype = wintypes.BOOL
-    handle = kernel.OpenProcess(0x1000, False, pid)
-    if not handle:
-        return None
-    try:
-        times = [ctypes.c_ulonglong(0) for _ in range(4)]
-        if not kernel.GetProcessTimes(handle, *(ctypes.byref(value) for value in times)):
-            return None
-        return times[0].value / 1e7 - 11644473600.0
-    finally:
-        kernel.CloseHandle(handle)
-
-
 def pid_owns_file(pid: int, pid_path: Path, skew: float = 5.0,
                   max_gap: float = 300.0, *, require_identity: bool = False) -> bool:
     """pid 活着**且**它确实是当初写这个 pidfile 的进程（防 PID 复用）。
@@ -1319,57 +1117,58 @@ def _record_main() -> int:
                                         session_id="", web_rid="",
                                         process_created_at=process_created_at)
     # Ready evidence is emitted even if the current room is idle or capture blocks.
-    last_stop_check = [None]
+    last_stop_check = None
 
     def should_stop():
+        nonlocal last_stop_check
         if quit_flag[0]:
             return True
         stamp = now()
-        if last_stop_check[0] is None or stamp - last_stop_check[0] >= 1:
-            last_stop_check[0] = stamp
+        if last_stop_check is None or stamp - last_stop_check >= 1:
+            last_stop_check = stamp
             if (customer_stop_requested(CUSTOMER, _CUSTOMER_IDENTITY)
                     or stop_requested(args.tag, process_created_at)):
                 quit_flag[0] = True
                 log("收到匹配本进程身份的维护停止请求，准备收尾")
         return quit_flag[0]
 
-    def wait(seconds):
-        return interruptible_wait(seconds, should_stop)
-
     def _sig(signum, frame):
         quit_flag[0] = True
         log("收到信号 %s，准备收尾" % signum)
     for s in (signal.SIGINT, signal.SIGTERM):
-        try:
+        with suppress(Exception):
             signal.signal(s, _sig)
-        except Exception:
-            pass
 
     try:
         record_progress.publish(phase="starting", force=True)
         quota = (None if args.once else
                  SessionQuota(DATA / ("stream_%s.state.json" % args.tag),
                               args.quota_mb * 1048576))
-        while not should_stop():
+        delay = None
+        quota_delay = max(60, args.poll)
+        while True:
+            # Poll immediately at startup. Subsequent waits follow all handoff
+            # work and are followed by a fresh stop check before reading watch.
+            if delay is not None:
+                interruptible_wait(delay, should_stop)
+            if should_stop():
+                break
+            delay = 10
             st = read_watch_state(args.tag)
             if st is None:
                 log("⚠️ 找不到 data/watch_%s.jsonl，10s 后重试" % args.tag)
                 if args.once:
                     return 2
-                wait(10)
                 continue
             if args.once:
                 print(json.dumps(st, ensure_ascii=False))
                 return 0
-            may_record = quota.observe(st)
-            if not st.get("is_live") or not st.get("web_rid"):
-                if not getattr(main, "_idle_logged", False):
+            if not quota.observe(st):
+                idle = not st.get("is_live") or not st.get("web_rid")
+                if idle and not getattr(main, "_idle_logged", False):
                     log("💤 未开播（%s），每 %ds 轮询" % (st.get("time"), args.poll))
                     main._idle_logged = True  # type: ignore[attr-defined]
-                wait(args.poll)
-                continue
-            if not may_record:
-                wait(max(60, args.poll))
+                delay = args.poll if idle else quota_delay
                 continue
             main._idle_logged = False  # type: ignore[attr-defined]
             web_rid = str(st["web_rid"])
@@ -1381,23 +1180,12 @@ def _record_main() -> int:
             cap = capture_stream(web_rid, cap_path, node)
             if not cap:
                 log("❌ 抓不到 flv 地址（可能刚开播未起播/已结束），60s 后重试")
-                wait(60)
+                delay = 60
                 continue
 
             writer = FlvSegWriter(out_dir, args.seg_seconds, quota.remaining,
                                   args.keep_video, log)
-            previous_progress = record_progress
-            record_progress = RecordingProgress(
-                DATA / ("stream_%s.progress.json" % args.tag),
-                session_id=str(st.get("room_id_str") or st.get("room_id") or ""),
-                web_rid=web_rid, process_created_at=process_created_at)
-            writer.progress, writer.stop_check = record_progress, should_stop
-            if (previous_progress.state["session_id"] == record_progress.state["session_id"]
-                    and previous_progress.state["web_rid"] == web_rid
-                    and previous_progress.state["phase"] != "offline"):
-                for key in ("last_valid_audio_at", "valid_audio_packets", "valid_audio_bytes"):
-                    setattr(writer, key, previous_progress.state[key])
-                    record_progress.state[key] = previous_progress.state[key]
+            record_progress = record_progress.attach(writer, st, process_created_at, should_stop)
             record_progress.publish(phase="connecting", force=True)
             session_start = now()
             reason = "unknown"
@@ -1412,47 +1200,39 @@ def _record_main() -> int:
             finally:
                 writer.close()
                 quota.finish(writer.total_bytes, reason)
-                meta = {
-                    "tag": args.tag, "date": day, "web_rid": web_rid,
-                    "session_start": fmt_ts(session_start),
-                    "session_start_ts": round(session_start, 3),
-                    "session_end": fmt_ts(now()),
-                    "stop_reason": reason,
-                    "seg_seconds": args.seg_seconds,
-                    "session_mb": round(writer.total_bytes / 1048576, 2),
-                    "segments": writer.segments,
-                    "python": sys.executable,
-                }
+                size_mb = writer.total_bytes / 1048576
                 # 0 分片不写 meta：失败场次混进 meta 会让"今天录了几场"失真
                 # （10-25 一天写了 10 条 0 字节 session，看起来像录了 10 场）
                 if writer.segments:
-                    write_meta(out_dir, meta)
+                    write_meta(out_dir, {
+                        "tag": args.tag, "date": day, "web_rid": web_rid,
+                        "session_start": fmt_ts(session_start),
+                        "session_start_ts": round(session_start, 3),
+                        "session_end": fmt_ts(now()), "stop_reason": reason,
+                        "seg_seconds": args.seg_seconds, "session_mb": round(size_mb, 2),
+                        "segments": writer.segments, "python": sys.executable,
+                    })
                 else:
                     log("（0 分片，不写 meta —— 避免把失败场次混进场次记录）")
                 log("⏹ 录制结束 reason=%s 分片=%d 共 %.1f MB 目录=%s" %
-                    (reason, len(writer.segments), writer.total_bytes / 1048576, out_dir))
+                    (reason, len(writer.segments), size_mb, out_dir))
                 record_progress.publish(phase=(reason if reason in
                     ("offline", "quota", "error", "stalled") else "stopped"), force=True)
-            if reason == "signal":
-                break
-            if str(reason).startswith("exception:"):
-                log("⏳ 异常后冷却 60s 再试（别在开播期间反复重建会话）")
-                wait(60)
-                continue
+            if reason in ("signal", "max_minutes"):
+                if reason == "max_minutes":
+                    log("⏱ 达到 --max-minutes，退出")
+                return 0
             if reason in ("error", "stalled"):
                 log("😵 连续失败，退出（等 watchdog/计划任务拉起）")
                 return 3
-            if reason == "quota":
+            if str(reason).startswith("exception:"):
+                log("⏳ 异常后冷却 60s 再试（别在开播期间反复重建会话）")
+                delay = 60
+            elif reason == "quota":
                 log("💾 配额已满，停止本次录制；等下次开播")
-                wait(max(60, args.poll))
-                continue
-            if reason == "max_minutes":
-                log("⏱ 达到 --max-minutes，退出")
-                return 0
-            # offline → 先转写这一场，再回轮询
-            if reason == "offline" and writer.segments:
+                delay = quota_delay
+            elif reason == "offline" and writer.segments:
                 spawn_transcribe(args.tag, day, log)
-            wait(10)
     finally:
         if CUSTOMER and any(child.poll() is None for child in _TRANSCRIBE_CHILDREN):
             try:
@@ -1466,11 +1246,9 @@ def _record_main() -> int:
             record_progress.publish(phase="stopped", force=True)
         except OSError:
             log("⚠️ 无法写入录音停止进度")
-        try:
+        with suppress(Exception):
             if pid_path.exists() and pid_path.read_text().strip() == str(os.getpid()):
                 pid_path.unlink()
-        except Exception:
-            pass
         log("=== 录流器退出 pid=%d ===" % os.getpid())
     return 0
 

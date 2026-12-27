@@ -46,6 +46,39 @@ def asr_snapshot():
                      "low_space": True, "threshold_bytes": 1073741824, "sampled_at": now, "error": ""}, "last_cleanup": None}}}
 
 
+def test_bridge_preserves_unknown_counts_and_checks_storage_clocks_independently():
+    value = asr_snapshot()
+    raw = value["status"]
+    now = raw["snapshot_at"]
+    raw["scan"].update(checked=True, last_complete_at=now + 3, private="omit")
+    raw["counts"].update(pending=10**9, complete=10**9 + 1, private="omit")
+    storage = raw["storage"]
+    storage["scan"].update(partial=False, checked=-1, private="omit")
+    storage["disk"].update(sampled_at=now - 60, private="omit")
+    storage["last_cleanup"] = {"at": now + 1, "state": "kept", "reason": "generated_token",
+                               "segment": "seg_" + "1" * 61, "path": "omit"}
+    before = copy.deepcopy(value)
+    safe = bridge._asr(value, now)
+    assert value == before and "omit" not in json.dumps(safe)
+    assert safe["scan"]["checked"] is None and safe["scan"]["last_complete_at"] == now + 3
+    assert safe["counts"]["pending"] == 10**9 and safe["counts"]["complete"] is None
+    result = safe["storage"]
+    assert result["scan"]["partial"] is False and result["scan"]["checked"] is None
+    assert result["last_cleanup"]["segment"] == "" and result["last_cleanup"]["reason"] == "generated_token"
+    assert result["disk"]["low_space"] is True
+    storage["snapshot_at"] = storage["scan"]["updated_at"] = now - 16
+    result = bridge._asr(value, now)["storage"]
+    assert result["stale"] and result["disk"]["verified"]
+    storage["disk"]["threshold_bytes"] = 0
+    assert bridge._asr(value, now)["storage"]["disk"]["low_space"] is None
+
+
+def test_bridge_distinguishes_missing_storage_from_invalid_measurements():
+    assert bridge._storage({"schema": True}, True, 100) is None
+    with pytest.raises(bridge._BridgeError, match="^response_invalid$"):
+        bridge._storage({"schema": 1, "scan": [], "disk": {}}, True, 100)
+
+
 class Server(ThreadingHTTPServer):
     daemon_threads = True
     def process_request_thread(self, *args):
@@ -461,10 +494,11 @@ def test_request_budget_and_native_time_are_part_of_whole_deadline(service, monk
     def delayed(pid):
         time.sleep(.1)
         return bridge.process_identity(pid)
-    start = time.monotonic()
+    # On Windows through CPython 3.12 monotonic() can round 100 ms to 94 ms.
+    start = time.perf_counter()
     result = new_bridge(service, identity_reader=delayed).health()
     assert result["runtime"]["code"] == "deadline_exceeded" and not service.requests
-    assert time.monotonic() - start >= .1  # Native call cannot be hard preempted.
+    assert time.perf_counter() - start >= .1  # Native call cannot be hard preempted.
 
 
 def test_real_publisher_retry_succeeds_after_short_read_before_http(service, monkeypatch):

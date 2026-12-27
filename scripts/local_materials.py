@@ -1,7 +1,7 @@
 """Explicit customer-local material publication and read-only query facade."""
-from contextlib import contextmanager, ExitStack
+from contextlib import closing, contextmanager, ExitStack, suppress
+from functools import partialmethod
 import hashlib
-import math
 import os
 from pathlib import Path
 import re
@@ -10,67 +10,140 @@ import stat
 import time
 from types import SimpleNamespace
 
-from scripts import audio_cleanup, audio_segments as audio
+from scripts import audio_cleanup, audio_segments as audio, record_io
 from scripts import material_common as common
+from scripts.local_context import CONTEXT_PATHS, valid_instance
 
 MaterialError = common.MaterialError
-_VERSION = re.compile(r"v_[0-9a-f]{32}\Z")
+_require = MaterialError.require
+_VERSION = common.VERSION
 _HEX = re.compile(r"[0-9a-f]{64}\Z")
 MAX_TREE_ENTRIES = 16384
 MAX_GC_BYTES = 2 * 1024 * 1024 * 1024
-_ERRORS = {"", "material_build_failed", "material_gc_blocked", "material_publish_unconfirmed",
+REFRESH_ERRORS = {"", "material_build_failed", "material_gc_blocked", "material_publish_unconfirmed",
     "material_capacity", "material_scope_changed", "material_path_unconfirmed", "material_changed",
     "material_file_unconfirmed", "material_unavailable", "material_line_too_large", "material_truncated_line",
     "material_record_invalid", "material_checksum_mismatch", "shared_projection_failed", "evidence_unconfirmed", "material_gc_pending"}
 
 
-def _stamp(value):
+CORRUPT_ERRORS = {"material_record_invalid", "material_checksum_mismatch", "material_pointer_invalid",
+    "material_version_invalid", "material_owner_unconfirmed", "material_file_unconfirmed",
+    "material_line_too_large", "material_truncated_line", "material_corrupt"}
+
+
+# Shared public vocabulary. HTTP extends these codes with transport-only errors.
+READ_MESSAGES = {
+    "invalid_filter": "材料筛选条件无效。", "invalid_limit": "每页条数须为1至200的整数。",
+    "invalid_cursor": "材料续页位置无效，请从头读取。", "cursor_expired": "材料版本已变化，请从头读取。",
+    "material_changed": "材料已变化，请从头读取。", "material_version_changed": "材料版本已变化，请从头读取。",
+    "materials_corrupt": "材料凭据或内容未通过核验。",
+}
+READ_ERRORS = {
+    **dict.fromkeys(("invalid_filter", "invalid_limit", "invalid_cursor"), 400),
+    **dict.fromkeys(("cursor_expired", "material_changed", "material_version_changed", "material_scope_changed"), 409),
+}
+
+
+def read_failure(error, *, http=False):
+    reason = getattr(error, "reason", None)
+    if isinstance(reason, str):
+        if reason in READ_ERRORS:
+            return READ_ERRORS[reason], reason
+        if http and reason in ("data_scope_changed", "materials_not_ready"):
+            return (409 if reason == "data_scope_changed" else 404), reason
+        if reason in CORRUPT_ERRORS or http and reason == "manifest_capacity":
+            return 503, "materials_corrupt"
+    return 503, "materials_unavailable"
+
+
+def _read_checked(path, limit=common.MAX_MANIFEST_BYTES, *, expected_sha=None):
+    return common.checked(common.read_json(path, limit, expected_sha=expected_sha))
+
+
+def _bounded_hash(base, name, limit):
+    with common.open_file(base, name) as stream:
+        size = common.identity(stream.fileno())["size"]
+        _require(size <= limit, "material_capacity")
+        digest = hashlib.file_digest(stream, "sha256")
+    return digest.hexdigest(), size
+
+
+def is_ready(store, *, check_scope=False):
+    _require(store is not None, "materials_unavailable")
     try:
-        return type(value) in (int, float) and math.isfinite(value) and value > 0
-    except OverflowError:
+        info = store.root.lstat()
+    except FileNotFoundError:
+        store._scope()  # Stat-only DATA binding; no discovery or initialization.
         return False
+    _require(stat.S_ISDIR(info.st_mode) and not getattr(info, "st_file_attributes", 0) & 0x400, "material_owner_unconfirmed")
+    # Only a checked owner plus absent current counts as not_ready. These
+    # create=False/private reads do not create owner, lock, or work dirs.
+    with common.guard_directory(store.root):
+        if check_scope:
+            store._scope()
+        try:
+            (store.root / "owner.json").lstat()
+        except FileNotFoundError:
+            raise MaterialError("material_owner_unconfirmed") from None
+        owner = store._owner(create=False)
+        return store._pointer(owner, missing=True) is not None
+
+
+def read_status(store, format_refresh, failure_code, *, check_scope=False):
+    """Read and finish one snapshot, applying the caller's public error policy."""
+    try:
+        if is_ready(store, check_scope=check_scope):
+            with store.snapshot() as snapshot:
+                manifest = snapshot.manifest
+                version = common.version(manifest.get("version"))
+                _require(version is not None, "material_record_invalid")
+                refresh = format_refresh(snapshot.status)
+                result = {"state": "ready", "code": None, "version": version,
+                          "generated_at": common.timestamp(manifest.get("generated_at")),
+                          "verified_at": common.timestamp(manifest.get("verified_at")),
+                          "refresh": refresh, "source_freshness": common.FRESHNESS}
+                snapshot.finish()
+                return result
+        code = "materials_not_ready"
+    except Exception as error:
+        code = failure_code(error)
+    state = {"materials_corrupt": "corrupt", "materials_not_ready": "not_ready"}.get(code, "unavailable")
+    return {"version": None, "generated_at": None, "verified_at": None, "refresh": None, "state": state, "code": code}
 
 
 class MaterialStore:
     def __init__(self, context, *, derived_root=None, wall_time=time.time):
-        if (not isinstance(context, dict) or type(context.get("schema")) is not int or context["schema"] != 1
-                or not isinstance(context.get("instance_id"), str)
-                or not re.fullmatch(r"[A-Za-z0-9_-]{8,128}", context["instance_id"])
+        if (not common.has_schema(context) or not valid_instance(context.get("instance_id"))
                 or not isinstance(context.get("data"), str) or not isinstance(context.get("root"), str)
                 or Path(context.get("root", "")) != Path(__file__).resolve().parents[1]):
             raise MaterialError("customer_context_required")
         self.context, self.instance_id, self.wall = dict(context), context["instance_id"], wall_time
         self.data = common.local_path(context.get("data", ""))
-        if self.data.parent == self.data:
-            raise MaterialError("data_volume_root")
+        _require(self.data.parent != self.data, "data_volume_root")
         suffix = hashlib.sha256(self.instance_id.encode()).hexdigest()[:12]
         default = self.data.with_name(self.data.name[:80] + ".materials-" + suffix)
-        if derived_root is not None and not isinstance(derived_root, (str, os.PathLike)):
-            raise MaterialError("local_path_required")
+        _require(derived_root is None or isinstance(derived_root, (str, os.PathLike)), "local_path_required")
         self.root = common.local_path(default if derived_root is None else derived_root)
-        if self.root == self.data or self.root in self.data.parents or self.data in self.root.parents:
-            raise MaterialError("material_path_overlap")
-        if self.root.parent != self.data.parent:
-            raise MaterialError("material_sibling_required")
+        self._disjoint(self.data)
+        _require(self.root.parent == self.data.parent, "material_sibling_required")
         for key in ("profile", "config", "roster"):
             if context.get(key):
-                if not isinstance(context[key], (str, os.PathLike)):
-                    raise MaterialError("local_path_required")
-                protected = common.local_path(context[key])
-                if protected == self.root or protected in self.root.parents or self.root in protected.parents:
-                    raise MaterialError("material_path_overlap")
+                _require(isinstance(context[key], (str, os.PathLike)), "local_path_required")
+                self._disjoint(common.local_path(context[key]))
         self.scope = audio.data_scope(self.data)
         self.parent_scope = audio.data_scope(self.data.parent)
 
+    def _disjoint(self, path):
+        _require(not self.root.is_relative_to(path) and not path.is_relative_to(self.root), "material_path_overlap")
+
     def _scope(self):
-        if audio.data_scope(self.data) != self.scope or audio.data_scope(self.data.parent) != self.parent_scope:
-            raise MaterialError("material_scope_changed")
+        _require(audio.data_scope(self.data) == self.scope and audio.data_scope(self.data.parent) == self.parent_scope,
+                 "material_scope_changed")
 
     def _owner(self, *, create=False):
         self._scope()
         if not self.root.exists():
-            if not create:
-                raise MaterialError("materials_not_ready")
+            _require(create, "materials_not_ready")
             self.root.mkdir()
             owner = common.seal({"schema": 1, "kind": "local_materials_owner", "instance_id": self.instance_id,
                 "owner_id": secrets.token_hex(16), "cursor_key": secrets.token_hex(32),
@@ -79,55 +152,62 @@ class MaterialStore:
                 common.write_json(self.root / "owner.json", owner)
                 (self.root / "versions").mkdir()
         with common.guard_directory(self.root):
-            owner = common.checked(common.read_json(self.root / "owner.json", 65536))
-            if (type(owner.get("schema")) is not int or owner["schema"] != 1 or owner.get("kind") != "local_materials_owner"
+            owner = _read_checked(self.root / "owner.json", 65536)
+            if (not common.has_schema(owner, "local_materials_owner")
                     or owner.get("instance_id") != self.instance_id or owner.get("data_scope") != self.scope
                     or owner.get("derived_scope") != audio.data_scope(self.root)
                     or not re.fullmatch(r"[0-9a-f]{32}", str(owner.get("owner_id", "")))
                     or not _HEX.fullmatch(str(owner.get("cursor_key", "")))):
                 raise MaterialError("material_owner_unconfirmed")
-            if create and not (self.root / "versions").exists():
-                (self.root / "versions").mkdir()
-            if create and not (self.root / "gc").exists():
-                (self.root / "gc").mkdir()
+            if create:
+                for name in ("versions", "gc"):
+                    path = self.root / name
+                    if not path.exists():
+                        path.mkdir()
         return owner
 
     def _pointer(self, owner, *, missing=False):
         path = self.root / "current.json"
         if missing and not path.exists():
             return None
-        value = common.checked(common.read_json(path, 65536))
-        if (type(value.get("schema")) is not int or value["schema"] != 1 or value.get("kind") != "material_current"
-                or value.get("owner_id") != owner["owner_id"] or value.get("data_scope") != self.scope
+        value = _read_checked(path, 65536)
+        if (not self._bound_to_owner(value, "material_current", owner)
                 or not _VERSION.fullmatch(str(value.get("version", "")))
                 or not _HEX.fullmatch(str(value.get("manifest_sha256", "")))
                 or value.get("previous") is not None and not _VERSION.fullmatch(str(value["previous"]))
-                or not _stamp(value.get("generated_at"))):
+                or common.timestamp(value.get("generated_at")) is None):
             raise MaterialError("material_pointer_invalid")
         return value
 
     def _version_owner(self, owner, version):
-        if not _VERSION.fullmatch(version):
-            raise MaterialError("material_version_invalid")
+        _require(_VERSION.fullmatch(version), "material_version_invalid")
         path = self.root / "versions" / version
-        value = common.checked(common.read_json(path / ".owner.json", 65536))
+        value = _read_checked(path / ".owner.json", 65536)
         self._check_version_owner(owner, version, value, audio.data_scope(path))
         return value
 
+    def _sealed_marker(self, owner, pointer):
+        marker = self._version_owner(owner, pointer["version"])
+        _require(marker.get("phase") == "sealed" and marker.get("manifest_sha256") == pointer["manifest_sha256"],
+                 "material_owner_unconfirmed")
+        return marker
+
+    def _bound_to_owner(self, value, kind, owner):
+        return (common.has_schema(value, kind) and value.get("owner_id") == owner["owner_id"]
+                and value.get("data_scope") == self.scope)
+
     def _check_version_owner(self, owner, version, value, scope):
         common.checked(value)
-        if (type(value.get("schema")) is not int or value["schema"] != 1 or value.get("kind") != "material_version"
-                or value.get("version") != version or value.get("owner_id") != owner["owner_id"]
-                or value.get("data_scope") != self.scope or value.get("version_scope") != scope
+        if (not self._bound_to_owner(value, "material_version", owner)
+                or value.get("version") != version or value.get("version_scope") != scope
                 or value.get("layout") != "material-v1" or value.get("phase") not in {"building", "sealed"}
                 or value.get("phase") == "sealed" and not _HEX.fullmatch(str(value.get("manifest_sha256", "")))):
             raise MaterialError("material_owner_unconfirmed")
 
     def _receipt(self, owner, version, scope=None):
-        value = common.checked(common.read_json(self.root / "gc" / (version + ".json")))
-        if (type(value.get("schema")) is not int or value["schema"] != 1 or value.get("kind") != "material_gc"
-                or value.get("version") != version or value.get("owner_id") != owner["owner_id"]
-                or value.get("data_scope") != self.scope or scope is not None and value.get("version_scope") != scope
+        value = _read_checked(self.root / "gc" / (version + ".json"))
+        if (not self._bound_to_owner(value, "material_gc", owner)
+                or value.get("version") != version or scope is not None and value.get("version_scope") != scope
                 or not isinstance(value.get("files"), dict) or not isinstance(value.get("directories"), dict)
                 or len(value["files"]) + len(value["directories"]) > MAX_TREE_ENTRIES):
             raise MaterialError("material_owner_unconfirmed")
@@ -155,56 +235,45 @@ class MaterialStore:
         path = self.root / "versions" / version
         with common.directory_chain(self.root, path), ExitStack() as leases:
             receipt_path = self.root / "gc" / (version + ".json")
-            receipt = None
-            if receipt_path.exists():
-                receipt = self._receipt(owner, version, audio.data_scope(path))
-                marker = receipt["version_owner"]
-            else:
-                marker = self._version_owner(owner, version)
-            expected = None
-            if marker.get("phase") == "sealed" and receipt is None:
-                manifest = common.checked(common.read_json(path / "manifest.json", expected_sha=marker["manifest_sha256"]))
+            receipt = self._receipt(owner, version, audio.data_scope(path)) if receipt_path.exists() else None
+            marker = self._version_owner(owner, version) if receipt is None else receipt["version_owner"]
+            expected = allowed_dirs = None
+            if receipt is not None:
+                expected, allowed_dirs = receipt["files"], set(receipt["directories"])
+            elif marker.get("phase") == "sealed":
+                manifest = _read_checked(path / "manifest.json", expected_sha=marker["manifest_sha256"])
                 expected = {entry["path"]: entry["sha256"] for entry in manifest["files"]}
                 if manifest.get("catalog") is not None:
                     expected["catalog.jsonl"] = manifest["catalog"]["sha256"]
                 expected.update({"manifest.json": marker["manifest_sha256"],
                                  ".owner.json": hashlib.sha256(common.encode(marker)).hexdigest()})
-            if receipt is not None:
-                expected = receipt["files"]
-            allowed_dirs = None
-            if expected is not None:
                 allowed_dirs = {"canonical", "exports", "exports/数据"}
                 for name in expected:
                     allowed_dirs.update(item.as_posix() for item in common.relative(name).parents if item.as_posix() != ".")
-            if receipt is not None:
-                allowed_dirs = set(receipt["directories"])
-            directories, files, pending = [], [], [path]
+            directories, files, pending = {}, [], [path]
             inspected = 0
             while pending:
                 parent = pending.pop()
                 with common.directory_chain(path, parent), os.scandir(parent) as entries:
                     for entry in entries:
                         inspected += 1
-                        if inspected > MAX_TREE_ENTRIES:
-                            raise MaterialError("material_capacity")
+                        _require(inspected <= MAX_TREE_ENTRIES, "material_capacity")
                         leaf = parent / entry.name
                         common.local_path(leaf)
                         info = leaf.lstat()
                         is_dir = stat.S_ISDIR(info.st_mode)
                         name = leaf.relative_to(path).as_posix()
+                        allowed = allowed_dirs if is_dir else expected
                         if (not self._layout(name, is_dir) or getattr(info, "st_file_attributes", 0) & 0x400
-                                or not is_dir and expected is not None and name not in expected
-                                or is_dir and allowed_dirs is not None and name not in allowed_dirs):
+                                or allowed is not None and name not in allowed):
                             raise MaterialError("material_unknown_artifact")
                         if is_dir:
                             lease = leases.enter_context(common.guard_directory(leaf))
                             held = os.fstat(lease.fd)
-                            if (held.st_dev, held.st_ino) != (info.st_dev, info.st_ino):
-                                raise MaterialError("material_changed")
+                            _require((held.st_dev, held.st_ino) == (info.st_dev, info.st_ino), "material_changed")
                             physical = {"dev": info.st_dev, "ino": info.st_ino}
-                            if receipt is not None and receipt["directories"][name] != physical:
-                                raise MaterialError("material_changed")
-                            directories.append((leaf, physical))
+                            _require(receipt is None or receipt["directories"][name] == physical, "material_changed")
+                            directories[name] = physical
                             pending.append(leaf)
                         else:
                             common.identity(leaf)
@@ -213,29 +282,20 @@ class MaterialStore:
             # the in-directory marker. It is not ASR success evidence.
             hashes, hashed_bytes = {}, 0
             for name in files:
-                digest = hashlib.sha256()
-                with common.open_file(path, name) as stream:
-                    size = common.identity(stream.fileno())["size"]
-                    hashed_bytes += size
-                    if size > common.MAX_FILE_BYTES or hashed_bytes > MAX_GC_BYTES:
-                        raise MaterialError("material_capacity")
-                    while raw := stream.read(common.CHUNK_BYTES):
-                        digest.update(raw)
-                hashes[name] = digest.hexdigest()
-                if expected is not None and hashes[name] != expected[name]:
-                    raise MaterialError("material_changed")
+                hashes[name], size = _bounded_hash(path, name, min(common.MAX_FILE_BYTES, MAX_GC_BYTES - hashed_bytes))
+                hashed_bytes += size
+                _require(expected is None or hashes[name] == expected[name], "material_changed")
             if receipt is None:
                 receipt = common.seal({"schema": 1, "kind": "material_gc", "version": version,
                     "owner_id": owner["owner_id"], "data_scope": self.scope, "version_scope": audio.data_scope(path),
-                    "version_owner": marker, "files": hashes,
-                    "directories": {leaf.relative_to(path).as_posix(): scope for leaf, scope in directories}})
+                    "version_owner": marker, "files": hashes, "directories": directories})
                 common.write_json(receipt_path, receipt)
             # Validate the complete layout before any deletion. Owner is last.
             for name in sorted(set(files) - {".owner.json"}):
                 common.delete_owned_file(path, name, hashes[name])
             leases.close()
-            for directory, scope in sorted(directories, key=lambda item: len(item[0].parts), reverse=True):
-                common.delete_empty_directory(path, directory.relative_to(path).as_posix(), scope)
+            for name in sorted(directories, key=lambda name: name.count("/"), reverse=True):
+                common.delete_empty_directory(path, name, directories[name])
             scope = audio.data_scope(path)
         common.delete_empty_directory(self.root / "versions", version, scope, owner_sha=hashes.get(".owner.json"))
         common.delete_owned_file(self.root / "gc", receipt_path.name, hashlib.sha256(common.encode(receipt)).hexdigest())
@@ -243,21 +303,17 @@ class MaterialStore:
     def _gc_receipts(self, owner, kept):
         with common.guard_directory(self.root / "gc"), os.scandir(self.root / "gc") as entries:
             names = [entry.name for entry in entries]
-        if len(names) > 3:
-            raise MaterialError("material_capacity")
+        _require(len(names) <= 3, "material_capacity")
         for name in names:
-            if not re.fullmatch(r"v_[0-9a-f]{32}\.json", name):
-                raise MaterialError("material_unknown_artifact")
+            _require(re.fullmatch(r"v_[0-9a-f]{32}\.json", name), "material_unknown_artifact")
             version = name[:-5]
-            if version in kept:
-                raise MaterialError("material_owner_unconfirmed")
+            _require(version not in kept, "material_owner_unconfirmed")
             if not (self.root / "versions" / version).exists():
-                path = self.root / "gc" / name
                 receipt = self._receipt(owner, version)
                 common.delete_owned_file(self.root / "gc", name, hashlib.sha256(common.encode(receipt)).hexdigest())
 
     def _diagnostic(self, state, version, error="", *, last_success_at=None):
-        error = error if isinstance(error, str) and error in _ERRORS else "material_build_failed"
+        error = error if isinstance(error, str) and error in REFRESH_ERRORS else "material_build_failed"
         value = common.seal({"schema": 1, "kind": "material_refresh", "data_scope": self.scope,
             "state": state, "version": version, "updated_at": self.wall(), "last_success_at": last_success_at, "error": error})
         common.write_json(self.root / "refresh.json", value, 65536)
@@ -265,20 +321,12 @@ class MaterialStore:
 
     def _metadata_temps(self):
         # Permanent lock sidecars and unknown user files are never removed.
-        inspected = 0
         with os.scandir(self.root) as entries:
-            for entry in entries:
-                inspected += 1
-                if inspected > 128:
-                    raise MaterialError("material_capacity")
+            for inspected, entry in enumerate(entries, 1):
+                _require(inspected <= 128, "material_capacity")
                 if re.fullmatch(r"(?:owner|current|refresh)\.json\.[a-z0-9_]{8}\.tmp", entry.name):
-                    digest = hashlib.sha256()
-                    with common.open_file(self.root, entry.name) as stream:
-                        if common.identity(stream.fileno())["size"] > 65536:
-                            raise MaterialError("material_capacity")
-                        while raw := stream.read(common.CHUNK_BYTES):
-                            digest.update(raw)
-                    common.delete_owned_file(self.root, entry.name, digest.hexdigest())
+                    digest, _ = _bounded_hash(self.root, entry.name, 65536)
+                    common.delete_owned_file(self.root, entry.name, digest)
 
     def _validate_built(self, owner, version, path, manifest):
         from scripts.material_query import _manifest
@@ -297,13 +345,10 @@ class MaterialStore:
         # refuses reparse points and pins this inode across processes. No mark
         # or deletion is performed on the lock file.
         path = self.root / ".refresh.lock"
-        try:
-            with path.open("xb") as stream:
-                stream.write(b"0")
-                stream.flush()
-                os.fsync(stream.fileno())
-        except FileExistsError:
-            pass
+        with suppress(FileExistsError), path.open("xb") as stream:
+            stream.write(b"0")
+            stream.flush()
+            os.fsync(stream.fileno())
         guard = audio_cleanup._Guard(path, delete=True)
         try:
             guard.__enter__()
@@ -312,8 +357,7 @@ class MaterialStore:
                 return None
             raise MaterialError("material_lock_unconfirmed") from None
         try:
-            if common.identity(guard.fd)["size"] != 1 or os.read(guard.fd, 2) != b"0":
-                raise MaterialError("material_lock_unconfirmed")
+            _require(common.identity(guard.fd)["size"] == 1 and os.read(guard.fd, 2) == b"0", "material_lock_unconfirmed")
             return guard
         except BaseException:
             guard.close()
@@ -321,135 +365,126 @@ class MaterialStore:
 
     def refresh(self, *, builder=None):
         if builder is None:
-            from scripts.material_facts import build_materials
-            builder = build_materials
+            from scripts.material_facts import build_materials as builder
         with common.guard_directory(self.data.parent), common.guard_directory(self.data):
             owner = self._owner(create=True)
             with common.guard_directory(self.root), common.guard_directory(self.root / "versions"), common.guard_directory(self.root / "gc"):
                 lock = self._acquire_refresh()
                 if lock is None:
                     return {"state": "busy", "version": None, "error": "material_busy"}
-                try:
-                    self._scope()
-                    pointer = self._pointer(owner, missing=True)
-                    previous = pointer["version"] if pointer else None
-                    kept = {value for value in (previous, pointer.get("previous") if pointer else None) if value}
-                    if previous:
-                        with common.directory_chain(self.root, self.root / "versions" / previous):
-                            marker = self._version_owner(owner, previous)
-                            if marker.get("phase") != "sealed" or marker.get("manifest_sha256") != pointer["manifest_sha256"]:
-                                raise MaterialError("material_owner_unconfirmed")
-                            common.checked(common.read_json(self.root / "versions" / previous / "manifest.json",
-                                                            expected_sha=pointer["manifest_sha256"]))
-                    try:
-                        self._metadata_temps()
-                        self._gc_receipts(owner, kept)
-                        versions = sorted(item.name for item in (self.root / "versions").iterdir())
-                        if len(versions) > 3:
-                            raise MaterialError("material_capacity")
-                        for version in versions:
-                            if version not in kept:
-                                self._prune(owner, version)
-                    except (OSError, ValueError):
-                        self._diagnostic("failed", previous, "material_gc_blocked")
-                        return {"state": "failed", "version": previous, "error": "material_gc_blocked"}
-                    generated = self.wall()
-                    version = "v_" + secrets.token_hex(16)
-                    path = self.root / "versions" / version
-                    path.mkdir()
-                    marker = common.seal({"schema": 1, "kind": "material_version", "version": version,
-                        "owner_id": owner["owner_id"], "data_scope": self.scope,
-                        "version_scope": audio.data_scope(path), "layout": "material-v1", "phase": "building"})
-                    with common.guard_directory(path):
-                        common.write_json(path / ".owner.json", marker, 65536)
-                        self._diagnostic("building", previous, last_success_at=pointer.get("generated_at") if pointer else None)
-                        committed = False
-                        try:
-                            built = builder(self.data, path, material_version=version, generated_at=generated, expected_scope=self.scope)
-                            self._scope()
-                            manifest = common.seal(dict(built, schema=1, kind="local_materials", version=version,
-                                data_scope=self.scope, generated_at=generated, verified_at=generated,
-                                raw_freshness="snapshot_at_build_raw_not_rechecked"))
-                            self._validate_built(owner, version, path, manifest)
-                            digest = common.write_json(path / "manifest.json", manifest)
-                            marker = common.seal(dict({key: value for key, value in marker.items() if key != "checksum"},
-                                                     phase="sealed", manifest_sha256=digest))
-                            common.write_json(path / ".owner.json", marker, 65536)
-                            current = common.seal({"schema": 1, "kind": "material_current", "owner_id": owner["owner_id"],
-                                "data_scope": self.scope, "version": version, "previous": previous,
-                                "manifest_sha256": digest, "generated_at": generated})
-                            try:
-                                common.write_json(self.root / "current.json", current, 65536)
-                                committed = True
-                            except (OSError, ValueError):
-                                try:
-                                    committed = self._pointer(owner) == current
-                                except (OSError, ValueError):
-                                    return {"state": "unconfirmed", "version": None, "error": "material_publish_unconfirmed"}
-                                if not committed:
-                                    raise MaterialError("material_publish_unconfirmed")
-                        except Exception as error:
-                            reason = error.reason if isinstance(error, MaterialError) else "material_build_failed"
-                            try:
-                                self._diagnostic("failed", previous, reason, last_success_at=pointer.get("generated_at") if pointer else None)
-                            except (OSError, ValueError):
-                                pass
-                            return {"state": "failed", "version": previous, "error": reason}
-                        finally:
-                            self._scope()
-                    warning = ""
-                    for retired in kept - {previous}:
-                        try:
-                            self._prune(owner, retired)
-                        except (OSError, ValueError):
-                            warning = "material_gc_pending"
-                    try:
-                        self._diagnostic("success", version, warning, last_success_at=generated)
-                    except (OSError, ValueError):
-                        warning = "material_diagnostic_unavailable"
-                    return {"state": "published", "version": version, "previous": previous, "error": "", "warning": warning}
-                finally:
-                    lock.close()
+                with closing(lock):
+                    return self._refresh_locked(owner, builder)
+
+    def _refresh_locked(self, owner, builder):
+        self._scope()
+        pointer = self._pointer(owner, missing=True) or {}
+        previous = pointer.get("version")
+        kept = {item for item in (previous, pointer.get("previous")) if item}
+        if previous:
+            path = self.root / "versions" / previous
+            with common.directory_chain(self.root, path):
+                self._sealed_marker(owner, pointer)
+                _read_checked(path / "manifest.json", expected_sha=pointer["manifest_sha256"])
+        try:
+            self._metadata_temps()
+            self._gc_receipts(owner, kept)
+            versions = sorted(item.name for item in (self.root / "versions").iterdir())
+            _require(len(versions) <= 3, "material_capacity")
+            for version in versions:
+                if version not in kept:
+                    self._prune(owner, version)
+        except (OSError, ValueError):
+            self._diagnostic("failed", previous, "material_gc_blocked")
+            return {"state": "failed", "version": previous, "error": "material_gc_blocked"}
+
+        generated = self.wall()
+        version = "v_" + secrets.token_hex(16)
+        path = self.root / "versions" / version
+        path.mkdir()
+        marker = common.seal({"schema": 1, "kind": "material_version", "version": version,
+            "owner_id": owner["owner_id"], "data_scope": self.scope,
+            "version_scope": audio.data_scope(path), "layout": "material-v1", "phase": "building"})
+        with common.guard_directory(path):
+            common.write_json(path / ".owner.json", marker, 65536)
+            last_success = pointer.get("generated_at")
+            self._diagnostic("building", previous, last_success_at=last_success)
+            try:
+                built = builder(self.data, path, material_version=version, generated_at=generated, expected_scope=self.scope)
+                self._scope()
+                manifest = common.seal(dict(built, schema=1, kind="local_materials", version=version,
+                    data_scope=self.scope, generated_at=generated, verified_at=generated,
+                    raw_freshness=common.FRESHNESS))
+                self._validate_built(owner, version, path, manifest)
+                digest = common.write_json(path / "manifest.json", manifest)
+                marker = common.seal(dict(record_io.payload(marker), phase="sealed", manifest_sha256=digest))
+                common.write_json(path / ".owner.json", marker, 65536)
+                current = common.seal({"schema": 1, "kind": "material_current", "owner_id": owner["owner_id"],
+                    "data_scope": self.scope, "version": version, "previous": previous,
+                    "manifest_sha256": digest, "generated_at": generated})
+                if not self._commit_pointer(owner, current):
+                    return {"state": "unconfirmed", "version": None, "error": "material_publish_unconfirmed"}
+            except Exception as error:
+                reason = error.reason if isinstance(error, MaterialError) else "material_build_failed"
+                with suppress(OSError, ValueError):
+                    self._diagnostic("failed", previous, reason, last_success_at=last_success)
+                return {"state": "failed", "version": previous, "error": reason}
+            finally:
+                self._scope()
+        warning = ""
+        for retired in kept - {previous}:
+            try:
+                self._prune(owner, retired)
+            except (OSError, ValueError):
+                warning = "material_gc_pending"
+        try:
+            self._diagnostic("success", version, warning, last_success_at=generated)
+        except (OSError, ValueError):
+            warning = "material_diagnostic_unavailable"
+        return {"state": "published", "version": version, "previous": previous, "error": "", "warning": warning}
+
+    def _commit_pointer(self, owner, current):
+        """A write error can occur after replace. Distinguish mismatch from unreadable state."""
+        try:
+            common.write_json(self.root / "current.json", current, 65536)
+        except (OSError, ValueError):
+            try:
+                observed = self._pointer(owner)
+            except (OSError, ValueError):
+                return False
+            _require(observed == current, "material_publish_unconfirmed")
+        return True
 
     @contextmanager
     def snapshot(self):
-        with ExitStack() as stack:
-            stack.enter_context(common.guard_directory(self.data.parent))
+        with common.guard_directory(self.data.parent), ExitStack() as stack:
             self._scope()
             stack.enter_context(common.guard_directory(self.root))
             owner_identity = common.identity(self.root / "owner.json")
             owner = self._owner()
-            if common.identity(self.root / "owner.json") != owner_identity:
-                raise MaterialError("material_changed")
+            _require(common.identity(self.root / "owner.json") == owner_identity, "material_changed")
             pointer = self._pointer(owner)
             path = self.root / "versions" / pointer["version"]
             stack.enter_context(common.directory_chain(self.root, path))
-            marker = self._version_owner(owner, pointer["version"])
-            if marker.get("phase") != "sealed" or marker.get("manifest_sha256") != pointer["manifest_sha256"]:
-                raise MaterialError("material_owner_unconfirmed")
+            marker = self._sealed_marker(owner, pointer)
             manifest_identity = common.identity(path / "manifest.json")
-            manifest = common.checked(common.read_json(path / "manifest.json", expected_sha=pointer["manifest_sha256"]))
+            manifest = _read_checked(path / "manifest.json", expected_sha=pointer["manifest_sha256"])
             if (manifest.get("version") != pointer["version"] or manifest.get("data_scope") != self.scope
-                    or manifest.get("kind") != "local_materials" or type(manifest.get("schema")) is not int or manifest["schema"] != 1):
+                    or not common.has_schema(manifest, "local_materials")):
                 raise MaterialError("material_record_invalid")
             status = {"state": "unconfirmed", "version": pointer["version"], "updated_at": None,
                       "last_success_at": pointer.get("generated_at"), "error": "material_refresh_unconfirmed", "snapshot_stale": True}
-            try:
-                diagnostic = common.checked(common.read_json(self.root / "refresh.json", 65536))
-                if (type(diagnostic.get("schema")) is int and diagnostic["schema"] == 1
-                        and diagnostic.get("kind") == "material_refresh" and diagnostic.get("data_scope") == self.scope
+            with suppress(OSError, ValueError):
+                diagnostic = _read_checked(self.root / "refresh.json", 65536)
+                if (common.has_schema(diagnostic, "material_refresh") and diagnostic.get("data_scope") == self.scope
                         and diagnostic.get("version") == pointer["version"] and diagnostic.get("state") in {"success", "failed"}
-                        and _stamp(diagnostic.get("updated_at"))
-                        and (diagnostic.get("last_success_at") is None or _stamp(diagnostic["last_success_at"]))
-                        and isinstance(diagnostic.get("error"), str) and diagnostic["error"] in _ERRORS):
-                    status.update({key: diagnostic.get(key) for key in ("state", "version", "updated_at", "last_success_at", "error")})
+                        and common.timestamp(diagnostic.get("updated_at")) is not None
+                        and (diagnostic.get("last_success_at") is None or common.timestamp(diagnostic["last_success_at"]) is not None)
+                        and isinstance(diagnostic.get("error"), str) and diagnostic["error"] in REFRESH_ERRORS):
+                    status.update({key: diagnostic.get(key) for key in common.REFRESH_FIELDS})
                     status["snapshot_stale"] = diagnostic["state"] != "success"
-            except (OSError, ValueError):
-                pass
             def finish():
                 self._scope()
-                if common.identity(self.root / "owner.json") != owner_identity:
-                    raise MaterialError("material_changed")
+                _require(common.identity(self.root / "owner.json") == owner_identity, "material_changed")
                 latest = self._pointer(owner)
                 if latest["version"] != pointer["version"] or latest["manifest_sha256"] != pointer["manifest_sha256"]:
                     raise MaterialError("material_version_changed")
@@ -457,22 +492,34 @@ class MaterialStore:
                     raise MaterialError("material_changed")
             yield SimpleNamespace(root=path, manifest=manifest, status=status, cursor_key=bytes.fromhex(owner["cursor_key"]), finish=finish)
 
-    def query(self, **filters):
-        from scripts.material_query import query
+    def _read(self, action, **filters):
+        from scripts import material_query
         with self.snapshot() as snapshot:
-            return query(snapshot, **filters)
+            return getattr(material_query, action)(snapshot, **filters)
 
-    def list_groups(self, **filters):
-        from scripts.material_query import list_groups
-        with self.snapshot() as snapshot:
-            return list_groups(snapshot, **filters)
+    query = partialmethod(_read, "query")
+    list_groups = partialmethod(_read, "list_groups")
+
+
+def read_context(path, load):
+    """Reject remote paths before resolving them. Pin the file while the loader rereads it."""
+    source = common.local_path(path)
+    with common.open_file(source.parent, source.name) as stream:
+        value = common.json_object(stream.read(65537), 65536)
+        for key in CONTEXT_PATHS:
+            common.local_path(value.get(key, ""))
+        try:
+            return load(source)
+        except OSError:
+            # Loader failures belong to the CLI/MCP startup policy, not the material file guard.
+            raise ValueError("customer_context_unavailable") from None
 
 
 def main(argv=None):
     import argparse
     import json
     from scripts.local_context import load_customer_context
-    from scripts.material_query import MaterialQueryError
+    from scripts.material_query import MaterialQueryError, STREAMS
     parser = argparse.ArgumentParser(description="Explicit local customer materials; reading never refreshes.")
     parser.add_argument("--context", default=os.environ.get("DY_CUSTOMER_CONTEXT"))
     commands = parser.add_subparsers(dest="command", required=True)
@@ -486,21 +533,14 @@ def main(argv=None):
         command.add_argument("--limit", type=int, default=50)
         command.add_argument("--cursor")
         if name == "query":
-            command.add_argument("--stream", action="append", choices=("watch", "room_meta", "stats", "danmu", "events", "speech"))
+            command.add_argument("--stream", action="append", choices=STREAMS)
             command.add_argument("--from", dest="time_from", type=float)
             command.add_argument("--until", dest="time_until", type=float)
     options = vars(parser.parse_args(argv))
     source, command = options.pop("context"), options.pop("command")
     try:
-        if not source:
-            raise MaterialError("customer_context_required")
-        # Reject remote path strings before the general context loader resolves
-        # them; this entry point is local and never probes NAS paths.
-        raw = common.read_json(common.local_path(source), 65536)
-        for key in ("root", "data", "config", "roster", "dist", "python", "profile"):
-            common.local_path(raw.get(key, ""))
-        context = load_customer_context(source)
-        store = MaterialStore(context)
+        _require(source, "customer_context_required")
+        store = MaterialStore(read_context(source, load_customer_context))
         result = store.refresh() if command == "refresh" else getattr(store, "list_groups" if command == "list" else "query")(**options)
         print(json.dumps(result, ensure_ascii=False, allow_nan=False))
         return 1 if command == "refresh" and result["state"] != "published" else 0

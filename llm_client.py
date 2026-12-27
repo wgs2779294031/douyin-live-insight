@@ -30,7 +30,6 @@
 from __future__ import annotations
 
 import glob
-from functools import wraps
 import json
 import logging
 import os
@@ -40,14 +39,15 @@ import tempfile
 import threading
 import time
 import uuid
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, NamedTuple, Optional
+from types import MappingProxyType
 from urllib.parse import unquote
 
 from file_lock import file_lock
 
 logger = logging.getLogger("llm")
 
-# 不含 400：个别网关把超长 prompt 报 400，属于不可重试；401/403 同理
+# 个别网关把超长 prompt 报 400，属于不可重试；401/403 同理
 _FATAL_STATUS = {400, 401, 403, 404}
 # 总尝试次数 = 1 次初始 + 2 次重试
 _MAX_ATTEMPTS = 3
@@ -62,21 +62,33 @@ _source_secret_sets = {}
 _source_secret_lock = threading.RLock()
 
 
+TOKEN_FIELDS = ("prompt_tokens", "completion_tokens")
+PROVIDER_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_-]{0,63}\Z")
+PROVIDER_REQUIRED = ("api_key", "base_url", "model")
+PROVIDER_FIELDS = (*PROVIDER_REQUIRED, "protocol")
+DISPLAY_FIELDS = ("model", "base_url", "label", "owner", "protocol")
+
+
+def has_controls(value):
+    return any(ord(char) < 32 or 127 <= ord(char) <= 159 for char in value)
+
+
 def _token_count(value):
     """Only an explicit nonnegative integer is known usage, including zero."""
     return value if type(value) is int and value >= 0 else None
 
 
-def _usage_part(usage, name):
-    try:
-        return _token_count(usage.get(name) if isinstance(usage, dict) else getattr(usage, name, None))
-    except Exception:
-        return None
-
-
 def _known_token_sum(records, name):
     values = [value for record in records if (value := _token_count(record.get(name))) is not None]
     return sum(values) if values else None
+
+
+def _sdk_field(obj, name, *, allow_dict=True):
+    """Usage may be an SDK object, an error-body dictionary or an unreadable property."""
+    try:
+        return obj.get(name) if allow_dict and isinstance(obj, dict) else getattr(obj, name, None)
+    except Exception:
+        return None
 
 
 class _SDKUsage:
@@ -87,42 +99,32 @@ class _SDKUsage:
 
     def begin(self, price):
         self.attempts.append({"index": len(self.attempts) + 1, "ts": time.time(),
-                              "response_at": None, "prompt_tokens": None,
-                              "completion_tokens": None, "price_snapshot": price})
+                              "response_at": None, **dict.fromkeys(TOKEN_FIELDS), "price_snapshot": price})
 
     def response(self, response=None):
         attempt = self.attempts[-1]
         if attempt["response_at"] is not None:
             return  # A later choices/usage parsing error cannot record a response twice.
         attempt["response_at"] = time.time()
-        try:
-            usage = getattr(response, "usage", None)
-        except Exception:
-            usage = None
+        usage = _sdk_field(response, "usage", allow_dict=False)
         if usage is None:
-            try:
-                body = getattr(response, "body", None)
-                usage = body.get("usage") if isinstance(body, dict) else None
-            except Exception:
-                usage = None
-        for field in ("prompt_tokens", "completion_tokens"):
-            attempt[field] = _usage_part(usage, field)
+            body = _sdk_field(response, "body", allow_dict=False)
+            usage = _sdk_field(body, "usage") if isinstance(body, dict) else None
+        for field in TOKEN_FIELDS:
+            attempt[field] = _token_count(_sdk_field(usage, field))
 
     def fields(self):
-        count = len(self.attempts)
-        known = {field: count > 0 and all(attempt[field] is not None for attempt in self.attempts)
-                 for field in ("prompt_tokens", "completion_tokens")}
-        unknown = sum(any(attempt[field] is None for field in known) for attempt in self.attempts)
-        has_known = any(attempt[field] is not None for attempt in self.attempts for field in known)
-        responses = [attempt["response_at"] for attempt in self.attempts if attempt["response_at"] is not None]
-        return {"sent": bool(count), "sdk_attempts": count, "unknown_attempts": unknown,
-                "usage_coverage": "not_sent" if not count else "complete" if not unknown else
-                                  "partial" if has_known else "unknown",
-                **{field: _known_token_sum(self.attempts, field) for field in known},
-                **{field + "_known": value for field, value in known.items()},
-                "first_sent_at": self.attempts[0]["ts"] if count else None,
-                "last_response_at": responses[-1] if responses else None,
-                "sdk_attempt_usage": [dict(attempt) for attempt in self.attempts]}
+        rows = self.attempts
+        totals = {key: _known_token_sum(rows, key) for key in TOKEN_FIELDS}
+        unknown = sum(any(row[key] is None for key in TOKEN_FIELDS) for row in rows)
+        coverage = "complete" if rows else "not_sent"
+        if unknown:
+            coverage = "partial" if any(v is not None for v in totals.values()) else "unknown"
+        flags = {key + "_known": bool(rows) and all(row[key] is not None for row in rows) for key in totals}
+        responses = (row["response_at"] for row in reversed(rows) if row["response_at"] is not None)
+        return {"sent": bool(rows), "sdk_attempts": len(rows), "unknown_attempts": unknown,
+                "usage_coverage": coverage, **totals, **flags, "first_sent_at": rows[0]["ts"] if rows else None,
+                "last_response_at": next(responses, None), "sdk_attempt_usage": [dict(row) for row in rows]}
 
 
 def source_secret_set(path):
@@ -131,49 +133,73 @@ def source_secret_set(path):
         return _source_secret_sets.setdefault(str(path), set())
 
 
-def _contains_secret(value, secrets, *, url=False):
+def matches_secret(value, secrets, *, url=False, runtime=False):
+    """Short secrets require an exact match, except inside an endpoint URL.
+
+    Editors compare displayed fields. Runtime additionally checks raw URL text
+    and trims whitespace around matching short response or metadata values.
+    """
     if not isinstance(value, str):
         return False
-    values = (value, unquote(value)) if url else (value,)
-    return any(secret in text if url or len(secret) > 4 else text.strip() == secret
-               for secret in tuple(secrets) if secret for text in values)
+    secrets = tuple(secrets)  # Other workers can extend a shared source's history.
+    if url:
+        decoded = unquote(value)
+        return any(key in decoded or runtime and key in value for key in secrets if key or not runtime)
+    text = value.strip() if runtime else value
+    return any(key in value if len(key) > 4 else key == text for key in secrets if key or not runtime)
+
+
+def _contains_secret(value, secrets, *, url=False):
+    return matches_secret(value, secrets, url=url, runtime=True)
 
 
 def _safe_metadata(value, secrets):
     return "" if _contains_secret(value, secrets) else value
 
 
-def validate_llm_metadata(providers, active_provider="", *, known_secrets=None, identities=()):
-    """Validate before any source-bound use/logging; never return secret data."""
-    secrets = known_secrets if known_secrets is not None else set()
-    for raw in providers.values():
-        if isinstance(raw, dict):
-            for field in ("api_key", "key"):
-                key = str(raw.get(field) or "").strip()
-                if key:
-                    secrets.add(key)
-    values = [(value, False) for value in (active_provider, *identities)]
-    for name, raw in providers.items():
-        values.append((name, False))
-        if isinstance(raw, dict):
-            values.extend((str(raw.get(field) or ""), field == "base_url")
-                          for field in ("base_url", "model", "protocol"))
-    return not any(_contains_secret(value, secrets, url=url) for value, url in values)
+def provider_metadata(providers, *, public=False):
+    """Runtime routes use three fields. Settings additionally display label and owner."""
+    fields = DISPLAY_FIELDS if public else PROVIDER_FIELDS[1:]
+    for name, row in providers.items():
+        yield name, False
+        if isinstance(row, dict):
+            for field in fields:
+                if not public or field in row:
+                    yield str(row[field] if public else row.get(field) or ""), field == "base_url"
 
 
-def remember_llm_secrets(section, secrets):
+def remember_llm_secrets(section, secrets, *, coerce=False):
     """Remember raw legacy aliases for privacy only; never activate an alias."""
     if not isinstance(section, dict):
         return
-    rows = [section]
     providers = section.get("providers")
-    if isinstance(providers, dict):
-        rows.extend(value for value in providers.values() if isinstance(value, dict))
+    rows = (section, *providers.values()) if isinstance(providers, dict) else (section,)
     for row in rows:
+        if not isinstance(row, dict):
+            continue
         for field in ("api_key", "key"):
             value = row.get(field)
+            if coerce:
+                value = str(value or "")
             if isinstance(value, str) and value.strip():
                 secrets.add(value.strip())
+
+
+def _configured_secrets(config, extra=""):
+    """Collect present and legacy keys for editors without modifying runtime history."""
+    extra = extra.strip() if isinstance(extra, str) else ""
+    secrets = {extra} if extra else set()
+    if isinstance(config, dict):
+        remember_llm_secrets(config.get("llm"), secrets)
+    return secrets
+
+
+def validate_llm_metadata(providers, active_provider="", *, known_secrets=None, identities=()):
+    """Validate before any source-bound use/logging; never return secret data."""
+    secrets = known_secrets if known_secrets is not None else set()
+    remember_llm_secrets({"providers": providers}, secrets, coerce=True)
+    return not (any(_contains_secret(name, secrets) for name in (active_provider, *identities))
+                or any(_contains_secret(value, secrets, url=url) for value, url in provider_metadata(providers)))
 
 
 def _safe_status(exc: Exception) -> Optional[int]:
@@ -198,25 +224,42 @@ def canonical_llm_source(path: str) -> str:
     return str(source)
 
 
+def read_bounded_json(path, limit):
+    with open(path, "rb") as handle:
+        content = handle.read(limit + 1)
+    if len(content) > limit:
+        raise ValueError
+    return json.loads(content)
+
+
+def read_llm_document(path):
+    """Read a bounded, current config. Editors may add a missing LLM section."""
+    raw = read_bounded_json(path, 1024 * 1024)
+    if not isinstance(raw, dict) or not isinstance(raw.get("llm", {}), dict):
+        raise ValueError
+    return raw
+
+
+def _read_llm_section(path):
+    """Requests always require an actual section; never use a last known key."""
+    try:
+        return read_llm_document(path).get("llm")
+    except ValueError:
+        return None
+
+
 def _read_request_config(path: str, known_secrets=None, identities=()):
     """Read actual content for every new request; never fall back to a last key."""
     try:
-        with open(path, "rb") as handle:
-            content = handle.read(1024 * 1024 + 1)
-        if len(content) > 1024 * 1024:
-            return None
-        raw = json.loads(content)
-        if not isinstance(raw, dict) or not isinstance(raw.get("llm"), dict):
+        section = _read_llm_section(path)
+        if section is None:
             return None
         # Runtime import avoids the llm_service -> llm_client import cycle.
         from llm_service import LLMConfig
         secrets = known_secrets if known_secrets is not None else source_secret_set(path)
-        remember_llm_secrets(raw["llm"], secrets)
-        cfg = LLMConfig.from_dict(raw["llm"])
-        if not validate_llm_metadata(cfg.providers, cfg.active_provider,
-                                     known_secrets=secrets, identities=identities):
+        cfg = LLMConfig.from_source_section(section, secrets, identities)
+        if cfg is None:
             logger.warning("LLM 配置元数据含凭据，本次新请求已阻断")
-            return None
         return cfg
     except Exception:
         # JSON/type/SDK exceptions can contain their original document or key.
@@ -224,58 +267,30 @@ def _read_request_config(path: str, known_secrets=None, identities=()):
         return None
 
 
+def valid_epoch(value):
+    return isinstance(value, list) and len(value) == 3 and all(_token_count(x) is not None for x in value)
+
+
+def provider_settings(raw):
+    return {key: str(raw.get(key) or "").strip() for key in PROVIDER_FIELDS}
+
+
 def _provider_fields(raw):
     if not isinstance(raw, dict):
         return None
-    fields = tuple(str(raw.get(name) or "").strip()
-                   for name in ("api_key", "base_url", "model", "protocol"))
-    return fields if all(fields[:3]) else None
+    row = provider_settings(raw)
+    return tuple(row.values()) if all(row[key] for key in PROVIDER_REQUIRED) else None
 
 
-def _client_request(method):
-    """The send lock + fresh read defines one immutable request/retry snapshot."""
-    @wraps(method)
-    def call(self, *args, **kwargs):
-        control = application_control(self._config_path, self._gate_dir)
-        if not control["allowed"]:
-            if self._config_path:
-                self._invalidate_credentials()
-            return False if method.__name__ == "probe" else None
-        original_guard = kwargs.get("_before_send")
-        if self._config_path or self._gate_dir:
-            def check_control():
-                current = application_control(self._config_path, self._gate_dir)
-                if not current["allowed"] or current["epoch"] != control["epoch"]:
-                    raise _DispatchCancelled("control_paused")
-                final_check = getattr(original_guard, "_control_check", None)
-                if final_check is not None:
-                    final_check()
-            def guarded_send():
-                check_control()
-                if original_guard is not None:
-                    original_guard()
-                check_control()
-            guarded_send._control_check = check_control
-            kwargs["_before_send"] = guarded_send
-        with self._request_lock:
-            if not self._reload_credentials():
-                self._emit_metrics(latency_ms=0, success=False,
-                                   error_type="config_unavailable",
-                                   probe=method.__name__ == "probe",
-                                   on_metrics=kwargs.get("on_metrics"))
-                return False if method.__name__ == "probe" else None
-            self._sending_depth += 1
-            try:
-                return method(self, *args, **kwargs)
-            except _DispatchCancelled:
-                if original_guard is not None:
-                    raise
-                return False if method.__name__ == "probe" else None
-            finally:
-                self._sending_depth -= 1
-                if self._invalidate_pending and not self._sending_depth:
-                    self._invalidate_credentials()
-    return call
+class _SendPlan(NamedTuple):
+    """One route guard, optionally bound to the client's pre-lock permission epoch."""
+    before: Optional[Callable]
+    control: Optional[Callable] = None
+    epoch: Optional[list] = None
+
+    def __call__(self):
+        if self.before is not None:
+            self.before()
 
 
 # ================================================================ 运行时闸门
@@ -293,6 +308,17 @@ def _gate_read_failure(path: str, now: float, reason: str) -> Dict[str, Any]:
     # 不记作一个成功读取的版本：权限恢复但 mtime 不变时也须重新读取。
     _gate_cache.update({"path": path, "mtime": None, "ts": now, "value": value})
     return value
+
+
+def pause_generation(gate, name):
+    """Validate one counter or map. Writers only inspect the generation they advance."""
+    if name == "pause_generation":
+        return _token_count(gate.get(name, 0))
+    values = gate.get(name, {})
+    if isinstance(values, dict) and all(isinstance(k, str) and _token_count(v) is not None
+                                       for k, v in values.items()):
+        return values
+    return None
 
 
 def runtime_gate(data_dir: str = "data", *, fresh=False) -> Dict[str, Any]:
@@ -321,68 +347,45 @@ def runtime_gate(data_dir: str = "data", *, fresh=False) -> Dict[str, Any]:
         # 缓存就会「改了没生效」（2026-10-25 全量测试偶发失败暴露出来的，
         # 生产上表现为「刚关掉闸门又打开，还是没调用」）。
         mtime = (st.st_mtime_ns, st.st_size)
-    except FileNotFoundError:
-        mtime = 0
-    except OSError as exc:
-        return _gate_read_failure(path, now, type(exc).__name__)
-    else:
         if (not fresh and c["path"] == path and mtime == c["mtime"] and c["ts"]
                 and now - c["ts"] < GATE_CACHE_TTL):
             return c["value"]          # 文件版本没变且缓存未过期
-        else:
-            raw = None
-            try:
-                with open(path, encoding="utf-8") as f:
-                    raw = json.load(f)
-            except FileNotFoundError:
-                mtime = 0             # stat 后被删除，仍按不存在处理
-            except (OSError, ValueError) as exc:
-                return _gate_read_failure(path, now, type(exc).__name__)
-            else:
-                if not isinstance(raw, dict):
-                    return _gate_read_failure(path, now, "根节点不是对象")
-            if isinstance(raw, dict):
-                if "enabled" in raw:
-                    if type(raw["enabled"]) is not bool:
-                        return _gate_read_failure(path, now, "enabled不是布尔值")
-                    value["enabled"] = raw["enabled"]
-                inner = raw.get("llm")
-                if isinstance(inner, dict):
-                    if "enabled" in inner and "enabled" not in value:
-                        if type(inner["enabled"]) is not bool:
-                            return _gate_read_failure(path, now, "enabled不是布尔值")
-                        value["enabled"] = inner["enabled"]
-                    if inner.get("active_provider"):
-                        value["active_provider"] = inner.get("active_provider")
-                if raw.get("active_provider"):
-                    value["active_provider"] = raw.get("active_provider")
-                # 用途维度开关（2026-10-25）：实时台词辅助与对外复盘建议是两个消费者，
-                # 以前只能同开同关。现在可以 {"purposes": {"realtime": true, "review": false}}。
-                # 缺省（不写、或写了非 bool）= 不限制，保持旧行为。
-                purposes = raw.get("purposes")
-                if isinstance(purposes, dict):
-                    norm = {str(k): bool(v) for k, v in purposes.items()
-                            if isinstance(v, bool)}
-                    if norm:
-                        value["purposes"] = norm
-                # 单主播开关（2026-10-25）：["某主播tag", ...] 里的 tag 不花钱。
-                # 与作用域无关——只有那条链路自己的 router 带 tag，才判得中。
-                tags_off = raw.get("tags_off")
-                if isinstance(tags_off, list):
-                    value["tags_off"] = [str(x) for x in tags_off if x]
-                tags_on = raw.get("tags_on")
-                if isinstance(tags_on, list):
-                    value["tags_on"] = [x for x in tags_on if isinstance(x, str) and x]
-                for name in ("pause_generation", "tag_pause_generation", "purpose_pause_generation"):
-                    item = raw.get(name, 0 if name == "pause_generation" else {})
-                    if name == "pause_generation":
-                        if type(item) is not int or item < 0:
-                            return _gate_read_failure(path, now, "暂停代际无效")
-                    elif (not isinstance(item, dict)
-                          or any(not isinstance(k, str) or type(v) is not int or v < 0
-                                 for k, v in item.items())):
-                        return _gate_read_failure(path, now, "暂停代际无效")
-                    value[name] = item
+        with open(path, encoding="utf-8") as f:
+            raw = json.load(f)
+    except FileNotFoundError:
+        mtime = 0  # stat 后被删除，仍按不存在处理
+    except (OSError, ValueError) as exc:
+        return _gate_read_failure(path, now, type(exc).__name__)
+    else:
+        if not isinstance(raw, dict):
+            return _gate_read_failure(path, now, "根节点不是对象")
+        inner = raw["llm"] if isinstance(raw.get("llm"), dict) else {}
+        source = raw if "enabled" in raw else inner
+        if "enabled" in source:
+            if type(source["enabled"]) is not bool:
+                return _gate_read_failure(path, now, "enabled不是布尔值")
+            value["enabled"] = source["enabled"]
+        if provider := raw.get("active_provider") or inner.get("active_provider"):
+            value["active_provider"] = provider
+        # 用途维度开关（2026-10-25）：实时台词辅助与对外复盘建议是两个消费者，
+        # 以前只能同开同关。现在可以 {"purposes": {"realtime": true, "review": false}}。
+        # 缺省（不写、或写了非 bool）= 不限制，保持旧行为。
+        purposes = raw.get("purposes")
+        if isinstance(purposes, dict):
+            norm = {str(k): v for k, v in purposes.items() if isinstance(v, bool)}
+            if norm:
+                value["purposes"] = norm
+        # 单主播开关（2026-10-25）：["某主播tag", ...] 里的 tag 不花钱。
+        # 与作用域无关——只有那条链路自己的 router 带 tag，才判得中。
+        for name in ("tags_off", "tags_on"):
+            tags = raw.get(name)
+            if isinstance(tags, list):
+                value[name] = [str(x) for x in tags if x and (name == "tags_off" or isinstance(x, str))]
+        for name in ("pause_generation", "tag_pause_generation", "purpose_pause_generation"):
+            item = pause_generation(raw, name)
+            if item is None:
+                return _gate_read_failure(path, now, "暂停代际无效")
+            value[name] = item
 
     c.update({"path": path, "mtime": mtime, "ts": now, "value": value})
     return value
@@ -391,6 +394,21 @@ def runtime_gate(data_dir: str = "data", *, fresh=False) -> Dict[str, Any]:
 def invalidate_gate_cache() -> None:
     """写完闸门立刻失效缓存（同进程内改完马上读，不用等 TTL）。"""
     _gate_cache.update({"path": "", "mtime": 0.0, "ts": 0.0, "value": {}})
+
+
+def customer_block_reason(config_path, data_dir):
+    """Both manual and automatic work belong to the same installed app boundary."""
+    if not os.environ.get("DY_CUSTOMER_CONTEXT"):
+        return ""
+    try:
+        from scripts.local_context import load_customer_context, customer_stop_requested
+        context = load_customer_context()
+        if (not config_path or Path(config_path).resolve() != Path(context["config"]).resolve()
+                or Path(data_dir).resolve() != Path(context["data"]).resolve()):
+            return "application_context_changed"
+        return "application_stopping" if customer_stop_requested(context, allow_parent=True, strict=True) else ""
+    except (OSError, ValueError, TypeError):
+        return "application_context_unavailable"
 
 
 def application_control(config_path=None, data_dir=None, tag="", automatic=False, purpose=""):
@@ -404,36 +422,53 @@ def application_control(config_path=None, data_dir=None, tag="", automatic=False
     source = canonical_llm_source(config_path) if config_path else None
     directory = data_dir or (str(Path(source).parent / "data") if source else None)
     gate = runtime_gate(directory, fresh=True) if directory else {}
+    pauses = gate.get("purpose_pause_generation") or {}
     epoch = [gate.get("pause_generation", 0),
              (gate.get("tag_pause_generation") or {}).get(tag, 0) if automatic else 0,
-             (sum((gate.get("purpose_pause_generation") or {}).values()) if automatic
-              else (gate.get("purpose_pause_generation") or {}).get(purpose, 0) if purpose else 0)]
-    def result(allowed, reason):
-        return {"allowed": allowed, "reason": reason, "epoch": epoch}
+             sum(pauses.values()) if automatic else pauses.get(purpose, 0) if purpose else 0]
+
+    def result(reason):
+        return {"allowed": reason == "allowed", "reason": reason, "epoch": epoch}
+
     if gate.get("control_error"):
-        return result(False, "control_unavailable")
+        return result("control_unavailable")
     enabled = True  # Only unbound in-memory compatibility callers use this.
     if source:
         try:
-            with open(source, "rb") as handle:
-                raw = handle.read(1024 * 1024 + 1)
-            if len(raw) > 1024 * 1024:
-                raise ValueError
-            section = json.loads(raw).get("llm")
-            if not isinstance(section, dict) or type(section.get("enabled", False)) is not bool:
-                raise ValueError
-            enabled = section.get("enabled", False)
+            section = _read_llm_section(source)
+            enabled = section.get("enabled", False) if section is not None else None
+            if type(enabled) is not bool:
+                return result("control_unavailable")
         except (OSError, ValueError, TypeError, AttributeError):
-            return result(False, "control_unavailable")
+            return result("control_unavailable")
     if not gate.get("enabled", enabled):
-        return result(False, "global_paused")
+        return result("global_paused")
     if purpose and (gate.get("purposes") or {}).get(purpose) is False:
-        return result(False, "purpose_paused")
+        return result("purpose_paused")
     if automatic and (tag in (gate.get("tags_off") or [])
                       or source and tag not in (gate.get("tags_on") or [])):
-        return result(False, "automatic_disabled")
-    return result(True, "allowed")
+        return result("automatic_disabled")
+    return result("allowed")
 
+
+def control_block_reason(control, expected_epoch, *, changed="control_changed"):
+    """A pause followed by resume still invalidates work admitted before the pause."""
+    if not control["allowed"]:
+        return control.get("reason") or "control_unavailable"
+    return changed if control["epoch"] != expected_epoch else ""
+
+
+def request_permitted(stop_event, guard, *, require_true=False):
+    """Source-bound workers require explicit live evidence. Legacy router guards accept truthy values."""
+    if stop_event is not None and stop_event.is_set():
+        return False
+    if guard is None:
+        return not require_true
+    try:
+        allowed = guard()
+        return allowed is True if require_true else bool(allowed)
+    except Exception:
+        return False
 
 
 # ================================================================ 日 token 预算
@@ -447,6 +482,11 @@ class _DispatchCancelled(RuntimeError):
     def __init__(self, reason, issued=False):
         super().__init__(reason)
         self.reason, self.issued = reason, issued
+
+
+def budget_path(directory, provider, day):
+    stem = f"llm_budget_{provider}_" if provider else "llm_budget_"
+    return os.path.join(directory, f"{stem}{day}.json")
 
 
 class DailyTokenBudget:
@@ -475,9 +515,7 @@ class DailyTokenBudget:
         self._unaccounted_day = ""
 
     def _path(self, day: Optional[str] = None) -> str:
-        day = day or time.strftime("%Y-%m-%d")
-        stem = ("llm_budget_%s_" % self.name) if self.name else "llm_budget_"
-        return os.path.join(self.output_dir, stem + "%s.json" % day)
+        return budget_path(self.output_dir, self.name, day or time.strftime("%Y-%m-%d"))
 
     @staticmethod
     def _read_total(path: str, day: str) -> int:
@@ -492,8 +530,7 @@ class DailyTokenBudget:
             return 0
         except (OSError, ValueError) as exc:
             raise BudgetLedgerError("预算账本无法读取，保留原文件并阻断调用: %s" % path) from exc
-        if not isinstance(d, dict) or d.get("date") != day \
-                or type(d.get("total")) is not int or d["total"] < 0:
+        if not isinstance(d, dict) or d.get("date") != day or _token_count(d.get("total")) is None:
             raise BudgetLedgerError("预算账本格式损坏，保留原文件并阻断调用: %s" % path)
         return d["total"]
 
@@ -523,18 +560,22 @@ class DailyTokenBudget:
         if prompt < 0 or completion < 0:
             raise ValueError("token usage must be nonnegative")
         tmp = None
+
+        def stage(payload, *, label="", ensure_ascii=False):
+            nonlocal tmp
+            # On failure leave the unique temp as evidence. Other processes
+            # detect it under the lock and cannot silently reuse an old total.
+            fd, tmp = tempfile.mkstemp(prefix=os.path.basename(path) + label + ".",
+                                       suffix=".tmp", dir=self.output_dir)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(payload, f, ensure_ascii=ensure_ascii)
+                f.flush()
+                os.fsync(f.fileno())
+
         try:
             with file_lock(path):
                 total = self._read_total(path, day) + prompt + completion
-                fd, tmp = tempfile.mkstemp(prefix=os.path.basename(path) + ".",
-                                           suffix=".tmp", dir=self.output_dir)
-                # On failure leave the unique temp as evidence. Other processes
-                # detect it under the lock and cannot silently reuse an old total.
-                with os.fdopen(fd, "w", encoding="utf-8") as f:
-                    json.dump({"date": day, "total": total, "budget": self.budget},
-                              f, ensure_ascii=False)
-                    f.flush()
-                    os.fsync(f.fileno())
+                stage({"date": day, "total": total, "budget": self.budget})
                 os.replace(tmp, path)
         except (OSError, BudgetLedgerError) as exc:
             self._unaccounted_day = day
@@ -544,14 +585,9 @@ class DailyTokenBudget:
                 # by another writer. Even an empty evidence file blocks readers.
                 try:
                     os.makedirs(self.output_dir, exist_ok=True)
-                    fd, pending = tempfile.mkstemp(prefix=os.path.basename(path) + ".failed.",
-                                                   suffix=".tmp", dir=self.output_dir)
-                    with os.fdopen(fd, "w", encoding="utf-8") as f:
-                        json.dump({"date": day, "unaccounted_prompt_tokens": prompt,
-                                   "unaccounted_completion_tokens": completion,
-                                   "error_type": type(exc).__name__}, f)
-                        f.flush()
-                        os.fsync(f.fileno())
+                    stage({"date": day, "unaccounted_prompt_tokens": prompt,
+                           "unaccounted_completion_tokens": completion, "error_type": type(exc).__name__},
+                          label=".failed", ensure_ascii=True)
                 except OSError:
                     logger.error("未能保存预算失败证据，需人工核对当日用量: %s", path)
             raise BudgetLedgerError("日 token 用量未能记账，保留证据并阻断后续调用: %s" % path) from exc
@@ -576,9 +612,7 @@ class LLMClient:
                  on_metrics: Optional[MetricsCallback] = None,
                  protocol: str = "", config_path: Optional[str] = None,
                  _known_secrets=None, gate_dir=None) -> None:
-        self.api_key = api_key
-        self.base_url = base_url
-        self.model = model
+        self.api_key, self.base_url, self.model = api_key, base_url, model
         self.timeout = timeout
         self.provider_name = provider_name
         self.protocol = str(protocol or "").strip()
@@ -608,12 +642,8 @@ class LLMClient:
             return
         try:
             # max_retries=0：重试节奏由本类统一控制，避免 SDK 与本类双重重试
-            self._client = OpenAI(
-                api_key=self.api_key,
-                base_url=self.base_url,
-                timeout=self.timeout,
-                max_retries=0,
-            )
+            self._client = OpenAI(api_key=self.api_key, base_url=self.base_url,
+                                  timeout=self.timeout, max_retries=0)
         except Exception as e:
             # 不打印 e 细节，防止底层把请求头/key 带进异常文本
             logger.error("LLM 客户端初始化失败 provider=%s: %s",
@@ -641,59 +671,87 @@ class LLMClient:
         finally:
             self._request_lock.release()
 
-    def _reload_credentials(self):
-        if not self._config_path:
-            return True  # Explicit in-memory callers have no file reload contract.
+    def _read_credentials(self):
         cfg = _read_request_config(self._config_path, self._known_secrets,
                                    identities=(self.provider_name,))
         fields = _provider_fields(cfg.providers.get(self.provider_name)) if cfg is not None else None
-        if fields is None:
+        return (*fields, cfg.timeout_seconds) if fields is not None else None
+
+    def _reload_credentials(self):
+        if not self._config_path:
+            return True  # Explicit in-memory callers have no file reload contract.
+        state = self._read_credentials()
+        if state is None:
             self._invalidate_credentials()
             return False
-        state = (*fields, cfg.timeout_seconds)
         if state != self._credential_state or self._client is None:
             self._discard_sdk()
-            self.api_key, self.base_url, self.model, self.protocol = fields
-            self.timeout = cfg.timeout_seconds
+            self.api_key, self.base_url, self.model, self.protocol, self.timeout = state
             self._credential_state = state
             self._initialize_sdk()
         return True
 
     def _request_extensions(self):
-        if self.protocol == "doubao" or (not self.protocol and self.provider_name == "doubao"):
+        if (self.protocol or self.provider_name) == "doubao":
             return {"extra_body": {"thinking": {"type": "disabled"}}}
         return {}
 
+    def _client_request(self, on_metrics, before_send, on_send, timeout, *, probe=False, **prompt):
+        """The send lock + fresh read defines one immutable request/retry snapshot."""
+        failed = False if probe else None
+        control = application_control(self._config_path, self._gate_dir)
+        if not control["allowed"]:
+            if self._config_path:
+                self._invalidate_credentials()
+            return failed
+        guard = before_send if isinstance(before_send, _SendPlan) else _SendPlan(before_send)
+        if self._config_path or self._gate_dir:
+            guard = guard._replace(epoch=control["epoch"])
+        with self._request_lock:
+            if not self._reload_credentials():
+                self._emit_metrics(latency_ms=0, success=False, error_type="config_unavailable",
+                                   probe=probe, on_metrics=on_metrics)
+                return failed
+            self._sending_depth += 1
+            try:
+                return self._complete(on_metrics, guard, on_send, timeout, probe=probe, **prompt)
+            finally:
+                self._sending_depth -= 1
+                if self._invalidate_pending and not self._sending_depth:
+                    self._invalidate_credentials()
+
     def _before_http_send(self, guard, issued):
         """Revoke unsent HTTP attempts without swapping an issued call's SDK."""
-        def credentials_current():
-            if not self._config_path:
-                return True
-            cfg = _read_request_config(self._config_path, self._known_secrets,
-                                       identities=(self.provider_name,))
-            fields = _provider_fields(cfg.providers.get(self.provider_name)) if cfg is not None else None
-            return fields is not None and (*fields, cfg.timeout_seconds) == self._credential_state
+        def check_credentials():
+            if self._config_path:
+                state = self._read_credentials()
+                if state is None or state != self._credential_state:
+                    self._invalidate_pending = True
+                    raise _DispatchCancelled("credentials_changed", issued)
 
-        if not credentials_current():
-            self._invalidate_pending = True
-            raise _DispatchCancelled("credentials_changed", issued)
-        if guard is not None:
-            try:
-                guard()
-            except _DispatchCancelled as error:
-                error.issued = error.issued or issued
-                raise
-        # Budget I/O and its callbacks may have changed the canonical file.
-        if not credentials_current():
-            self._invalidate_pending = True
-            raise _DispatchCancelled("credentials_changed", issued)
-        final_check = getattr(guard, "_control_check", None)
-        if final_check is not None:
-            try:
-                final_check()
-            except _DispatchCancelled as error:
-                error.issued = error.issued or issued
-                raise
+        def check_control():
+            if guard.epoch is not None:
+                current = application_control(self._config_path, self._gate_dir)
+                if control_block_reason(current, guard.epoch):
+                    raise _DispatchCancelled("control_paused")
+            # Legacy callers may install or change their final veto during budget I/O.
+            check = guard.control if guard.control is not None else getattr(guard.before, "_control_check", None)
+            if check is not None:
+                check()
+
+        try:
+            check_credentials()
+            if guard.epoch is not None:
+                check_control()
+            guard()
+            if guard.epoch is not None:
+                check_control()
+            # Budget I/O and its callbacks may have changed the canonical file.
+            check_credentials()
+            check_control()
+        except _DispatchCancelled as error:
+            error.issued = error.issued or issued
+            raise
 
     # ------------------------------------------------------------------ metrics
     def _price_snapshot(self):
@@ -737,7 +795,6 @@ class LLMClient:
             logger.debug("metrics 回调异常（忽略）: %s", type(e).__name__)
 
     # ------------------------------------------------------------------ chat
-    @_client_request
     def chat(self, system: str, user: str, temperature: float = 0.7,
              timeout_override: Optional[int] = None,
              on_metrics: Optional[MetricsCallback] = None,
@@ -750,125 +807,10 @@ class LLMClient:
         :param timeout_override: 单次请求超时覆盖（如冷场台词独立 5s）；None 用默认
         :param on_metrics: 单次调用 metrics 回调（覆盖类构造时传入的全局回调）
         """
-        if self._client is None:
-            self._emit_metrics(latency_ms=0, success=False,
-                               error_type="client_unavailable",
-                               on_metrics=on_metrics)
-            return None
-        if not system or not user:
-            logger.warning("chat 入参为空，跳过调用")
-            self._emit_metrics(latency_ms=0, success=False,
-                               error_type="empty_input", on_metrics=on_metrics)
-            return None
-
-        req_timeout = timeout_override if timeout_override and timeout_override > 0 \
-            else self.timeout
-        start = time.time()
-        usage = _SDKUsage(self.provider_name, self.model)
-        last_error_type = ""
-        issued = False
-
-        for attempt in range(1, _MAX_ATTEMPTS + 1):
-            sdk_entered = False
-            try:
-                price = self._price_snapshot()
-                create = self._client.chat.completions.create
-                extensions = self._request_extensions()
-                self._before_http_send(_before_send, issued)
-                # Only admission to SDK.create counts; a cancelled final guard does not.
-                if _on_send is not None:
-                    _on_send()
-                issued = True
-                usage.begin(price)
-                sdk_entered = True
-                resp = create(
-                    model=usage.model,
-                    messages=[
-                        {"role": "system", "content": system},
-                        {"role": "user", "content": user},
-                    ],
-                    temperature=temperature,
-                    timeout=req_timeout,
-                    # doubao-seed-2-1-pro/turbo 默认开启深度思考，复杂 JSON 指令会
-                    # 长时间推理导致超时；画像/台词/推荐均为文本生成任务，显式关闭思考
-                    **extensions,
-                )
-                # Usage belongs to the SDK response even when choices/business JSON is bad.
-                usage.response(resp)
-                content = resp.choices[0].message.content
-                if isinstance(content, str) and _contains_secret(content, self._known_secrets):
-                    logger.warning("LLM 返回内容含凭据，已阻断输出")
-                    self._emit_metrics(latency_ms=int((time.time() - start) * 1000),
-                                       success=False, error_type="credential_in_response",
-                                       on_metrics=on_metrics, _usage=usage)
-                    return None
-                if content is None or not str(content).strip():
-                    logger.warning("LLM 返回空内容（第%s次尝试）", attempt)
-                    # 空内容视为成功响应但无业务结果，仍记 success=False 便于统计
-                    self._emit_metrics(
-                        latency_ms=int((time.time() - start) * 1000),
-                        success=False, error_type="empty_content", on_metrics=on_metrics,
-                        _usage=usage,
-                    )
-                    return None
-                logger.debug("LLM 调用成功 provider=%s model=%s attempt=%s",
-                             _safe_metadata(self.provider_name, self._known_secrets),
-                             _safe_metadata(self.model, self._known_secrets), attempt)
-                self._emit_metrics(
-                    latency_ms=int((time.time() - start) * 1000),
-                    success=True, on_metrics=on_metrics, _usage=usage,
-                )
-                return str(content).strip()
-            except _DispatchCancelled:
-                self._emit_metrics(latency_ms=int((time.time() - start) * 1000), success=False,
-                                   error_type="send_cancelled", on_metrics=on_metrics, _usage=usage)
-                if _before_send is not None:
-                    raise
-                return None
-            except BudgetLedgerError:
-                raise
-            except Exception as e:
-                status = _safe_status(e)
-                if status is not None and sdk_entered:
-                    usage.response(e)
-                last_error_type = type(e).__name__
-                # 认证失败 / 参数错误等：重试不会自愈，立即降级
-                if status in _FATAL_STATUS:
-                    logger.warning(
-                        "LLM 请求不可重试错误 provider=%s %s status=%s，本次跳过",
-                        _safe_metadata(self.provider_name, self._known_secrets), type(e).__name__, status,
-                    )
-                    self._emit_metrics(
-                        latency_ms=int((time.time() - start) * 1000),
-                        success=False,
-                        error_type=f"{last_error_type}_{status}",
-                        on_metrics=on_metrics, _usage=usage,
-                    )
-                    return None
-                if attempt < _MAX_ATTEMPTS:
-                    wait = _RETRY_BACKOFF_BASE * attempt
-                    logger.warning(
-                        "LLM 请求失败 provider=%s %s status=%s（第%s/%s次），%.1fs 后重试",
-                        _safe_metadata(self.provider_name, self._known_secrets), type(e).__name__, status,
-                        attempt, _MAX_ATTEMPTS, wait,
-                    )
-                    time.sleep(wait)
-                else:
-                    logger.warning(
-                        "LLM 连续 %s 次失败，放弃本次调用 provider=%s: %s status=%s",
-                        _MAX_ATTEMPTS, _safe_metadata(self.provider_name, self._known_secrets),
-                        type(e).__name__, status,
-                    )
-        self._emit_metrics(
-            latency_ms=int((time.time() - start) * 1000),
-            success=False,
-            error_type=last_error_type or "retry_exhausted",
-            on_metrics=on_metrics, _usage=usage,
-        )
-        return None
+        return self._client_request(on_metrics, _before_send, _on_send, timeout_override,
+                                    system=system, user=user, temperature=temperature)
 
     # ------------------------------------------------------------------ probe
-    @_client_request
     def probe(self, probe_timeout: int = 5,
               on_metrics: Optional[MetricsCallback] = None,
               _before_send=None, _on_send=None) -> bool:
@@ -876,62 +818,97 @@ class LLMClient:
 
         用于 LLMRouter 处于备 Provider 时周期性探测主是否恢复。
         """
-        if self._client is None:
-            self._emit_metrics(latency_ms=0, success=False,
-                               error_type="client_unavailable",
-                               probe=True, on_metrics=on_metrics)
-            return False
-        start = time.time()
+        return self._client_request(on_metrics, _before_send, _on_send, probe_timeout, probe=True)
+
+    def _complete(self, on_metrics, before_send, on_send, timeout, *,
+                  probe=False, system=None, user=None, temperature=None):
+        failed = False if probe else None
         usage = _SDKUsage(self.provider_name, self.model)
-        sdk_entered = False
-        try:
-            price = self._price_snapshot()
-            create = self._client.chat.completions.create
-            extensions = self._request_extensions()
-            self._before_http_send(_before_send, False)
-            if _on_send is not None:
-                _on_send()
-            usage.begin(price)
-            sdk_entered = True
-            resp = create(
-                model=usage.model,
-                messages=[{"role": "user", "content": "ping"}],
-                max_tokens=1,
-                timeout=probe_timeout,
-                **extensions,
-            )
-            usage.response(resp)
-            # 任何非异常响应都视为 provider 可达
-            logger.debug("探测成功 provider=%s model=%s",
-                         _safe_metadata(self.provider_name, self._known_secrets),
-                         _safe_metadata(self.model, self._known_secrets))
-            self._emit_metrics(
-                latency_ms=int((time.time() - start) * 1000),
-                success=True, probe=True, on_metrics=on_metrics, _usage=usage,
-            )
-            return True
-        except _DispatchCancelled:
-            self._emit_metrics(latency_ms=0, success=False, error_type="send_cancelled",
-                               probe=True, on_metrics=on_metrics, _usage=usage)
-            if _before_send is not None:
+        start = None
+
+        def finish(error="", result=failed):
+            cancelled_probe = probe and error == "send_cancelled"
+            latency = 0 if start is None or cancelled_probe else int((time.time() - start) * 1000)
+            self._emit_metrics(latency_ms=latency, success=not error, error_type=error,
+                               probe=probe, on_metrics=on_metrics, _usage=usage)
+            return result
+
+        if self._client is None:
+            return finish("client_unavailable")
+        if not probe and (not system or not user):
+            logger.warning("chat 入参为空，跳过调用")
+            return finish("empty_input")
+        if not probe and not (timeout and timeout > 0):
+            timeout = self.timeout
+        start = time.time()
+        for attempt in range(1, _MAX_ATTEMPTS + 1):
+            sdk_entered = False
+            try:
+                price = self._price_snapshot()
+                create = self._client.chat.completions.create
+                extensions = self._request_extensions()
+                self._before_http_send(before_send, bool(usage.attempts))
+                # Only admission to SDK.create counts; a cancelled final guard does not.
+                if on_send is not None:
+                    on_send()
+                usage.begin(price)
+                sdk_entered = True
+                if probe:
+                    request = dict(messages=[{"role": "user", "content": "ping"}], max_tokens=1)
+                else:
+                    request = dict(messages=[{"role": "system", "content": system},
+                                             {"role": "user", "content": user}], temperature=temperature)
+                # doubao-seed-2-1-pro/turbo 默认开启深度思考，复杂 JSON 指令会
+                # 长时间推理导致超时；画像/台词/推荐均为文本生成任务，显式关闭思考
+                resp = create(model=usage.model, **request, timeout=timeout, **extensions)
+                # Usage belongs to the SDK response even when choices/business JSON is bad.
+                usage.response(resp)
+                # 任何非异常响应都视为 provider 可达；业务请求还须核验文本。
+                if probe:
+                    logger.debug("探测成功 provider=%s model=%s", *self._log_identity())
+                    return finish(result=True)
+                content = resp.choices[0].message.content
+                if isinstance(content, str) and _contains_secret(content, self._known_secrets):
+                    logger.warning("LLM 返回内容含凭据，已阻断输出")
+                    return finish("credential_in_response")
+                result = "" if content is None else str(content).strip()
+                if not result:
+                    logger.warning("LLM 返回空内容（第%s次尝试）", attempt)
+                    return finish("empty_content")
+                logger.debug("LLM 调用成功 provider=%s model=%s attempt=%s", *self._log_identity(), attempt)
+                return finish(result=result)
+            except _DispatchCancelled:
+                finish("send_cancelled")
+                if before_send.before is not None:
+                    raise
+                return failed
+            except BudgetLedgerError:
                 raise
-            return False
-        except BudgetLedgerError:
-            raise
-        except Exception as e:
-            status = _safe_status(e)
-            if status is not None and sdk_entered:
-                usage.response(e)
-            # 4xx 中只有 429（限流）/5xx/超时表示 provider 暂时不可达；
-            # 400/401/403/404 表示配置错误，也算探测失败（切回无意义）
-            logger.debug("探测失败 provider=%s %s status=%s",
-                         _safe_metadata(self.provider_name, self._known_secrets), type(e).__name__, status)
-            self._emit_metrics(
-                latency_ms=int((time.time() - start) * 1000),
-                success=False, error_type=type(e).__name__,
-                probe=True, on_metrics=on_metrics, _usage=usage,
-            )
-            return False
+            except Exception as e:
+                status = _safe_status(e)
+                if status is not None and sdk_entered:
+                    usage.response(e)
+                error = type(e).__name__
+                provider = _safe_metadata(self.provider_name, self._known_secrets)
+                # 探测只发一次；认证/参数错误重试不会自愈，直接降级。
+                if probe:
+                    logger.debug("探测失败 provider=%s %s status=%s", provider, error, status)
+                    return finish(error)
+                if status in _FATAL_STATUS:
+                    logger.warning("LLM 请求不可重试错误 provider=%s %s status=%s，本次跳过",
+                                   provider, error, status)
+                    return finish(f"{error}_{status}")
+                if attempt == _MAX_ATTEMPTS:
+                    logger.warning("LLM 连续 %s 次失败，放弃本次调用 provider=%s: %s status=%s",
+                                   attempt, provider, error, status)
+                    return finish(error or "retry_exhausted")
+                wait = _RETRY_BACKOFF_BASE * attempt
+                logger.warning("LLM 请求失败 provider=%s %s status=%s（第%s/%s次），%.1fs 后重试",
+                               provider, error, status, attempt, _MAX_ATTEMPTS, wait)
+                time.sleep(wait)
+
+    def _log_identity(self):
+        return tuple(_safe_metadata(value, self._known_secrets) for value in (self.provider_name, self.model))
 
 
 # ================================================================ 双 Provider 路由
@@ -997,39 +974,11 @@ class LLMRouter:
         # 本 router 服务的主播标签（2026-10-25）：用于单主播开关 tags_off。
         # 空串 = 不属于任何主播（日报、事后批处理），不受 tags_off 限制。
         self._tag = str(tag or "")
-        # 过滤出有 api_key 的 provider
-        self._clients: Dict[str, LLMClient] = {}
-        for name, cfg in providers_cfg.items():
-            key = str((cfg or {}).get("api_key") or "").strip()
-            base_url = str((cfg or {}).get("base_url") or "").strip()
-            model = str((cfg or {}).get("model") or "").strip()
-            if not key or not base_url or not model:
-                logger.warning("provider %s 配置不完整（key/base_url/model 任一为空），跳过", name)
-                continue
-            self._clients[name] = LLMClient(
-                api_key=key, base_url=base_url, model=model,
-                timeout=timeout_seconds, provider_name=name,
-                on_metrics=on_metrics,
-                protocol=str((cfg or {}).get("protocol") or ""),
-                config_path=self._config_path,
-                _known_secrets=self._known_secrets,
-                gate_dir=self._gate_dir,
-            )
-
-        # 确定主备顺序
-        self.primary = (self._requested_provider or
-                        (active_provider if active_provider in self._clients else next(iter(self._clients), "")))
-        if blocked_metadata:
-            self.primary = ""
+        self._clients = {}
+        self._replace_clients(self._configured_providers(providers_cfg, warn=True), timeout_seconds,
+                              active_provider, blocked=blocked_metadata)
         # CLI selection does not move canonical provider budget ownership.
         self._budget_primary_provider = (active_provider if active_provider in providers_cfg else self.primary)
-        # 主备链：primary 之后按配置顺序排其余 provider（2026-10-08 扩为三级：
-        # doubao -> 方舟deepseek -> 官方deepseek，失败沿链前进，链尾回主）。
-        # self.backup 保留为首备用（兼容既有调用方）。
-        self.backup_chain = [n for n in self._clients if n != self.primary]
-        self.backup = self.backup_chain[0] if self.backup_chain else None
-        # 当前 active provider；若 primary 不可用，退化到 backup
-        self.active = self.primary if self.primary in self._clients else ""
 
         self.timeout_seconds = timeout_seconds
         self.probe_timeout_seconds = probe_timeout_seconds
@@ -1038,66 +987,75 @@ class LLMRouter:
         self.fail_count_reset_seconds = max(1, fail_count_reset_seconds)
 
         # 路由状态
-        self.consecutive_failures = 0
         self.last_call_ts = 0.0
-        self.last_probe_ts = 0.0
-        self.probe_backoff = self.probe_interval_seconds
+        self._switch(self.active, probe_ts=0.0)
 
         # 日 token 预算护栏（budget<=0 = 不设限）。分账本（2026-10-12）：
         # 主账（无 name 后缀）= primary 的 50% 额度；备用各有自己的账本
         # （backup_token_budgets 指定，如方舟 deepseek 90%），没配账本的
         # 备用（如官方按量计费）不设限。
-        self._budget: Optional[DailyTokenBudget] = \
-            DailyTokenBudget(daily_token_budget, budget_dir) \
-            if daily_token_budget and daily_token_budget > 0 else None
+        self._budget = (DailyTokenBudget(daily_token_budget, budget_dir)
+                        if daily_token_budget and daily_token_budget > 0 else None)
         self._backup_budgets: Dict[str, DailyTokenBudget] = {}
         self._backup_budget_limits = {name: int(value) for name, value in (backup_token_budgets or {}).items()
                                       if int(value) > 0}
         self._budget_dir = budget_dir
-        for prov, b in (backup_token_budgets or {}).items():
-            if prov in self._clients and int(b) > 0:
-                self._backup_budgets[prov] = DailyTokenBudget(
-                    int(b), budget_dir, name=prov)
+        self._ensure_backup_budgets()
 
         # 记账回调：包住调用方的 on_metrics —— 凡带 token 用量的记录（probe 不计）
         # 按 record 里的 provider 分进各自账本，再原样转发给真正的 metrics 落盘回调
-        outer = on_metrics
+        self._on_metrics = self._accounting_cb
 
-        def _accounting_cb(rec: Dict[str, Any]) -> None:
-            if not rec.get("probe"):
-                pt = _token_count(rec.get("prompt_tokens")) or 0
-                ct = _token_count(rec.get("completion_tokens")) or 0
-                if pt or ct:
-                    prov = rec.get("provider") or ""
-                    # 无 provider 标识的记录兜底记主账（真实 LLMClient 恒带）
-                    acct = self._budget if (prov == self._budget_primary_provider or not prov) \
-                        else self._backup_budgets.get(prov)
-                    if acct is not None:
-                        try:
-                            acct.add(pt, ct)
-                            if getattr(acct, "last_day", ""):
-                                rec["ledger_date"] = acct.last_day
-                        except BudgetLedgerError as exc:
-                            logger.error("LLM 用量记账失败，后续预算检查将阻断调用: %s", exc)
-            if outer is not None:
-                try:
-                    outer(rec)
-                except Exception as e:
-                    logger.debug("metrics 回调异常（忽略）: %s", type(e).__name__)
+        public = (_safe_metadata(name, self._known_secrets) or "(无)"
+                  for name in (self.primary, self.backup, self.active))
+        logger.info("LLMRouter 初始化 primary=%s backup=%s active=%s clients=%s", *public,
+                    [_safe_metadata(name, self._known_secrets) for name in self._clients])
 
-        self._on_metrics: MetricsCallback = _accounting_cb
+    @staticmethod
+    def _configured_providers(providers, *, warn=False):
+        for name, cfg in providers.items():
+            fields = _provider_fields(cfg)
+            if fields is not None:
+                yield name, fields
+            elif warn:
+                logger.warning("provider %s 配置不完整（key/base_url/model 任一为空），跳过", name)
 
-        logger.info(
-            "LLMRouter 初始化 primary=%s backup=%s active=%s clients=%s",
-            _safe_metadata(self.primary, self._known_secrets) or "(无)",
-            _safe_metadata(self.backup, self._known_secrets) or "(无)",
-            _safe_metadata(self.active, self._known_secrets) or "(无)",
-            [_safe_metadata(name, self._known_secrets) for name in self._clients],
-        )
+    def _replace_clients(self, providers, timeout, preferred, *, blocked=False):
+        """Install a new chain, reusing only clients with the exact credential state."""
+        old, clients = self._clients, {}
+        for name, fields in providers:
+            client = old.get(name)
+            if getattr(client, "_credential_state", None) != (*fields, timeout):
+                client = LLMClient(**dict(zip(PROVIDER_FIELDS, fields)), timeout=timeout, provider_name=name,
+                                   on_metrics=self._outer_metrics, config_path=self._config_path,
+                                   gate_dir=self._gate_dir, _known_secrets=self._known_secrets)
+            clients[name] = client
+        self._clients = clients
+        old_primary = getattr(self, "primary", None)
+        default = preferred if preferred in clients else next(iter(clients), "")
+        self.primary = "" if blocked else self._requested_provider or default
+        # 主备链：primary 之后按配置顺序排其余 provider（2026-10-08 扩为三级：
+        # doubao -> 方舟deepseek -> 官方deepseek，失败沿链前进，链尾回主）。
+        # self.backup 保留为首备用（兼容既有调用方）。
+        self.backup_chain = [name for name in clients if name != self.primary]
+        self.backup = self.backup_chain[0] if self.backup_chain else None
+        # 当前 active provider；若 primary 不可用，退化到 backup
+        old_active = getattr(self, "active", None)
+        self.active = (old_active if old_primary == self.primary and old_active in clients
+                       else self.primary if self.primary in clients else "")
+        return (previous for name, previous in old.items() if clients.get(name) is not previous)
 
-    def _reload_clients(self):
-        with self._route_lock:
-            return self._reload_clients_locked()
+    def _switch(self, name, *, probe_ts=None):
+        self.active = name
+        self.consecutive_failures = 0
+        self.probe_backoff = self.probe_interval_seconds
+        if probe_ts is not None:
+            self.last_probe_ts = probe_ts
+
+    def _ensure_backup_budgets(self):
+        for name, limit in self._backup_budget_limits.items():
+            if name in self._clients and name not in self._backup_budgets:
+                self._backup_budgets[name] = DailyTokenBudget(limit, self._budget_dir, name=name)
 
     def _reload_clients_locked(self):
         if self._closed:
@@ -1106,92 +1064,61 @@ class LLMRouter:
             return not self._requested_provider or self._requested_provider in self._clients
         cfg = _read_request_config(self._config_path, self._known_secrets,
                                    identities=(self._requested_provider,))
-        providers = ({name: _provider_fields(value) for name, value in cfg.providers.items()}
-                     if cfg is not None else {})
-        providers = {name: value for name, value in providers.items() if value is not None}
-        signature = (tuple((name, *value) for name, value in providers.items()),
-                     cfg.active_provider, cfg.timeout_seconds, cfg.probe_timeout_seconds) if cfg is not None else None
-        if signature is not None and signature == self._config_signature:
-            return bool(self._clients) and (not self._requested_provider or self._requested_provider in self._clients)
-        old, old_primary, old_active = self._clients, self.primary, self.active
-        clients = {}
-        for name, fields in providers.items():
-            previous = old.get(name)
-            state = (*fields, cfg.timeout_seconds)
-            if previous is not None and getattr(previous, "_credential_state", None) == state:
-                clients[name] = previous
-            else:
-                clients[name] = LLMClient(
-                    api_key=fields[0], base_url=fields[1], model=fields[2],
-                    protocol=fields[3], timeout=cfg.timeout_seconds,
-                    provider_name=name, on_metrics=self._outer_metrics,
-                    config_path=self._config_path, gate_dir=self._gate_dir)
-                clients[name]._known_secrets = self._known_secrets
-        self._clients = clients
-        for name, limit in self._backup_budget_limits.items():
-            if name in clients and name not in self._backup_budgets:
-                self._backup_budgets[name] = DailyTokenBudget(limit, self._budget_dir, name=name)
-        self.primary = (self._requested_provider or
-                        (cfg.active_provider if cfg is not None and cfg.active_provider in clients
-                         else next(iter(clients), "")))
-        self.backup_chain = [name for name in clients if name != self.primary]
-        self.backup = self.backup_chain[0] if self.backup_chain else None
-        self.active = (old_active if old_primary == self.primary and old_active in clients
-                       else self.primary if self.primary in clients else "")
-        if cfg is not None:
-            self.timeout_seconds = cfg.timeout_seconds
-            self.probe_timeout_seconds = cfg.probe_timeout_seconds
-        self._config_signature = signature
-        for name, previous in old.items():
-            if clients.get(name) is not previous:
-                invalidate = getattr(previous, "_invalidate_credentials", None)
-                if invalidate is not None:
-                    invalidate()
-        return bool(clients) and (not self._requested_provider or self._requested_provider in clients)
+        providers = tuple(self._configured_providers(cfg.providers)) if cfg is not None else ()
+        signature = (providers, cfg.active_provider, cfg.timeout_seconds, cfg.probe_timeout_seconds) if cfg else None
+        if signature is None or signature != self._config_signature:
+            timeout = cfg.timeout_seconds if cfg else self.timeout_seconds
+            retired = self._replace_clients(providers, timeout, cfg.active_provider if cfg else "")
+            self._ensure_backup_budgets()
+            if cfg:
+                self.timeout_seconds, self.probe_timeout_seconds = timeout, cfg.probe_timeout_seconds
+            self._config_signature = signature
+            self._retire(retired)  # SDK cleanup can re-enter the router; publish the complete state first.
+        return bool(self._clients) and (not self._requested_provider or self._requested_provider in self._clients)
 
     def close(self):
         """Retire SDKs after their issued calls finish, without waiting for send locks."""
         with self._route_lock:
             self._closed = True
             clients = list(self._clients.values())
+        self._retire(clients)
+
+    @staticmethod
+    def _retire(clients):
         for client in clients:
             invalidate = getattr(client, "_invalidate_credentials", None)
             if invalidate is not None:
                 invalidate()
 
-    def _request_metrics(self):
-        """Keep an issued request's usage on its send-time ledger identities."""
-        with self._route_lock:
-            primary, budget = self._budget_primary_provider, self._budget
-            backups, outer = dict(self._backup_budgets), self._outer_metrics
+    def _accounting_cb(self, rec):
+        # 无 provider 标识的兼容记录兜底记主账；发送时已选定的账本不依赖脱敏后的字段。
+        account = self._provider_budget(rec.get("provider") or self._budget_primary_provider)
+        self._record_usage(rec, account, self._outer_metrics, detailed=True)
 
-        def record(rec):
-            if not rec.get("probe"):
-                prompt = _token_count(rec.get("prompt_tokens")) or 0
-                completion = _token_count(rec.get("completion_tokens")) or 0
-                if prompt or completion:
-                    provider = rec.get("provider") or ""
-                    account = budget if provider == primary or not provider else backups.get(provider)
-                    if account is not None:
-                        try:
-                            account.add(prompt, completion)
-                            if getattr(account, "last_day", ""):
-                                rec["ledger_date"] = account.last_day
-                        except BudgetLedgerError:
-                            logger.error("LLM 用量记账失败，后续预算检查将阻断调用")
-            if outer is not None:
+    @staticmethod
+    def _record_usage(rec, account, outer, *, detailed=False):
+        if not rec.get("probe") and account is not None:
+            # Nullable/partial sums contribute only their explicitly known part.
+            counts = [_token_count(rec.get(key)) or 0 for key in TOKEN_FIELDS]
+            if any(counts):
                 try:
-                    outer(rec)
-                except Exception:
-                    logger.debug("metrics 回调异常（忽略）")
-        return record
+                    account.add(*counts)
+                    if getattr(account, "last_day", ""):
+                        rec["ledger_date"] = account.last_day
+                except BudgetLedgerError as exc:
+                    logger.error("LLM 用量记账失败，后续预算检查将阻断调用%s", f": {exc}" if detailed else "")
+        if outer is not None:
+            try:
+                outer(rec)
+            except Exception as exc:
+                logger.debug("metrics 回调异常（忽略）%s", f": {type(exc).__name__}" if detailed else "")
 
     @property
     def active_client(self) -> Optional[LLMClient]:
         with self._route_lock:
-            if not self._reload_clients() or not self.active:
-                return None
-            return self._clients.get(self.active)
+            if self._reload_clients_locked() and self.active:
+                return self._clients.get(self.active)
+            return None
 
     @property
     def active_model(self) -> str:
@@ -1205,16 +1132,12 @@ class LLMRouter:
 
     def _other_provider(self) -> Optional[str]:
         """失败切换的下一站：链上前进一级，链尾回 primary（二级行为与旧版一致）。"""
-        if self._requested_provider:
+        if self._requested_provider or not self.backup_chain:
             return None
-        if self.active == self.primary:
-            return self.backup_chain[0] if self.backup_chain else None
-        if self.active in self.backup_chain:
-            idx = self.backup_chain.index(self.active)
-            if idx + 1 < len(self.backup_chain):
-                return self.backup_chain[idx + 1]
-            return self.primary          # 链尾：回头重试主
-        return None
+        chain = [self.primary, *self.backup_chain]
+        if self.active not in chain:
+            return None
+        return chain[(chain.index(self.active) + 1) % len(chain)]  # 链尾：回头重试主
 
     def _provider_budget(self, name):
         return self._budget if name == self._budget_primary_provider else self._backup_budgets.get(name)
@@ -1225,22 +1148,7 @@ class LLMRouter:
 
         def record(rec):
             rec["purpose"] = purpose
-            if not rec.get("probe") and account is not None:
-                # Nullable/partial sums contribute only their explicitly known part.
-                prompt = _token_count(rec.get("prompt_tokens")) or 0
-                completion = _token_count(rec.get("completion_tokens")) or 0
-                if prompt or completion:
-                    try:
-                        account.add(prompt, completion)
-                        if getattr(account, "last_day", ""):
-                            rec["ledger_date"] = account.last_day
-                    except BudgetLedgerError:
-                        logger.error("LLM 用量记账失败，后续预算检查将阻断调用")
-            if outer is not None:
-                try:
-                    outer(rec)
-                except Exception:
-                    logger.debug("metrics 回调异常（忽略）")
+            self._record_usage(rec, account, outer)
         return record
 
     @property
@@ -1250,32 +1158,30 @@ class LLMRouter:
 
     def _block(self, reason):
         self._dispatch_local.block_reason = reason
+        return None
 
-    def _lifecycle_allows(self):
-        if self._closed or self._stop_event is not None and self._stop_event.is_set():
-            return False
-        try:
-            return self._request_guard is None or bool(self._request_guard())
-        except Exception:
-            return False
+    def _admission(self, purpose, expected_epoch=None, *, refresh=False, lifecycle=False):
+        """Read the gate afresh at every admission, including final SDK guards."""
+        control = application_control(self._config_path, self._gate_dir, self._tag, self._automatic, purpose)
+        reason = control_block_reason(control, control["epoch"] if expected_epoch is None else expected_epoch)
+        if reason:
+            self._block(reason)
+            if refresh and reason == "control_unavailable":
+                with self._route_lock:
+                    self._reload_clients_locked()
+            return None
+        if lifecycle and (self._closed or not request_permitted(self._stop_event, self._request_guard)):
+            return self._block("task_blocked")
+        return control
 
-    def _selection(self, purpose="", provider=None, expected=None):
+    def _selection(self, purpose="", provider=None, expected=None, *, borrowed=False, recheck=None):
         """Bind provider, client and ledger while holding only the route lock."""
         with self._route_lock:
-            control = application_control(self._config_path, self._gate_dir,
-                                          self._tag, self._automatic, purpose)
-            if (not control["allowed"] or not self._lifecycle_allows()
-                    or self._control_epoch is not None
-                    and control["epoch"] != self._control_epoch):
-                self._block(control["reason"] if not control["allowed"] else
-                            "control_changed" if self._control_epoch is not None
-                            and control["epoch"] != self._control_epoch else "task_blocked")
-                if control["reason"] == "control_unavailable":
-                    self._reload_clients()
+            control = self._admission(purpose, self._control_epoch, refresh=True, lifecycle=True)
+            if control is None:
                 return None
-            if not self._reload_clients():
-                self._block("client_unavailable")
-                return None
+            if not self._reload_clients_locked():
+                return self._block("client_unavailable")
             gate = runtime_gate(self._gate_dir, fresh=True) if self._gate_dir else {}
             forced = self._requested_provider or gate.get("active_provider")
             if forced in self._clients and forced != self.active:
@@ -1283,27 +1189,32 @@ class LLMRouter:
                 self.consecutive_failures = 0
             base = self.active
             token = (self._config_signature, self.primary, base, tuple(control["epoch"]))
-            if expected is not None and (token != expected["token"] or base != expected["base"]):
+            if expected is not None and token != expected["token"]:
                 raise _DispatchCancelled("route_changed")
             name = provider or base
             if name not in self._clients or self._requested_provider and name != self._requested_provider:
-                self._block("client_unavailable")
+                return self._block("client_unavailable")
+            if recheck is not None:
+                # Re-read all controls as for a new selection, but leave the original
+                # client and accounting callback bound through retries and loans.
+                selected = recheck["name"]
+                if (token == recheck["token"] and self._clients.get(selected) is recheck["client"]
+                        and self._provider_budget(selected) is recheck["account"]
+                        and self._budget is recheck["main_account"]):
+                    return recheck
                 return None
             account = self._provider_budget(name)
-            return {"name": name, "base": base, "client": self._clients[name],
-                    "account": account, "main_account": self._budget,
-                    "token": token, "purpose": purpose, "metrics": self._selection_metrics(account, purpose),
-                    "control_epoch": control["epoch"],
-                    "borrowed": False}
+            return MappingProxyType(dict(name=name, base=base, client=self._clients[name], account=account,
+                                         main_account=self._budget, token=token, purpose=purpose,
+                                         metrics=self._selection_metrics(account, purpose),
+                                         control_epoch=control["epoch"], borrowed=borrowed))
 
     def _selection_current(self, plan):
-        with self._route_lock:
-            current = self._selection(plan["purpose"])
-            return bool(current is not None and current["token"] == plan["token"]
-                        and current["base"] == plan["base"]
-                        and self._clients.get(plan["name"]) is plan["client"]
-                        and self._provider_budget(plan["name"]) is plan["account"]
-                        and self._budget is plan["main_account"])
+        return bool(self._selection(plan["purpose"], recheck=plan))
+
+    def _require_current(self, plan, issued=False):
+        if not self._selection_current(plan):
+            raise _DispatchCancelled("route_changed", issued)
 
     def _selection_budget_ok(self, plan):
         # Never hold a route lock across ledger I/O: callbacks may reload routes.
@@ -1313,38 +1224,30 @@ class LLMRouter:
                 raise _DispatchCancelled("route_changed")
         account = plan["account"]
         allowed = account.check() if account is not None else True
-        if not self._selection_current(plan):
-            raise _DispatchCancelled("route_changed")
+        self._require_current(plan)
         return allowed
 
     def _selected_call(self, plan, system=None, user=None, temperature=0.7,
                        timeout_override=None, probe=False, dispatch_state=None):
-        approvals = [0]
+        approved = False
 
         def check_control():
-            current = application_control(self._config_path, self._gate_dir,
-                                          self._tag, self._automatic, plan["purpose"])
-            if (not current["allowed"] or current["epoch"] != plan["control_epoch"]
-                    or not self._lifecycle_allows()):
-                reason = (current["reason"] if not current["allowed"] else
-                          "control_changed" if current["epoch"] != plan["control_epoch"]
-                          else "task_blocked")
-                self._block(reason)
-                raise _DispatchCancelled(reason, bool(approvals[0]))
+            if self._admission(plan["purpose"], plan["control_epoch"], lifecycle=True) is None:
+                raise _DispatchCancelled(self.last_block_reason, approved)
 
         def before_send():
+            nonlocal approved
             check_control()
-            if not self._selection_current(plan):
-                raise _DispatchCancelled("route_changed", bool(approvals[0]))
+            self._require_current(plan, approved)
             if not probe and not self._selection_budget_ok(plan):
-                raise _DispatchCancelled("budget_exhausted", bool(approvals[0]))
-            if not self._selection_current(plan):
-                raise _DispatchCancelled("route_changed", bool(approvals[0]))
-            approvals[0] += 1
-        before_send._control_check = check_control
+                raise _DispatchCancelled("budget_exhausted", approved)
+            self._require_current(plan, approved)
+            approved = True
 
+        guard = _SendPlan(before_send, check_control)
         client = plan["client"]
-        extra = {"_before_send": before_send} if getattr(client, "_supports_dispatch_guard", False) else {}
+        guarded = getattr(client, "_supports_dispatch_guard", False)
+
         def mark_sent():
             if self._on_dispatch is not None:
                 try:
@@ -1357,25 +1260,24 @@ class LLMRouter:
                     raise _DispatchCancelled("task_blocked")
                 # The durable write may outlive a pause, key change or lease loss.
                 # A conservative pending marker is harmless; sending afterwards is not.
-                if extra:
-                    client._before_http_send(before_send, bool(dispatch_state and dispatch_state["issued"]))
+                if guarded:
+                    client._before_http_send(guard, bool(dispatch_state and dispatch_state["issued"]))
                 check_control()
-                if not self._selection_current(plan):
-                    raise _DispatchCancelled("route_changed")
+                self._require_current(plan)
             if dispatch_state is not None:
                 dispatch_state["issued"] = True
-        if extra and (not probe or self._on_dispatch is not None):
-            extra["_on_send"] = mark_sent
-        if not extra:
-            before_send()  # Compatibility for offline stubs, not real SDK sends.
-            if not probe or self._on_dispatch is not None:
-                mark_sent()
+        # Older offline clients lack SDK hooks. Apply the same checks eagerly in send order.
+        hooks = {"_before_send": guard}
+        if not probe or self._on_dispatch is not None:
+            hooks["_on_send"] = mark_sent
+        if not guarded:
+            for hook in hooks.values():
+                hook()
+            hooks.clear()
+        options = {"on_metrics": plan["metrics"], **hooks}
         if probe:
-            return client.probe(probe_timeout=self.probe_timeout_seconds,
-                                on_metrics=plan["metrics"], **extra)
-        return client.chat(system, user, temperature=temperature,
-                           timeout_override=timeout_override,
-                           on_metrics=plan["metrics"], **extra)
+            return client.probe(probe_timeout=self.probe_timeout_seconds, **options)
+        return client.chat(system, user, temperature=temperature, timeout_override=timeout_override, **options)
 
     @staticmethod
     def _selection_metric(plan, error):
@@ -1391,12 +1293,8 @@ class LLMRouter:
         """Route a call; unknown budget usage blocks it without provider fallback."""
         self._block("")
         # One logical call owns this state across all borrowed candidates/reroutes.
-        control = application_control(self._config_path, self._gate_dir,
-                                      self._tag, self._automatic, purpose)
-        if not control["allowed"]:
-            self._block(control["reason"])
-            if control["reason"] == "control_unavailable":
-                self._reload_clients()
+        control = self._admission(purpose, refresh=True)
+        if control is None:
             return None
         dispatch_state = {"issued": False, "control_epoch": control["epoch"]}
         try:
@@ -1409,110 +1307,78 @@ class LLMRouter:
                     if (error.reason == "route_changed" and not error.issued
                             and not dispatch_state["issued"]):
                         continue
-                    self._block({"budget_exhausted": "daily_budget_exhausted"}.get(
-                        error.reason, error.reason))
-                    return None
-            self._block("route_changed")
-            return None  # Continuous configuration churn is not permission to send.
+                    return self._block("daily_budget_exhausted" if error.reason == "budget_exhausted" else error.reason)
+            return self._block("route_changed")  # Continuous churn is not permission to send.
         except BudgetLedgerError as exc:
             self._block("budget_ledger_error")
             logger.error("预算账本异常，本次 LLM 调用已阻断: %s", exc)
             client = self.active_client
             if client is not None:
-                try:
-                    client._emit_metrics(latency_ms=0, success=False,
-                                         error_type="budget_ledger_error",
-                                         on_metrics=self._on_metrics)
-                except Exception:
-                    pass
+                self._selection_metric({"client": client, "metrics": self._on_metrics}, "budget_ledger_error")
             return None
 
     def _chat(self, system: str, user: str, temperature: float = 0.7,
               timeout_override: Optional[int] = None,
               purpose: str = "", _dispatch_state=None) -> Optional[str]:
         """Use one provider/client/ledger selection; reselect if budget I/O changed it."""
-        control = application_control(self._config_path, self._gate_dir,
-                                      self._tag, self._automatic, purpose)
-        if (not control["allowed"] or _dispatch_state is not None
-                and control["epoch"] != _dispatch_state["control_epoch"]):
-            self._block(control["reason"] if not control["allowed"] else "control_changed")
+        epoch = _dispatch_state["control_epoch"] if _dispatch_state is not None else None
+        if self._admission(purpose, epoch) is None:
             return None
         plan = self._selection(purpose)
         if plan is None:
             return None
-        if (_dispatch_state is not None
-                and plan["control_epoch"] != _dispatch_state["control_epoch"]):
-            self._block("control_changed")
-            return None
-        provider = plan["name"]
+        if _dispatch_state is not None and plan["control_epoch"] != epoch:
+            return self._block("control_changed")
+
+        def send(selected):
+            return self._selected_call(selected, system, user, temperature, timeout_override,
+                                       dispatch_state=_dispatch_state)
+
+        def exhausted():
+            self._selection_metric(plan, "daily_budget_exhausted")
+            return self._block("daily_budget_exhausted")
+
         allowed = self._selection_budget_ok(plan)
-        if not allowed and provider == self._budget_primary_provider:
-            # An explicit CLI choice is a single-provider request, never a loan.
-            if not self._requested_provider:
-                for name in list(self.backup_chain):
-                    borrow = self._selection(purpose, provider=name, expected=plan)
-                    if borrow is None:
-                        continue
-                    borrow["borrowed"] = True
-                    if not self._selection_budget_ok(borrow):
-                        continue
-                    result = self._selected_call(borrow, system, user, temperature,
-                                                  timeout_override, dispatch_state=_dispatch_state)
+        if not allowed and plan["name"] == self._budget_primary_provider:
+            # Loans never advance failover counters. A CLI selection never borrows.
+            for name in (() if self._requested_provider else tuple(self.backup_chain)):
+                borrow = self._selection(purpose, provider=name, expected=plan, borrowed=True)
+                if borrow is not None and self._selection_budget_ok(borrow):
+                    result = send(borrow)
                     if result is not None:
                         return result
-            self._selection_metric(plan, "daily_budget_exhausted")
-            self._block("daily_budget_exhausted")
-            return None
+            return exhausted()
 
+        # Ordinary calls, including exhausted backup accounts, own the failover counter.
         with self._route_lock:
-            if not self._selection_current(plan):
-                raise _DispatchCancelled("route_changed")
+            self._require_current(plan)
             now = time.time()
             if self.last_call_ts and now - self.last_call_ts > self.fail_count_reset_seconds:
                 self.consecutive_failures = 0
             self.last_call_ts = now
-        if allowed:
-            result = self._selected_call(plan, system, user, temperature, timeout_override,
-                                         dispatch_state=_dispatch_state)
-        else:
-            self._selection_metric(plan, "daily_budget_exhausted")
-            self._block("daily_budget_exhausted")
-            result = None
-
+        result = send(plan) if allowed else exhausted()
         # A completed HTTP may return its result, but must not mutate a newer route.
         with self._route_lock:
             if not self._selection_current(plan):
                 return result
-            if result is not None:
-                self.consecutive_failures = 0
-                return result
-            self.consecutive_failures += 1
+            self.consecutive_failures = self.consecutive_failures + 1 if result is None else 0
             if self.consecutive_failures >= self.failover_threshold:
                 other = self._other_provider()
                 if other:
-                    self.active = other
-                    self.last_probe_ts = time.time()
-                    self.probe_backoff = self.probe_interval_seconds
-                self.consecutive_failures = 0
-        return None
+                    self._switch(other, probe_ts=time.time())
+                else:
+                    self.consecutive_failures = 0
+        return result
 
     def probe_and_maybe_switch(self) -> None:
         """处于备 Provider 时按退避间隔探测主，成功切回，失败翻倍。"""
-        control = application_control(self._config_path, self._gate_dir,
-                                      self._tag, self._automatic)
-        if not control["allowed"]:
-            if control["reason"] == "control_unavailable":
-                self._reload_clients()
+        control = self._admission("", refresh=True)
+        if control is None:
             return
         base = self._selection()
-        if base is None or self._requested_provider:
+        if (base is None or self._requested_provider or base["control_epoch"] != control["epoch"]
+                or not self.primary or self.active == self.primary or self.primary not in self._clients):
             return
-        if base["control_epoch"] != control["epoch"]:
-            return
-        if not self.primary or self.active == self.primary:
-            return  # 在主上或无 primary，无需探测
-        if self.primary not in self._clients:
-            return  # primary 客户端不存在
         now = time.time()
         if now - self.last_probe_ts < self.probe_backoff:
             return
@@ -1530,27 +1396,23 @@ class LLMRouter:
             return
         # 主 API 通但当日预算护栏超限时不切回（切回会被 chat 借道逻辑拦），
         # 退避不翻倍：护栏次日重置后最多一个正常间隔即回主。
-        try:
-            probe_account = plan["account"]
-            budget_ok = probe_account.check() if ok and probe_account is not None else True
-        except BudgetLedgerError as exc:
-            logger.error("预算账本异常，不切回主 provider: %s", exc)
-            return
-        if not budget_ok:
-            logger.warning(
-                "探测主 provider=%s 成功，但日 token 预算仍超限，暂不切回"
-                "（护栏次日重置后自动回主）", self.primary,
-            )
-            return
+        if ok and plan["account"] is not None:
+            try:
+                budget_ok = plan["account"].check()
+            except BudgetLedgerError as exc:
+                logger.error("预算账本异常，不切回主 provider: %s", exc)
+                return
+            if not budget_ok:
+                logger.warning("探测主 provider=%s 成功，但日 token 预算仍超限，暂不切回"
+                               "（护栏次日重置后自动回主）", self.primary)
+                return
         with self._route_lock:
             if not self._selection_current(plan):
                 return
             name = _safe_metadata(plan["name"], self._known_secrets)
             if ok:
                 logger.warning("探测主 provider=%s 成功，切回主", name)
-                self.active = plan["name"]
-                self.consecutive_failures = 0
-                self.probe_backoff = self.probe_interval_seconds
+                self._switch(plan["name"])
             else:
                 self.probe_backoff = min(self.probe_backoff * 2, _PROBE_BACKOFF_CAP)
                 logger.warning("探测主 provider=%s 失败，下次探测间隔 %ss",

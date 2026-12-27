@@ -25,22 +25,23 @@
         [--data <dir>] [--date YYYY-MM-DD]   # 不传 --date = 跟随今天（跨天自动切）
 """
 import argparse
+from contextlib import suppress
 import glob
 import json
 import logging
-import math
 import mimetypes
 import os
+from pathlib import Path
+from operator import methodcaller
 import re
 import socket
-import subprocess
 import sys
 import threading
 import time
-from functools import wraps
-from collections import deque
+from functools import lru_cache, partialmethod, wraps
+from collections import Counter, deque, namedtuple
 from datetime import datetime
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -52,8 +53,11 @@ import board_auth as auth                       # noqa: E402
 import board_broadcast as broadcast             # noqa: E402
 import board_llm                                # noqa: E402
 import board_review as review                   # noqa: E402
+import dashboard                               # noqa: E402
 import llm_pricing                              # noqa: E402
 from backfill_tasks import TaskStore, TaskError  # noqa: E402
+from record_io import observed_by  # noqa: E402
+from report_utils import read_json  # noqa: E402
 from watch_anchor_live import classify_env_failure, is_confirmed_offline  # noqa: E402
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -74,13 +78,21 @@ MAX_FILE_BYTES = 30 * 1024 * 1024   # 新接入文件过大时只读尾部
 FEED_BURST = 500            # 单帧最多携带的新增弹幕（防突发刷屏把 payload 撑爆）
 
 _LIKE_RE = re.compile(r"点(?:了)?(\d+)个赞")
-_GIFT_RE = re.compile(r"送出\s*(.+?)\s*x(\d+)")
-_RE_DATED = re.compile(r"^(danmu_douyin|stats_douyin|portrait)_(.+)_((\d{4}-\d{2}-\d{2}))\.jsonl$")
+_RE_DATED = review.DATED_FILE
 _RE_WATCH = re.compile(r"^watch_(.+)\.jsonl$")
-_RE_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_RE_DATE = dashboard.DATE_RE
 
 PUBLIC_PATHS = {"/api/login", "/api/health"}
 STATIC_PREFIXES = ("/assets/",)
+_FeedItem = namedtuple("_FeedItem", "tag seq ts uname text gift")
+
+
+def api_path(path):
+    return path.startswith("/api/") or path in ("/snapshot", "/sse")
+
+
+def static_path(path):
+    return path.startswith(STATIC_PREFIXES) or path == "/favicon.ico"
 
 
 def _minute(ts):
@@ -96,7 +108,7 @@ class TagState:
         # permin 的 key 用「epoch 分钟」而不是 "HH:MM" 字符串：
         # 字符串跨零点比较 ("23:59" >= "00:05" 为 False) 会把昨天的分钟
         # 当成未来的，导致 rate_per_min 归零。输出时再格式化。
-        self.permin = {}                    # epoch_minute -> int 弹幕条数
+        self.permin = Counter()             # epoch_minute -> int 弹幕条数
         self.recent_danmaku = deque(maxlen=RECENT_FEED)
         self.online = None                  # 最新在线人数
         self.total_pv = None                # 最新累计观看
@@ -113,26 +125,21 @@ class TagState:
         t = ev.get("type")
         ts = ev.get("ts") or int(time.time())
         text = ev.get("text") or ""
-        if self.room_id is None or ev.get("room_id"):
-            self.room_id = ev.get("room_id") or self.room_id
-        self.last_ts = max(self.last_ts, ts)
-        self.last_activity_ts = max(self.last_activity_ts, ts)
-        if t == "danmaku":
-            self.totals["danmaku"] += 1
-            k = int(ts) // 60
-            self.permin[k] = self.permin.get(k, 0) + 1
-            self.recent_danmaku.append({"seq": seq, "ts": ts, "type": "danmaku",
-                                        "uname": ev.get("uname") or "匿名", "text": text})
-        elif t == "enter":
-            self.totals["enter"] += 1
-        elif t == "like":
+        self.room_id = ev.get("room_id") or self.room_id
+        self._activity(ts)
+        if t == "like":
             m = _LIKE_RE.search(text)
             self.totals["like"] += int(m.group(1)) if m else 1
-        elif t == "gift":
-            self.totals["gift"] += 1
-            self.recent_danmaku.append({"seq": seq, "ts": ts, "type": "gift",
-                                        "uname": ev.get("uname") or "匿名",
-                                        "text": text, "gift": True})
+        elif t == "enter":
+            self.totals["enter"] += 1
+        elif t in ("danmaku", "gift"):
+            self.totals[t] += 1
+            item = {"seq": seq, "ts": ts, "type": t, "uname": ev.get("uname") or "匿名", "text": text}
+            if t == "gift":
+                item["gift"] = True
+            else:
+                self.permin[int(ts) // 60] += 1
+            self.recent_danmaku.append(item)
 
     # ---- stats ----
     def add_stats(self, ev):
@@ -146,6 +153,9 @@ class TagState:
                 self.online_series.popleft()
         if ev.get("type") == "room_user_seq" and ev.get("total_pv") is not None:
             self.total_pv = ev["total_pv"]
+        self._activity(ts)
+
+    def _activity(self, ts):
         self.last_ts = max(self.last_ts, ts)
         self.last_activity_ts = max(self.last_activity_ts, ts)
 
@@ -169,15 +179,14 @@ class TagState:
         if not self.permin:
             return 0
         cutoff = int(now_ts - RATE_WINDOW_MIN * 60) // 60
-        recent = [v for k, v in self.permin.items() if k >= cutoff]
-        return int(sum(recent) / RATE_WINDOW_MIN)
+        return int(sum(v for k, v in self.permin.items() if k >= cutoff) / RATE_WINDOW_MIN)
 
     def _probe_state(self, now_ts):
         w = self.watch_last
         if w is None:
             return "missing"
         ts = w.get("ts")
-        if type(ts) not in (int, float) or not math.isfinite(ts) or ts <= 0 or ts > now_ts:
+        if not observed_by(ts, now_ts):
             return "error"
         if now_ts - ts > 300:
             return "stale"
@@ -185,9 +194,7 @@ class TagState:
             return "error"
         if w.get("is_live") is True and w.get("web_rid"):
             return "live"
-        if is_confirmed_offline(w):
-            return "offline"
-        return "error"
+        return "offline" if is_confirmed_offline(w) else "error"
 
     def live_status(self, now_ts, probe_state=None):
         """保留二元组兼容旧消费者，未知状态由理由及 snapshot.probe_state 区分。"""
@@ -203,26 +210,18 @@ class TagState:
         if not self.cold or not self.cold.get("ts"):
             return {"state": "normal", "ts": None, "lines": []}
         dt = now_ts - self.cold["ts"]
-        if 0 <= dt <= COLD_ACTIVE_WINDOW:
-            return {"state": "cold", "ts": self.cold["ts"], "lines": self.cold["lines"]}
-        return {"state": "normal", "ts": self.cold["ts"], "lines": self.cold["lines"]}
+        return {"state": "cold" if 0 <= dt <= COLD_ACTIVE_WINDOW else "normal",
+                "ts": self.cold["ts"], "lines": self.cold["lines"]}
 
     def snapshot(self, now_ts):
         permin = sorted(self.permin)[-60:]
-        questions = []
-        suggestions = []
-        p = self.portrait
-        if p:
-            questions = sorted(p.get("question_topics") or [],
-                               key=lambda q: -(q.get("count") or 0))[:5]
-            suggestions = p.get("suggestions") or []
+        p = self.portrait or {}
+        questions = sorted(p.get("question_topics") or [], key=lambda q: -(q.get("count") or 0))[:5]
         # 数据停滞（2026-10-21 语义修正）：watch 探测新鲜且明确 is_live=False
         # 时，数据流停 = 主播正常下播，**不是**采集问题（此前误报黄字警告）。
         # 只有「watch 说在播但没数据」或「watch 与数据一起陈旧」才算采集异常。
         probe_state = self._probe_state(now_ts)
-        _stale = (bool(self.last_ts)
-                  and (now_ts - self.last_ts) > LIVE_SILENCE_WINDOW
-                  and probe_state != "offline")
+        age = now_ts - self.last_ts if self.last_ts else None
         return {
             "tag": self.tag,
             "room_id": self.room_id,
@@ -230,8 +229,8 @@ class TagState:
             "probe_state": probe_state,
             "probe_hint": {"error": "最近一次开播探测失败", "stale": "开播探测已过期",
                            "missing": "尚未收到开播探测"}.get(probe_state),
-            "stale": _stale,
-            "data_age": (now_ts - self.last_ts) if self.last_ts else None,
+            "stale": age is not None and age > LIVE_SILENCE_WINDOW and probe_state != "offline",
+            "data_age": age,
             "online": self.online,
             "total_pv": self.total_pv,
             "online_series": list(self.online_series),
@@ -240,11 +239,11 @@ class TagState:
                        for k in permin],
             "totals": dict(self.totals),
             "cold": self.cold_state(now_ts),
-            "portrait_ts": (p or {}).get("portrait_ts"),
+            "portrait_ts": p.get("portrait_ts"),
             "questions": questions,
-            "suggestions": suggestions,
-            "consumption_intent": (p or {}).get("consumption_intent"),
-            "activity_layers": (p or {}).get("activity_layers"),
+            "suggestions": p.get("suggestions") or [],
+            "consumption_intent": p.get("consumption_intent"),
+            "activity_layers": p.get("activity_layers"),
             "recent_danmaku": list(self.recent_danmaku),
             "last_ts": self.last_ts,
         }
@@ -266,8 +265,7 @@ class Store:
         self.tags = {}              # tag -> TagState
         self.room2tag = {}          # room_id -> tag（coldline 多主播共文件归位用）
         self.pending_cold = {}      # room_id -> 最新 cold_start 事件（等 tag 映射就绪再归位）
-        self.tailers = {}           # path -> 已读字节 offset
-        self.bufs = {}              # path -> 残行缓冲
+        self.tailers = {}           # path -> (已读字节 offset, 残行)，跨日/截断时一起重置
         self.errors = deque(maxlen=20)
         self._seq = 0               # 弹幕全局序号（前端按 seq 去重）
         self._new_danmu = deque(maxlen=FEED_BURST)   # 待推送增量
@@ -284,12 +282,8 @@ class Store:
         if self._last_day not in (None, day):
             # 跨天：老日期的 tailer 不再增长，清掉省内存（tag 状态保留，
             # 因为主播可能跨零点连着播，清空会丢当前场次数据）。
-            stale = [p for p in self.tailers
-                     if re.search(r"_\d{4}-\d{2}-\d{2}\.jsonl$", p)
-                     and not p.endswith("_%s.jsonl" % day)]
-            for p in stale:
-                self.tailers.pop(p, None)
-                self.bufs.pop(p, None)
+            self.tailers = {p: cursor for p, cursor in self.tailers.items()
+                            if p.endswith(f"_{day}.jsonl") or not review.DATE_SUFFIX.search(p)}
         self._last_day = day
         dated = glob.glob(os.path.join(d, f"*_{day}.jsonl"))
         watch = glob.glob(os.path.join(d, "watch_*.jsonl"))
@@ -297,62 +291,55 @@ class Store:
         return {p for p in dated + watch if _classify(os.path.basename(p))[0]}
 
     # ---- 行分发 ----
+    def _tag_state(self, tag):
+        return self.tags.get(tag) or self.tags.setdefault(tag, TagState(tag))
+
     def _feed(self, path, raw):
+        filename = os.path.basename(path)
         try:
             ev = json.loads(raw.decode("utf-8", errors="replace"))
         except Exception as e:
-            self.errors.append(f"{os.path.basename(path)}: 解析失败 {e}")
+            self.errors.append(f"{filename}: 解析失败 {e}")
             return
         if not isinstance(ev, dict):    # 合法 JSON 但非对象（如裸字符串）→ 按坏行处理
-            self.errors.append(f"{os.path.basename(path)}: 非 dict 行，跳过")
+            self.errors.append(f"{filename}: 非 dict 行，跳过")
             return
-        kind, tag = _classify(os.path.basename(path))
-        if kind == "watch":
-            with self.lock:
-                self.tags.setdefault(tag, TagState(tag)).set_watch(ev)
-            return
-        if kind not in ("danmu", "stats", "portrait", "coldline"):
-            return
+        kind, tag = _classify(filename)
         rid = ev.get("room_id")
-        if kind == "coldline":
-            explicit_tag = str(ev.get("room_tag") or "").strip()
-            if explicit_tag:
+        # Register the room, update its snapshot and enqueue any delta atomically.
+        with self.lock:
+            if kind == "watch":
+                return self._tag_state(tag).set_watch(ev)
+            if kind == "coldline":
                 # coldline 的 web_rid 可能与 stats 平台 room_id 不同。
                 # 写入者已有明确 tag 时直接归属，不必等待画像/弹幕映射。
-                with self.lock:
-                    self.tags.setdefault(explicit_tag, TagState(explicit_tag)).set_cold(ev)
+                tag = str(ev.get("room_tag") or "").strip()
+                if not tag:
+                    # 旧记录没有 tag：先等 room→tag 映射，poll 末尾统一归位。
                     if rid:
-                        self.room2tag.setdefault(rid, explicit_tag)
-                        self.pending_cold.pop(rid, None)
+                        self.pending_cold[rid] = ev
+                    # ★ 2026-10-28：没有 room_id 的冷场行直接丢。离线 A/B 产物
+                    # （coldline_compare_*.jsonl）就是这种行，收下会变成 room_None 占位 tab。
+                    return
+                self._tag_state(tag).set_cold(ev)
+                if rid:
+                    self.room2tag.setdefault(rid, tag)
+                    self.pending_cold.pop(rid, None)
                 return
-            # 旧记录没有 tag：先等 room→tag 映射，poll 末尾统一归位。
-            if not rid:
-                # ★ 2026-10-28：没有 room_id 的冷场行直接丢。离线 A/B 产物
-                # （coldline_compare_*.jsonl）就是这种行，收下会变成 room_None 占位 tab。
+            if tag is None:
                 return
-            with self.lock:
-                self.pending_cold[rid] = ev
-            return
-        if rid and tag:
-            with self.lock:
+            if rid:
                 self.room2tag.setdefault(rid, tag)
-        st = self.tags.setdefault(tag, TagState(tag))
-        if kind == "danmu":
-            with self.lock:
-                self._seq += 1
-                seq = self._seq
-            st.add_danmu(ev, seq)
+            state = self._tag_state(tag)
+            if kind != "danmu":
+                return state.add_stats(ev) if kind == "stats" else state.set_portrait(ev)
+            self._seq += 1
+            state.add_danmu(ev, self._seq)
             if ev.get("type") in ("danmaku", "gift"):
-                with self.lock:
-                    self._new_danmu.append({
-                        "tag": tag, "seq": seq, "ts": ev.get("ts") or int(time.time()),
-                        "uname": ev.get("uname") or "匿名", "text": ev.get("text") or "",
-                        "gift": ev.get("type") == "gift",
-                    })
-        elif kind == "stats":
-            st.add_stats(ev)
-        elif kind == "portrait":
-            st.set_portrait(ev)
+                item = state.recent_danmaku[-1]
+                # 排队时只保留快照中的公开值。按最新名册过滤后才组装对外的字典。
+                self._new_danmu.append(_FeedItem(tag, item["seq"], ev.get("ts") or int(time.time()),
+                                                 item["uname"], item["text"], item.get("gift", False)))
 
     # ---- tail ----
     def poll(self):
@@ -367,43 +354,35 @@ class Store:
             except OSError as e:
                 self.errors.append(f"{os.path.basename(path)}: {e}")
                 continue
-            if path not in self.tailers:
-                offset = 0
-                if size > MAX_FILE_BYTES:        # 只关心当前场次，过大只看尾部
-                    with open(path, "rb") as f:
-                        f.seek(size - MAX_FILE_BYTES)
-                        f.readline()
-                        offset = f.tell()
-                self.tailers[path] = offset
-                self.bufs[path] = b""
-            offset = self.tailers[path]
-            if size < offset:                    # 文件被截断/轮换 → 跳到当前文件尾，避免重复计数
-                offset = size
-                self.bufs[path] = b""
-                self.tailers[path] = size        # ★ 必须写回，否则下轮 offset 仍是旧值会吞新行
-            if size > offset:
-                try:
-                    with open(path, "rb") as f:
-                        f.seek(offset)
-                        chunk = f.read(size - offset)
-                except OSError as e:
-                    self.errors.append(f"{os.path.basename(path)}: {e}")
-                    continue
-                self.tailers[path] = size
-                lines = (self.bufs[path] + chunk).split(b"\n")
-                self.bufs[path] = lines.pop()    # 残行留到下轮
-                for raw in lines:
-                    if raw.strip():
-                        self._feed(path, raw)
+            offset, partial = self.tailers.get(path, (0, b""))
+            if path not in self.tailers and size > MAX_FILE_BYTES:  # 只关心当前场次，过大只看尾部
+                with open(path, "rb") as f:
+                    f.seek(size - MAX_FILE_BYTES)
+                    f.readline()
+                    offset = f.tell()
+            if path not in self.tailers or size < offset:  # 文件被截断/轮换 → 跳到当前文件尾，避免重复计数
+                offset, partial = min(size, offset), b""
+                self.tailers[path] = (offset, partial)  # 必须写回，否则下轮会吞新行
+            if size == offset:
+                continue
+            try:
+                with open(path, "rb") as f:
+                    f.seek(offset)
+                    chunk = f.read(size - offset)
+            except OSError as e:
+                self.errors.append(f"{os.path.basename(path)}: {e}")
+                continue
+            lines = (partial + chunk).split(b"\n")
+            self.tailers[path] = (size, lines.pop())    # 残行留到下轮
+            for raw in lines:
+                if raw.strip():
+                    self._feed(path, raw)
         # pending 冷场事件归位：映射已就绪的进对应 tag，超过 1 小时仍未知的落占位 tag 兜底
         with self.lock:
             for rid, ev in list(self.pending_cold.items()):
                 t = self.room2tag.get(rid)
-                if t:
-                    self.tags.setdefault(t, TagState(t)).set_cold(ev)
-                    del self.pending_cold[rid]
-                elif ev.get("ts") and time.time() - ev["ts"] > 3600:
-                    self.tags.setdefault(f"room_{rid}", TagState(f"room_{rid}")).set_cold(ev)
+                if t or (ev.get("ts") and time.time() - ev["ts"] > 3600):
+                    self._tag_state(t or f"room_{rid}").set_cold(ev)
                     del self.pending_cold[rid]
 
     def poll_loop(self):
@@ -424,18 +403,16 @@ class Store:
             entries = roster.get("anchors") if isinstance(roster, dict) else None
             if not isinstance(entries, list):
                 raise ValueError("名册缺少 anchors 列表")
-            seen, enabled = set(), []
+            flags = {}
             for entry in entries:
                 if not isinstance(entry, dict) or not isinstance(entry.get("tag"), str):
                     raise ValueError("主播条目格式不正确")
                 tag = entry["tag"].strip()
                 active = entry.get("enabled", True)
-                if not tag or tag in seen or not isinstance(active, bool):
+                if not tag or tag in flags or not isinstance(active, bool):
                     raise ValueError("主播标签或启用状态不正确")
-                seen.add(tag)
-                if active:
-                    enabled.append(tag)
-            return enabled, None
+                flags[tag] = active
+            return [tag for tag, active in flags.items() if active], None
         except (OSError, ValueError):
             return [], "主播名册读取失败，请检查 anchors.json 是否可读、格式是否正确。"
 
@@ -444,22 +421,18 @@ class Store:
         with self.lock:
             if not self._new_danmu:
                 return None
-            items = list(self._new_danmu)
-            self._new_danmu.clear()
+            pending, self._new_danmu = self._new_danmu, deque(maxlen=FEED_BURST)
         enabled, _ = self._live_roster()
-        if enabled is not None:
-            enabled = set(enabled)
-            items = [item for item in items if item["tag"] in enabled]
+        allowed = None if enabled is None else set(enabled)
+        items = [row._asdict() for row in pending if allowed is None or row.tag in allowed]
         return {"items": items} if items else None
 
     def snapshot(self):
         now_ts = time.time()
         enabled, roster_error = self._live_roster()
         with self.lock:
-            if enabled is None:
-                tags = [st.snapshot(now_ts) for st in self.tags.values()]
-            else:
-                tags = [(self.tags.get(tag) or TagState(tag)).snapshot(now_ts) for tag in enabled]
+            names = self.tags if enabled is None else enabled
+            tags = [(self.tags.get(tag) or TagState(tag)).snapshot(now_ts) for tag in names]
         # 排序：开播的在前，再按最近活动
         tags.sort(key=lambda t: (not t["live"][0], -(t["last_ts"] or 0)))
         result = {"now_ts": now_ts, "date": self.today(), "data_dir": self.data_dir,
@@ -469,6 +442,7 @@ class Store:
         return result
 
 
+@lru_cache(maxsize=256)
 def _classify(filename):
     """返回 (kind, tag或None)。kind ∈ danmu/stats/portrait/coldline/watch/None。"""
     if filename.startswith("coldline_compare_"):
@@ -476,14 +450,10 @@ def _classify(filename):
         return None, None
     if filename.startswith("coldline_") and filename.endswith(".jsonl"):
         return "coldline", None
-    m = _RE_WATCH.match(filename)
-    if m:
-        return "watch", m.group(1)
-    m = _RE_DATED.match(filename)
-    if m:
-        kind = {"danmu_douyin": "danmu", "stats_douyin": "stats",
-                "portrait": "portrait"}[m.group(1)]
-        return kind, m.group(2)
+    if m := _RE_WATCH.match(filename):
+        return "watch", m[1]
+    if m := _RE_DATED.match(filename):
+        return m[1].removesuffix("_douyin"), m[2]
     return None, None
 
 
@@ -504,7 +474,8 @@ def _roster_transaction(method):
     return serialized
 
 
-class Handler(BaseHTTPRequestHandler):
+class Handler(dashboard.BoardHTTPHandler):
+    disconnects = (*dashboard.BoardHTTPHandler.disconnects, ConnectionAbortedError)
     max_json_body = 64 * 1024
     max_rejection_drain = 256 * 1024
     body_read_timeout = 2.0
@@ -519,6 +490,8 @@ class Handler(BaseHTTPRequestHandler):
     html_path = DEFAULT_HTML
     dist_dir = None
     started_at = 0.0
+    response_headers = {}
+    require_dist = False
 
     server_version = "AssistBoard/" + BOARD_VERSION
 
@@ -527,23 +500,16 @@ class Handler(BaseHTTPRequestHandler):
 
     # ---- 基础输出 ----
     def _send(self, code, ctype, body, extra_headers=None):
-        if isinstance(body, str):
-            body = body.encode("utf-8")
-        self.send_response(code)
-        self.send_header("Content-Type", ctype)
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
-        for k, v in (extra_headers or {}).items():
-            self.send_header(k, v)
-        self.end_headers()
-        try:
-            self.wfile.write(body)
-        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
-            pass
+        # Keep the original duplicate Cache-Control for fingerprinted assets.
+        headers = [("Cache-Control", "no-store"), *(self.response_headers | (extra_headers or {})).items()]
+        self._send_body(code, body, {"Content-Type": ctype}, headers)
 
     def _json(self, code, obj, extra_headers=None):
         self._send(code, "application/json; charset=utf-8",
                    json.dumps(obj, ensure_ascii=False), extra_headers)
+
+    def _error(self, code, message="not found", **details):
+        return self._json(code, {"error": message, **details})
 
     def _redirect(self, location):
         self._send(302, "text/plain; charset=utf-8", b"", {"Location": location})
@@ -555,12 +521,10 @@ class Handler(BaseHTTPRequestHandler):
     def _deny(self, path):
         # API 类路径（含历史 /snapshot、/sse）一律回 401 JSON，不重定向：
         # 前端和探活脚本要能区分「没权限」和「地址不存在」。
-        if path.startswith("/api/") or path in ("/snapshot", "/sse"):
-            if self.command in ("POST", "PATCH", "DELETE"):
-                return self._reject_json(401, {"error": "auth required"})
-            self._json(401, {"error": "auth required"})
-        else:
-            self._redirect("/login")
+        if not api_path(path):
+            return self._redirect("/login")
+        respond = self._reject_json if self.command in ("POST", "PATCH", "DELETE") else self._json
+        return respond(401, {"error": "auth required"})
 
     def _csrf_ok(self):
         """写接口的 Origin 校验（SameSite=Lax 之外的第二道）。
@@ -577,14 +541,9 @@ class Handler(BaseHTTPRequestHandler):
         o = urlparse(origin)
         if not o.hostname:
             return False
-        candidates = set()
-        for raw in (self.headers.get("Host"),
-                    self.headers.get("X-Forwarded-Host")):
-            if raw:
-                h = urlparse("//" + raw.split(",")[0].strip())
-                if h.hostname:
-                    candidates.add(h.hostname.lower())
-        return o.hostname.lower() in candidates
+        candidates = (self.headers.get("Host"), self.headers.get("X-Forwarded-Host"))
+        hosts = {urlparse("//" + raw.split(",")[0].strip()).hostname for raw in candidates if raw}
+        return o.hostname.lower() in {host.lower() for host in hosts if host}
 
     def _declared_length(self):
         lengths = self.headers.get_all("Content-Length", [])
@@ -595,6 +554,24 @@ class Handler(BaseHTTPRequestHandler):
             raise RequestBodyError(400, "请求体长度无效")
         return int(raw)
 
+    def _read_chunks(self, count, timeout):
+        """Read an exact bounded body. Rejected requests discard the same chunks."""
+        deadline = time.monotonic() + timeout
+        previous = self.connection.gettimeout()
+        try:
+            while count:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError
+                self.connection.settimeout(remaining)
+                chunk = self.rfile.read1(min(8192, count))
+                if not chunk:
+                    raise RequestBodyError(400, "请求体不完整")
+                count -= len(chunk)
+                yield chunk
+        finally:
+            self.connection.settimeout(previous)
+
     def _request_body(self):
         if hasattr(self, "_body_bytes"):
             return self._body_bytes
@@ -604,33 +581,22 @@ class Handler(BaseHTTPRequestHandler):
         if n > self.max_json_body:
             raise RequestBodyError(413, "请求体过大")
         self._body_consumed = 0
-        parts = []
-        deadline = time.monotonic() + self.body_read_timeout
-        previous = self.connection.gettimeout()
+        parts = bytearray()
         try:
-            while self._body_consumed < n:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise RequestBodyError(408, "读取请求体超时")
-                self.connection.settimeout(remaining)
-                chunk = self.rfile.read1(min(8192, n - self._body_consumed))
-                if not chunk:
-                    raise RequestBodyError(400, "请求体不完整")
-                self._body_consumed += len(chunk)
-                parts.append(chunk)
+            for chunk in self._read_chunks(n, self.body_read_timeout):
+                parts.extend(chunk)
+                self._body_consumed = len(parts)
         except TimeoutError:
             raise RequestBodyError(408, "读取请求体超时") from None
-        finally:
-            self.connection.settimeout(previous)
-        self._body_bytes = b"".join(parts)
+        self._body_bytes = bytes(parts)
         return self._body_bytes
 
     def _read_json(self):
         try:
             return json.loads(self._request_body().decode("utf-8"))
-        except (ValueError, UnicodeDecodeError, RecursionError) as exc:
-            if isinstance(exc, RequestBodyError):
-                raise
+        except RequestBodyError:
+            raise
+        except (ValueError, RecursionError):
             return None
 
     def _reject_json(self, code, obj):
@@ -652,39 +618,25 @@ class Handler(BaseHTTPRequestHandler):
             target = max(0, self._declared_length() - getattr(self, "_body_consumed", 0))
         except RequestBodyError:
             target = self.max_rejection_drain
-        target = min(target, self.max_rejection_drain)
-        deadline = time.monotonic() + self.rejection_drain_timeout
-        previous = self.connection.gettimeout()
-        try:
-            while target:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    break
-                self.connection.settimeout(remaining)
-                chunk = self.rfile.read1(min(8192, target))
-                if not chunk:
-                    break
-                target -= len(chunk)
-        except OSError:
-            pass
-        finally:
-            self.connection.settimeout(previous)
+        with suppress(OSError, RequestBodyError):
+            for _ in self._read_chunks(min(target, self.max_rejection_drain), self.rejection_drain_timeout):
+                pass
 
     # ---- 静态 ----
     def _dist_index(self):
-        if self.dist_dir:
-            p = os.path.join(self.dist_dir, "index.html")
-            if os.path.isfile(p):
-                return p
-        return None
+        path = self.dist_dir and os.path.join(self.dist_dir, "index.html")
+        return path if path and os.path.isfile(path) else None
 
     def _serve_index(self):
-        path = self._dist_index() or self.html_path
         try:
-            with open(path, "rb") as f:
-                body = f.read()
-            self._send(200, "text/html; charset=utf-8", body)
+            path = self._dist_index()
+            # A missing dist must never fall back to the legacy password page in local mode.
+            if self.require_dist and not path:
+                raise FileNotFoundError
+            return self._send(200, "text/html; charset=utf-8", Path(path or self.html_path).read_bytes())
         except OSError:
+            if self.require_dist:
+                return self._error(503, "本地看板前端不可用，请检查应用安装。")
             self._send(500, "text/plain; charset=utf-8",
                        "前端入口缺失（web/dist/index.html 或 scripts/assist_board.html）")
 
@@ -695,214 +647,155 @@ class Handler(BaseHTTPRequestHandler):
         而 SPA 回退会把任何未知路径都吃成新前端，所以要显式吐这个文件。
         """
         try:
-            with open(self.html_path, "rb") as f:
-                body = f.read()
+            body = Path(self.html_path).read_bytes()
         except OSError:
-            return self._json(404, {"error": "旧版页面不存在"})
+            return self._error(404, "旧版页面不存在")
         self._send(200, "text/html; charset=utf-8", body)
 
     def _serve_static(self, path):
         root = os.path.abspath(self.dist_dir or "")
         target = os.path.abspath(os.path.join(root, path.lstrip("/")))
         if not root or not target.startswith(root + os.sep) or not os.path.isfile(target):
-            return self._json(404, {"error": "not found"})
+            return self._error(404)
         ctype = mimetypes.guess_type(target)[0] or "application/octet-stream"
         try:
-            with open(target, "rb") as f:
-                body = f.read()
+            body = Path(target).read_bytes()
         except OSError:
-            return self._json(404, {"error": "not found"})
+            return self._error(404)
         # 构建产物文件名带 hash → 可长缓存；index.html 不走这条路径
         self._send(200, ctype, body,
                    {"Cache-Control": "public, max-age=31536000, immutable"})
 
-    # ---- GET ----
-    def do_GET(self):
+    def _dispatch(self, method):
         try:
             path = urlparse(self.path).path
-            if path in ("/", "/index.html", "/login"):
-                return self._serve_index()
-            if path.startswith(STATIC_PREFIXES) or path == "/favicon.ico":
-                return self._serve_static(path)
-            if path == "/api/access":
-                return self._json(200, {"mode": "account"})
-            if path == "/api/health":
-                return self._json(200, self._health())
-            user = self._auth_user()
-            if path not in PUBLIC_PATHS and user is None:
-                return self._deny(path)
-            if path == "/api/me":
-                rec = auth.find_user(self.auth_db or {}, user) or {}
-                return self._json(200, {"user": user,
-                                        "role": rec.get("role", "member")})
-            if path == "/api/review":
-                return self._review()
-            if path == "/api/review/dates":
-                return self._json(200, {"dates": review.available_dates(self.store.data_dir)})
-            if path == "/api/review/tags":
-                q = self._query()
-                d = q.get("date", "")
-                tags = review.available_tags(self.store.data_dir, d)
-                # 名册全量一起给：复盘下拉此前只列「当天有落盘」的 tag，没开播的
-                # 主播直接不出现，看起来像「这个号没在监控」。2026-10-25 老大
-                # 就是据此问「为什么复盘只有四个」——另外四路当天没开播。
-                # 分成两组显示，才能区分「今天没播」和「压根没登记」。
-                all_tags = []
-                try:
-                    all_tags = [a["tag"] for a in (self._roster().get("anchors") or [])
-                                if a.get("tag") and a.get("enabled")]
-                except Exception:  # noqa: BLE001 名册读不出来时退回旧行为
-                    all_tags = list(tags)
-                return self._json(200, {"tags": tags, "all_tags": all_tags})
-            if path == "/api/review/backfill":
-                return self._backfill_read()
-            if path == "/api/anchors/health":
-                return self._json(200, anchors_mgr.status_all(self._roster())["health"])
-            if path == "/api/llm":
-                # 只读状态（P5 写的部分还没做）。不抛异常：设置页不能因此白屏。
-                return self._json(200, board_llm.read_status(
-                    self.store.data_dir, self.config_path, self.store.today()))
-            if path == "/api/llm/prices":
-                return self._llm_prices()
-            if path == "/api/llm/usage":
-                return self._llm_usage()
-            if path in ("/legacy", "/legacy/"):
-                # P4 尾款：旧版单页兜底。方案书要求「保留一个月」，但新前端的
-                # SPA 回退会把 /legacy 也吃成新页面 —— 所以这里显式吐旧 HTML。
-                return self._serve_legacy()
-            if path == "/api/anchors":
-                data = anchors_mgr.status_all(self._roster())
-                # 单主播 LLM 开关有两个面：名册 llm（下次拉起带不带 --llm）
-                # 与闸门 tags_off（现在花不花钱）。两个都回给前端，
-                # 免得出现「开关是开的但其实一直没调用」。
-                try:
-                    off = set(board_llm.read_tags_off(self.store.data_dir))
-                except Exception:  # noqa: BLE001
-                    off = set()
-                for a in data.get("anchors") or []:
-                    a["llm_gate_off"] = str(a.get("tag")) in off
-                    # 2026-10-29：名册 llm=true 但进程是 --no-llm 起的（开机自启就是），
-                    # 页面只显示名册意愿 → 实时页两栏永远空着却没人知道。这里把
-                    # 进程真实状态一起回给前端，由前端在 LLM 列打提示。
-                    a["process_llm"] = self._process_llm_flag(str(a.get("tag")))
-                    a.update(board_llm.automatic_status(self.store.data_dir, self.config_path,
-                                                       str(a.get("tag")), is_live=a.get("is_live")))
-                return self._json(200, data)
-            if path in ("/api/live", "/snapshot"):
-                return self._json(200, self.store.snapshot())
-            if path in ("/api/sse", "/sse"):
-                return self._handle_sse()
-            # SPA 路由回退：/review、/anchors 这类前端路由刷新时也要拿到 index.html，
-            # 否则 F5 直接 404。API 类路径仍然严格 404。
-            if path.startswith("/api/") or path in ("/snapshot", "/sse"):
-                return self._json(404, {"error": "not found"})
-            return self._serve_index()
-        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
-            pass
-        except Exception as e:
-            try:
-                self._json(500, {"error": "服务处理失败，请稍后重试"})
-            except Exception:
-                pass
-
-    # ---- POST ----
-    def do_POST(self):
-        try:
-            path = urlparse(self.path).path
+            if method == "GET":
+                return self._get(path)
             if not self._csrf_ok():
                 return self._reject_json(403, {"error": "bad origin"})
-            if path != "/api/login" and self._auth_user() is None:
-                return self._deny(path)
-            if path == "/api/login":
+            if method == "POST" and path == "/api/login":
                 return self._login()
-            if path == "/api/logout":
-                return self._json(200, {"ok": True},
-                                  {"Set-Cookie": auth.clear_cookie_header()})
-            if path == "/api/anchors":
-                return self._anchor_add()
-            if path == "/api/anchors/start":
-                return self._anchor_start()
-            if path == "/api/anchors/stop":
-                return self._anchor_stop()
-            if path == "/api/anchors/restart":
-                return self._anchor_restart()
-            if path == "/api/passwd":
-                return self._passwd()
-            if path == "/api/llm/gate":
-                return self._llm_gate()
-            if path == "/api/llm/provider":
-                return self._llm_provider()
-            if path == "/api/llm/budget":
-                return self._llm_budget()
-            if path == "/api/llm/settings":
-                return self._llm_model_settings("save")
-            if path == "/api/llm/prices":
-                return self._llm_prices(saving=True)
-            if path == "/api/llm/key/delete":
-                return self._llm_model_settings("delete")
-            if path == "/api/llm/test":
-                return self._llm_model_settings("test")
-            if path == "/api/review/backfill":
-                return self._backfill_start()
-            return self._json(404, {"error": "not found"})
-        except RequestBodyError as exc:
-            return self._reject_json(exc.code, {"error": exc.message})
-        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
-            pass
-        except Exception as e:
-            try:
-                self._json(500, {"error": "服务处理失败，请稍后重试"})
-            except Exception:
-                pass
-
-    # ---- PATCH（改名册开关）----
-    def do_PATCH(self):
-        try:
-            path = urlparse(self.path).path
-            if not self._csrf_ok():
-                return self._reject_json(403, {"error": "bad origin"})
             if self._auth_user() is None:
                 return self._deny(path)
+            if method == "POST":
+                return self._post(path)
             if path != "/api/anchors":
-                return self._json(404, {"error": "not found"})
-            body = self._read_json()
-            if not isinstance(body, dict):
-                return self._json(400, {"error": "请求体不是 JSON"})
-            return self._anchor_patch(body)
+                return self._error(404)
+            if method == "PATCH":
+                body = self._read_json()
+                if not isinstance(body, dict):
+                    return self._error(400, "请求体不是 JSON")
+                return self._anchor_patch(body)
+            if method == "DELETE":
+                q = self._query()
+                tag = (q.get("tag") or "").strip()
+                if not tag:
+                    return self._error(400, "缺少 tag")
+                if q.get("confirm") != tag:
+                    return self._error(400, "二次确认不一致：confirm 必须等于 tag")
+                return self._anchor_delete(q)
         except RequestBodyError as exc:
             return self._reject_json(exc.code, {"error": exc.message})
-        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+        except self.disconnects:
             pass
-        except Exception as e:
-            try:
-                self._json(500, {"error": "服务处理失败，请稍后重试"})
-            except Exception:
-                pass
+        except Exception:
+            with suppress(Exception):
+                self._error(500, "服务处理失败，请稍后重试")
 
-    # ---- DELETE（删主播，要求二次确认）----
-    def do_DELETE(self):
+    do_GET = partialmethod(_dispatch, "GET")
+    do_POST = partialmethod(_dispatch, "POST")
+    do_PATCH = partialmethod(_dispatch, "PATCH")
+    do_DELETE = partialmethod(_dispatch, "DELETE")
+
+    # Resolve bound methods only after the caller's auth/origin checks. Local
+    # mode overrides a subset of these methods on its per-instance subclass.
+    _POST_ACTIONS = {
+        "/api/logout": lambda h: h._json(200, {"ok": True}, {"Set-Cookie": auth.clear_cookie_header()}),
+        "/api/anchors": methodcaller("_anchor_add"),
+        **{"/api/anchors/" + action: methodcaller("_anchor_" + action) for action in ("start", "stop", "restart")},
+        "/api/passwd": methodcaller("_passwd"),
+        **{"/api/llm/" + field: methodcaller("_llm_" + field) for field in ("gate", "provider", "budget")},
+        "/api/llm/settings": methodcaller("_llm_model_settings", "save"),
+        "/api/llm/prices": methodcaller("_llm_prices", saving=True),
+        "/api/llm/key/delete": methodcaller("_llm_model_settings", "delete"),
+        "/api/llm/test": methodcaller("_llm_model_settings", "test"),
+        "/api/review/backfill": methodcaller("_backfill_start"),
+    }
+    _GET_ACTIONS = {
+        "/api/review": methodcaller("_review"),
+        "/api/review/dates": lambda h: h._json(200, {"dates": review.available_dates(h.store.data_dir)}),
+        "/api/review/tags": methodcaller("_review_tags"),
+        "/api/review/backfill": methodcaller("_backfill_read"),
+        "/api/anchors/health": lambda h: h._json(200, anchors_mgr.status_all(h._roster())["health"]),
+        "/api/anchors": methodcaller("_anchor_status"),
+        "/api/llm": lambda h: h._json(200, h._llm_status()),
+        "/api/llm/prices": methodcaller("_llm_prices"),
+        "/api/llm/usage": methodcaller("_llm_usage"),
+        **dict.fromkeys(("/api/live", "/snapshot"), lambda h: h._json(200, h.store.snapshot())),
+        **dict.fromkeys(("/api/sse", "/sse"), methodcaller("_handle_sse")),
+        # P4 尾款：旧版单页兜底。方案书要求「保留一个月」，但新前端的
+        # SPA 回退会把 /legacy 也吃成新页面 —— 所以这里显式吐旧 HTML。
+        **dict.fromkeys(("/legacy", "/legacy/"), methodcaller("_serve_legacy")),
+    }
+
+    def _post(self, path):
+        action = self._POST_ACTIONS.get(path)
+        return action(self) if action else self._error(404)
+
+    def _get(self, path):
+        if path in ("/", "/index.html", "/login"):
+            return self._serve_index()
+        if static_path(path):
+            return self._serve_static(path)
+        if path == "/api/access":
+            return self._json(200, {"mode": "account"})
+        if path == "/api/health":
+            return self._json(200, self._health())
+        user = self._auth_user()
+        if path not in PUBLIC_PATHS and user is None:
+            return self._deny(path)
+        if path == "/api/me":
+            rec = auth.find_user(self.auth_db or {}, user) or {}
+            return self._json(200, {"user": user,
+                                    "role": rec.get("role", "member")})
+        if action := self._GET_ACTIONS.get(path):
+            return action(self)
+        # SPA 路由回退：/review、/anchors 这类前端路由刷新时也要拿到 index.html，
+        # 否则 F5 直接 404。API 类路径仍然严格 404。
+        if path.startswith("/api/"):
+            return self._error(404)
+        return self._serve_index()
+
+    def _review_tags(self):
+        tags = review.available_tags(self.store.data_dir, self._query().get("date", ""))
+        # 名册全量一起给：复盘下拉此前只列「当天有落盘」的 tag，没开播的
+        # 主播直接不出现，看起来像「这个号没在监控」。2026-10-25 老大
+        # 就是据此问「为什么复盘只有四个」——另外四路当天没开播。
+        # 分成两组显示，才能区分「今天没播」和「压根没登记」。
         try:
-            path = urlparse(self.path).path
-            if not self._csrf_ok():
-                return self._reject_json(403, {"error": "bad origin"})
-            if self._auth_user() is None:
-                return self._deny(path)
-            if path != "/api/anchors":
-                return self._json(404, {"error": "not found"})
-            q = self._query()
-            tag = (q.get("tag") or "").strip()
-            if not tag:
-                return self._json(400, {"error": "缺少 tag"})
-            if (q.get("confirm") or "") != tag:
-                return self._json(400, {"error": "二次确认不一致：confirm 必须等于 tag"})
-            return self._anchor_delete(q)
-        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
-            pass
-        except Exception as e:
-            try:
-                self._json(500, {"error": "服务处理失败，请稍后重试"})
-            except Exception:
-                pass
+            all_tags = [a["tag"] for a in (self._roster().get("anchors") or [])
+                        if a.get("tag") and a.get("enabled")]
+        except Exception:  # noqa: BLE001 名册读不出来时退回旧行为
+            all_tags = list(tags)
+        return self._json(200, {"tags": tags, "all_tags": all_tags})
+
+    def _anchor_status(self):
+        data = anchors_mgr.status_all(self._roster())
+        # 单主播 LLM 开关有两个面：名册 llm（下次拉起带不带 --llm）
+        # 与闸门 tags_off（现在花不花钱）。两个都回给前端，
+        # 免得出现「开关是开的但其实一直没调用」。
+        off = set()
+        with suppress(Exception):
+            off = set(board_llm.read_tags_off(self.store.data_dir))
+        for a in data.get("anchors") or []:
+            tag = str(a.get("tag"))
+            a["llm_gate_off"] = tag in off
+            # 2026-10-29：名册 llm=true 但进程是 --no-llm 起的（开机自启就是），
+            # 页面只显示名册意愿 → 实时页两栏永远空着却没人知道。这里把
+            # 进程真实状态一起回给前端，由前端在 LLM 列打提示。
+            a["process_llm"] = self._process_llm_flag(tag)
+            a.update(board_llm.automatic_status(self.store.data_dir, self.config_path, tag, is_live=a.get("is_live")))
+        return self._json(200, data)
 
     # ---- 业务 ----
     def _query(self):
@@ -920,34 +813,29 @@ class Handler(BaseHTTPRequestHandler):
     def _save_roster(self, roster):
         roster_mod.save(roster, self.roster_path or roster_mod.ROSTER_PATH)
 
+    def _write_gate(self, **settings):
+        return board_llm.write_gate(self.store.data_dir, actor=self._auth_user() or "board", **settings)
+
+    def _save_anchor(self, roster, entry, update_gate=True):
+        # 关闭要先拦截后续费用。启用必须等名册写入成功，失败时仍保持关闭。
+        gate = self._write_gate(tag_off=(entry["tag"], True)) if update_gate and not entry["llm"] else {}
+        self._save_roster(roster)
+        return self._write_gate(tag_off=(entry["tag"], False)) if update_gate and entry["llm"] else gate
+
     @_roster_transaction
     def _anchor_patch(self, body):
         roster, entry, sent = self._anchor_entry(self._query())
         if sent:
             return
         if "llm" in body and type(body["llm"]) is not bool:
-            return self._json(400, {"error": "自动实况分析开关必须是布尔值"})
-        for k in ("watch", "record", "llm"):
-            if k in body:
-                entry[k] = bool(body[k])
+            return self._error(400, "自动实况分析开关必须是布尔值")
+        entry.update((key, bool(body[key])) for key in ("watch", "record", "llm") if key in body)
         errs = roster_mod.validate(entry)
         if errs:
-            return self._json(400, {"error": "；".join(errs)})
-        gate = {}
-        # 关闭先落运行时闸门；名册保存失败也不能继续花钱。
-        # 开启反过来，名册保存成功后才放开闸门。
-        if "llm" in body and not entry["llm"]:
-            gate = board_llm.write_gate(self.store.data_dir, tag_off=(entry["tag"], True),
-                                        actor=self._auth_user() or "board")
-        self._save_roster(roster)
-        if "llm" in body and entry["llm"]:
-            gate = board_llm.write_gate(self.store.data_dir, tag_off=(entry["tag"], False),
-                                        actor=self._auth_user() or "board")
-        auto = {}
-        if body.get("watch") is False:
-            auto["watch"] = anchors_mgr.stop("watch", entry["tag"])
-        if body.get("record") is False:
-            auto["record"] = anchors_mgr.stop("record", entry["tag"])
+            return self._error(400, "；".join(errs))
+        gate = self._save_anchor(roster, entry, update_gate="llm" in body)
+        auto = {kind: anchors_mgr.stop(kind, entry["tag"])
+                for kind in ("watch", "record") if body.get(kind) is False}
         stop_failed = any(not result.get("ok") for result in auto.values())
         resp = {"ok": not stop_failed, "anchor": entry, "auto_stopped": auto}
         if stop_failed:
@@ -970,9 +858,8 @@ class Handler(BaseHTTPRequestHandler):
         try:
             removed = roster_mod.remove(roster, tag)
         except ValueError as e:
-            return self._json(400, {"error": str(e)})
-        board_llm.write_gate(self.store.data_dir, tag_off=(tag, True),
-                             actor=self._auth_user() or "board")
+            return self._error(400, str(e))
+        self._write_gate(tag_off=(tag, True))
         stopped = anchors_mgr.stop_anchor(tag, entry)
         if any(not result.get("ok") for result in stopped.values()):
             return self._json(409, {"ok": False, "state": "stop_failed",
@@ -987,12 +874,12 @@ class Handler(BaseHTTPRequestHandler):
         """返回 (roster, entry, sent)。sent=True 表示已经回过响应，调用方直接 return。"""
         tag = (q.get("tag") or "").strip()
         if not tag:
-            self._json(400, {"error": "缺少 tag"})
+            self._error(400, "缺少 tag")
             return None, None, True
         roster = self._roster()
         entry = roster_mod.find(roster, tag)
         if not entry:
-            self._json(404, {"error": "名册里没有：%s" % tag})
+            self._error(404, "名册里没有：%s" % tag)
             return None, None, True
         return roster, entry, False
 
@@ -1003,89 +890,60 @@ class Handler(BaseHTTPRequestHandler):
         每次开播前用 --llm 的值重写这个副本，所以它就是「进程实际带了什么参数」。
         """
         p = os.path.join(self.store.data_dir, "watch_%s.config.json" % tag)
-        try:
-            with open(p, "r", encoding="utf-8") as f:
-                cfg = json.load(f)
-        except (OSError, ValueError):
-            return None
-        rooms = cfg.get("rooms") or []
-        if rooms and isinstance(rooms[0], dict):
-            return bool(rooms[0].get("llm"))
-        return None
+        rooms = read_json(p, {}, skip_errors=(OSError, ValueError)).get("rooms") or []
+        return bool(rooms[0].get("llm")) if rooms and isinstance(rooms[0], dict) else None
 
     @_roster_transaction
     def _anchor_add(self):
         body = self._read_json()
         if not isinstance(body, dict):
-            return self._json(400, {"error": "请求体不是 JSON"})
+            return self._error(400, "请求体不是 JSON")
         if "llm" in body and type(body["llm"]) is not bool:
-            return self._json(400, {"error": "自动实况分析开关必须是布尔值"})
+            return self._error(400, "自动实况分析开关必须是布尔值")
         roster = self._roster()
         try:
             entry = roster_mod.upsert(roster, body)
         except ValueError as e:
-            return self._json(400, {"error": str(e)})
-        if not entry["llm"]:
-            board_llm.write_gate(self.store.data_dir, tag_off=(entry["tag"], True),
-                                 actor=self._auth_user() or "board")
-        self._save_roster(roster)
-        if entry["llm"]:
-            board_llm.write_gate(self.store.data_dir, tag_off=(entry["tag"], False),
-                                 actor=self._auth_user() or "board")
+            return self._error(400, str(e))
+        self._save_anchor(roster, entry)
         return self._json(200, {"ok": True, "anchor": entry,
                                 "note": ("已入名册，将按已启用的功能运行。" if getattr(anchors_mgr, "_CUSTOMER_CONTROLLER", None) is not None
                                          else "已入名册，点「启动」才真正拉起采集")})
 
     @_roster_transaction
-    def _anchor_start(self):
+    def _toggle_anchor(self, *, start, restart=False):
         q = self._query()
         roster, entry, sent = self._anchor_entry(q)
         if sent:
             return
-        kind = q.get("kind", "all")
-        if kind == "watch" and not entry.get("watch"):
-            return self._json(400, {"error": "名册里这一路的 watch 已关闭，先打开 watch"})
-        if kind == "record" and not entry.get("record"):
-            return self._json(400, {"error": "名册里这一路的 record 已关闭，先打开 record"})
-        kinds = ("watch", "record") if kind == "all" else (kind,)
-        if kind == "all":
-            entry["enabled"] = True       # 先写意图，再起进程
-            self._save_roster(roster)
-        res = anchors_mgr.start_anchor(entry, kinds)
-        return self._json(200, {"ok": all(v.get("ok") for v in res.values()),
-                                "result": res, "enabled": entry.get("enabled")})
+        all_kinds = ("watch", "record")
+        if restart:
+            result = anchors_mgr.restart_anchor(entry["tag"], entry, all_kinds)
+            started = result.get("started") or {}
+            stopped = result.get("stopped") or {}
+            ok = bool(result.get("ok", True) and all(v.get("ok") for v in stopped.values())
+                      and started and all(v.get("ok") for v in started.values()))
+        else:
+            kind = q.get("kind", "all")
+            if start and kind in all_kinds and not entry.get(kind):
+                return self._error(400, f"名册里这一路的 {kind} 已关闭，先打开 {kind}")
+            kinds = all_kinds if kind == "all" else (kind,)
+            # 先写意图再动进程，整路停用不能在下次开机时又被拉起。
+            if kind == "all" or (not start and (q.get("persist") or "").lower() in ("1", "true", "yes")):
+                entry["enabled"] = start
+                self._save_roster(roster)
+            result = (anchors_mgr.start_anchor(entry, kinds) if start
+                      else anchors_mgr.stop_anchor(entry["tag"], entry, kinds))
+            ok = all(v.get("ok") for v in result.values())
+        status = 409 if restart and not ok else 200
+        return self._json(status, {"ok": ok, "result": result, "enabled": entry.get("enabled")})
 
-    @_roster_transaction
-    def _anchor_stop(self):
-        q = self._query()
-        roster, entry, sent = self._anchor_entry(q)
-        if sent:
-            return
-        kind = q.get("kind", "all")
-        persist = (q.get("persist") or "").lower() in ("1", "true", "yes")
-        kinds = ("watch", "record") if kind == "all" else (kind,)
-        # ★ D6：整路停用必须先写 enabled=false，否则开机自启又把它拉回来
-        if persist or kind == "all":
-            entry["enabled"] = False
-            self._save_roster(roster)
-        res = anchors_mgr.stop_anchor(entry["tag"], entry, kinds)
-        return self._json(200, {"ok": all(v.get("ok") for v in res.values()),
-                                "result": res, "enabled": entry.get("enabled")})
+    _anchor_start = partialmethod(_toggle_anchor, start=True)
+    _anchor_stop = partialmethod(_toggle_anchor, start=False)
 
-    @_roster_transaction
     def _anchor_restart(self):
         """重启一路：先杀进程再拉起，**不动 enabled**（重启 ≠ 停用）。"""
-        q = self._query()
-        roster, entry, sent = self._anchor_entry(q)
-        if sent:
-            return
-        res = anchors_mgr.restart_anchor(entry["tag"], entry, ("watch", "record"))
-        started = res.get("started") or {}
-        stopped = res.get("stopped") or {}
-        ok = (res.get("ok", True) and not any(not v.get("ok") for v in stopped.values())
-              and bool(started) and all(v.get("ok") for v in started.values()))
-        return self._json(200 if ok else 409, {"ok": bool(ok),
-                                "result": res, "enabled": entry.get("enabled")})
+        return self._toggle_anchor(start=True, restart=True)
 
     def _passwd(self):
         """改密码：验当前密码 → 写新哈希 → 热更新内存用户库。
@@ -1096,22 +954,20 @@ class Handler(BaseHTTPRequestHandler):
         user = self._auth_user()
         body = self._read_json()
         if not isinstance(body, dict):
-            return self._json(400, {"error": "请求体不是 JSON"})
+            return self._error(400, "请求体不是 JSON")
         old = body.get("old") or ""
         new = (body.get("new") or "").strip()
         if len(new) < 6:
-            return self._json(400, {"error": "新密码至少 6 位"})
+            return self._error(400, "新密码至少 6 位")
         if not auth.check_login(self.auth_db or {}, user, old):
-            return self._json(400, {"error": "当前密码不对"})
+            return self._error(400, "当前密码不对")
         path = getattr(type(self), "users_path", auth.DEFAULT_USERS_PATH)
         try:
             auth.set_password(path, user, new)
         except ValueError as e:
-            return self._json(400, {"error": str(e)})
-        newdb = auth.load_db(path)
-        if newdb:                       # 热更新，否则旧密码还能登到进程重启
-            type(self).auth_db = newdb
-            self.auth_db = newdb
+            return self._error(400, str(e))
+        if newdb := auth.load_db(path):  # 热更新，否则旧密码还能登到进程重启
+            type(self).auth_db = self.auth_db = newdb
         return self._json(200, {"ok": True, "note": "已修改，建议退出后重新登录"})
 
     def _review(self):
@@ -1120,13 +976,13 @@ class Handler(BaseHTTPRequestHandler):
         date = (q.get("date") or self.store.today()).strip()
         tag = (q.get("tag") or "").strip()
         if not _RE_DATE.match(date):
-            return self._json(400, {"error": "date 格式应为 YYYY-MM-DD"})
+            return self._error(400, "date 格式应为 YYYY-MM-DD")
         if not tag:
-            return self._json(400, {"error": "缺少 tag"})
+            return self._error(400, "缺少 tag")
         try:
             data = review.review_tag(self.store.data_dir, date, tag)
         except Exception as e:
-            return self._json(500, {"error": "review failed", "detail": repr(e)})
+            return self._error(500, "review failed", detail=repr(e))
         # Cached aggregates stay private/raw; each response uses fresh secrets.
         data = {**data, "llm": self._public_llm_usage(data["llm"])}
         return self._json(200, data)
@@ -1147,32 +1003,25 @@ class Handler(BaseHTTPRequestHandler):
                                   "error": "任务参数无效。" if status == 400 else
                                   "任务状态待确认，请只读重新查询；不要重复提交。"})
 
-    def _backfill_read(self):
-        q = self._query()
+    def _backfill(self, *, submit):
+        if submit:
+            body = self._read_json()
+            if (not isinstance(body, dict) or set(body) - {"tag", "date", "force", "request_id"}
+                    or not all(isinstance(body.get(k), str) for k in ("tag", "date", "request_id"))
+                    or type(body.get("force", False)) is not bool):
+                return self._json(400, {"ok": False, "code": "invalid_request", "error": "任务参数无效。"})
+            args = dict(tag=body["tag"], date=body["date"], force=body.get("force", False), request_id=body["request_id"])
+        else:
+            q = self._query()
+            args = {name: q.get(name) or None for name in ("task_id", "tag", "date", "request_id")}
         try:
-            task = self._backfill_store().status(
-                task_id=q.get("task_id") or None, tag=q.get("tag") or None,
-                date=q.get("date") or None, request_id=q.get("request_id") or None)
-            return self._json(200, task)
+            store = self._backfill_store()
+            return self._json(200, (store.submit if submit else store.status)(**args))
         except TaskError as exc:
             return self._backfill_error(exc)
 
-    def _backfill_start(self):
-        body = self._read_json()
-        if (not isinstance(body, dict) or set(body) - {"tag", "date", "force", "request_id"}
-                or not isinstance(body.get("tag"), str)
-                or not isinstance(body.get("date"), str)
-                or type(body.get("force", False)) is not bool
-                or not isinstance(body.get("request_id"), str)):
-            return self._json(400, {"ok": False, "code": "invalid_request",
-                                    "error": "任务参数无效。"})
-        try:
-            response = self._backfill_store().submit(
-                tag=body["tag"], date=body["date"], force=body.get("force", False),
-                request_id=body["request_id"])
-            return self._json(200, response)
-        except TaskError as exc:
-            return self._backfill_error(exc)
+    _backfill_read = partialmethod(_backfill, submit=False)
+    _backfill_start = partialmethod(_backfill, submit=True)
 
     def _health(self):
         return {"ok": True, "version": BOARD_VERSION,
@@ -1180,51 +1029,63 @@ class Handler(BaseHTTPRequestHandler):
                 "subscribers": self.broadcaster.subscribers if self.broadcaster else 0}
 
     # ---- P5：LLM 运行时闸门（写）----
+    def _test_provider(self, body):
+        return board_llm.test_provider_connection(self.config_path, self.store.data_dir, body)
+
     def _llm_model_settings(self, action):
         body = self._read_json()
         if not isinstance(body, dict):
             return self._reject_json(400, {"error": "请求体必须是 JSON 对象"})
-        funcs = {"save": board_llm.save_provider_config,
-                 "delete": board_llm.delete_provider_key,
-                 "test": board_llm.test_provider_connection}
-        result = funcs[action](self.config_path, self.store.data_dir, body)
         if action == "test":
-            code = 200  # An upstream 401 must not log the user out of the board.
-        elif result.get("code") == "invalid":
-            code = 400
-        else:
-            code = 200 if result.get("ok") else 503
+            # A provider authentication failure must not log the user out of the board.
+            return self._json(200, self._test_provider(body))
+        change = {"save": board_llm.save_provider_config, "delete": board_llm.delete_provider_key}
+        result = change[action](self.config_path, self.store.data_dir, body)
+        code = 400 if result.get("code") == "invalid" else 200 if result.get("ok") else 503
         return self._json(code, result)
 
-    def _llm_gate(self):
-        """开关 LLM。只写运行时闸门（秒生效），不重启任何进程。"""
-        body = self._read_json()
-        if not isinstance(body, dict) or type(body.get("enabled")) is not bool:
-            return self._json(400, {"error": "enabled必须是布尔值"})
-        enabled = body["enabled"]
-        board_llm.write_gate(self.store.data_dir, enabled=enabled,
-                             actor=self._auth_user() or "board")
-        st = self._llm_status()
-        st["hint"] = ("已允许新的内置AI调用；各主播自动实况仍需单独开启，等待采集和有效密钥。"
-                      if enabled else "内置AI调用已暂停；未发送请求停止，已发HTTP可收尾，基础采集不受影响。")
-        if enabled and not st.get("control", {}).get("allowed"):
-            st["hint"] = "许可意图已保存，但控制状态暂不可确认；模型请求仍会阻断。"
-        return self._json(200, st)
+    def _llm_change(self, field):
+        """开关 LLM 和切 active_provider 只写运行时闸门（秒生效）。
+        不重启任何进程，调用链下次调用即走新 provider。
 
-    def _llm_provider(self):
-        """切 active_provider。同样只写闸门，调用链下次调用即走新 provider。"""
+        改日 token 护栏（2026-10-25，老大要求前端可改）则写 config.json
+        + 同步全部 watch 副本。**这是启动期配置**：账本进程启动时读一次，
+        改完要重启该路 watch 才按新值算；但闸门/界面上显示的数字立刻更新。
+        """
         body = self._read_json()
-        name = str((body or {}).get("provider") or "").strip() if isinstance(body, dict) else ""
-        st = self._llm_status()
-        names = [p["name"] for p in st.get("providers") or []]
-        if name not in names:
-            return self._json(400, {"error": "没有这个提供商，请从已配置列表选择。",
-                                    "providers": names})
-        board_llm.write_gate(self.store.data_dir, active_provider=name,
-                             actor=self._auth_user() or "board")
-        st = self._llm_status()
-        st["hint"] = "已切到 %s：下一次调用就生效。" % name
-        return self._json(200, st)
+        value = body.get(field) if isinstance(body, dict) else None
+        if field == "provider":
+            name = str(value or "").strip()
+            names = [p["name"] for p in self._llm_status().get("providers") or []]
+            if name not in names:
+                return self._error(400, "没有这个提供商，请从已配置列表选择。", providers=names)
+            self._write_gate(active_provider=name)
+            hint = "已切到 %s：下一次调用就生效。" % name
+        elif field == "budget":
+            if not isinstance(body, dict):
+                return self._error(400, "空请求")
+            amount = body.get("cap_tokens", value)
+            if type(amount) is not int or not 0 <= amount <= 2**53 - 1:
+                return self._error(400, "cap_tokens 必须是非负安全整数（0 = 不设限）")
+            saved = board_llm.sync_llm_config(self.config_path, self.store.data_dir, budget=amount)
+            hint = ("日护栏已改为 %s tok，同步 %d 份 watch 副本。"
+                    "账本在进程启动时读一次 —— 想立刻按新值算，重启对应 watch。"
+                    % (saved["budget"], saved["count"]))
+        else:
+            if type(value) is not bool:
+                return self._error(400, "enabled必须是布尔值")
+            self._write_gate(enabled=value)
+            hint = ("已允许新的内置AI调用；各主播自动实况仍需单独开启，等待采集和有效密钥。"
+                    if value else "内置AI调用已暂停；未发送请求停止，已发HTTP可收尾，基础采集不受影响。")
+        status = self._llm_status()
+        if field == "enabled" and value and not status.get("control", {}).get("allowed"):
+            hint = "许可意图已保存，但控制状态暂不可确认；模型请求仍会阻断。"
+        status["hint"] = hint
+        return self._json(200, status)
+
+    _llm_gate = partialmethod(_llm_change, "enabled")
+    _llm_provider = partialmethod(_llm_change, "provider")
+    _llm_budget = partialmethod(_llm_change, "budget")
 
     def _llm_status(self):
         return board_llm.read_status(self.store.data_dir, self.config_path,
@@ -1247,65 +1108,39 @@ class Handler(BaseHTTPRequestHandler):
         return board_llm._public_status(value, secrets)
 
     def _llm_usage(self):
-        from datetime import date as CalendarDate
         import board_usage
         q = self._query()
         try:
             if set(q) - {"call_date", "data_date", "tag", "task_id", "purpose"}:
                 raise ValueError
-            for key in ("call_date", "data_date"):
-                if q.get(key) and CalendarDate.fromisoformat(q[key]).isoformat() != q[key]:
-                    raise ValueError
-            if q.get("task_id") and not re.fullmatch(r"bf_[0-9a-f]{64}_[0-9a-f]{32}", q["task_id"]):
-                raise ValueError
-            if q.get("tag") and (len(q["tag"]) > 100 or any(ord(c) < 32 for c in q["tag"])):
+            # read_usage validates both dates, task IDs and control characters before any file access.
+            if q.get("tag") and len(q["tag"]) > 100:
                 raise ValueError
             if q.get("purpose") and not re.fullmatch(r"[a-z_]{1,64}", q["purpose"]):
                 raise ValueError
-            call_date = q.get("call_date") or (None if any(q.get(k) for k in ("tag", "task_id", "data_date"))
-                                               else self.store.today())
-            value = board_usage.read_usage(self.store.data_dir, call_date,
-                tag=q.get("tag") or None, task_id=q.get("task_id") or None,
-                purpose=q.get("purpose") or None, data_date=q.get("data_date") or None)
+            filters = {key: value for key, value in q.items() if value}
+            if not filters.keys() & {"call_date", "tag", "task_id", "data_date"}:
+                filters["call_date"] = self.store.today()
+            value = board_usage.read_usage(self.store.data_dir, **filters)
             return self._json(200, self._public_llm_usage(value))
         except ValueError:
             return self._json(400, {"ok": False, "error": "用量查询参数无效。"})
 
-    def _llm_budget(self):
-        """改日 token 护栏（2026-10-25，老大要求前端可改）。
-
-        写 config.json + 同步全部 watch 副本。**这是启动期配置**：账本进程启动时
-        读一次，改完要重启该路 watch 才按新值算；但闸门/界面上显示的数字立刻更新。
-        """
-        body = self._read_json()
-        if not isinstance(body, dict):
-            return self._json(400, {"error": "空请求"})
-        n = body.get("cap_tokens", body.get("budget"))
-        if type(n) is not int or not 0 <= n <= 2**53 - 1:
-            return self._json(400, {"error": "cap_tokens 必须是非负安全整数（0 = 不设限）"})
-        r = board_llm.sync_llm_config(self.config_path, self.store.data_dir,
-                                      budget=n)
-        st = self._llm_status()
-        st["hint"] = ("日护栏已改为 %s tok，同步 %d 份 watch 副本。"
-                      "账本在进程启动时读一次 —— 想立刻按新值算，重启对应 watch。"
-                      % (r["budget"], r["count"]))
-        return self._json(200, st)
-
     def _login(self):
         ip = self.client_address[0] if self.client_address else "?"
         if self.throttle and self.throttle.blocked(ip):
-            return self._json(429, {"error": "尝试过于频繁，请 1 分钟后再试"})
+            return self._error(429, "尝试过于频繁，请 1 分钟后再试")
         body = self._read_json()
         if not isinstance(body, dict):
-            return self._json(400, {"error": "请求体不是 JSON"})
+            return self._error(400, "请求体不是 JSON")
         name = (body.get("username") or "admin").strip() or "admin"
         pwd = body.get("password") or ""
         if not isinstance(pwd, str) or not pwd:
-            return self._json(400, {"error": "缺少密码"})
+            return self._error(400, "缺少密码")
         if not auth.check_login(self.auth_db or {}, name, pwd):
             if self.throttle:
                 self.throttle.fail(ip)
-            return self._json(401, {"error": "用户名或密码不对"})
+            return self._error(401, "用户名或密码不对")
         if self.throttle:
             self.throttle.reset(ip)
         token = auth.make_token(name, self.auth_db["secret"])
@@ -1326,10 +1161,8 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(payload)
             self.wfile.flush()
 
-        try:
+        with suppress(OSError):
             broadcast.stream_to(send, self.broadcaster)
-        except (ConnectionAbortedError, ConnectionResetError, BrokenPipeError, OSError):
-            pass
 
 
 def main():
@@ -1370,10 +1203,8 @@ def main():
     # 采集异常兜底告警（飞书 dry_run/策略拒 → 至少落到桌面，别再一次 7 小时没人知道）
     def _alert_loop():
         while True:
-            try:
+            with suppress(Exception):
                 board_alert.check_and_alert(roster_mod.ensure()[0])
-            except Exception:
-                pass
             time.sleep(300)
 
     threading.Thread(target=_alert_loop, daemon=True, name="board-alert").start()

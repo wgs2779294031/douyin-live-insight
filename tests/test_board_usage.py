@@ -117,6 +117,25 @@ def test_actual_attempt_dates_cross_midnight_and_material_date(tmp_path):
     assert len(all_days["by_call_date"]) == 2
 
 
+@pytest.mark.parametrize("data_date,calls,tokens,unattributed", [
+    (None, 3, 35, 0),
+    ("", 0, 0, 2),
+    ("2026-11-14", 1, 10, 2),
+])
+def test_material_date_ownership_in_memory_and_on_disk(tmp_path, data_date, calls, tokens, unattributed):
+    rows = [record(attempt(p=10, snapshot=price())), record(attempt(p=20), data_date=""),
+            {"ts": stamp("2026-11-15"), "prompt_tokens": 5}]
+    write(tmp_path / "llm_metrics_2026-11-15.jsonl", rows)
+    result = usage.aggregate_records(rows, data_date=data_date)
+    assert usage.read_usage(tmp_path, data_date=data_date) == result
+    assert result["scope"]["data_date"] == (data_date or None)
+    assert result["calls"] == calls
+    assert result["prompt_tokens"] == tokens
+    assert result["coverage"]["unattributed_records"] == unattributed
+    if data_date == "":
+        assert result["estimates"] == [] and result["cost_cny"] is None
+
+
 def test_room_purpose_filters_never_fall_back_to_global_and_dedupe():
     one = record(attempt(snapshot=price()))
     other = record(attempt(), room_tag="other-room", purpose="realtime")
@@ -230,6 +249,18 @@ def task_projection(tmp_path, *, sent=True, settled=True):
     rows = [record(attempt(snapshot=price()), task_id=run.task_id)] if sent else [record(task_id=run.task_id)]
     write(data / "llm_metrics_2026-11-15.jsonl", rows)
     return data, store._path(run.task_id), run.task_id
+
+
+def test_conflicting_metric_on_another_day_cannot_cover_task(tmp_path):
+    data, _, task_id = task_projection(tmp_path)
+    first = record(attempt(), task_id=task_id)
+    other = record(attempt("2026-11-16"), task_id=task_id, metric_id=first["metric_id"])
+    write(data / "llm_metrics_2026-11-15.jsonl", [first, first])
+    write(data / "llm_metrics_2026-11-16.jsonl", [other])
+    result = usage.read_usage(data, "2026-11-15", task_id=task_id)
+    assert result["coverage"]["conflicting_records"] == 1
+    assert result["coverage"]["uncovered_dispatches"] == 1
+    assert result["totals"]["sdk_attempts"] == 0 and result["cost_cny"] is None
 
 
 @pytest.mark.parametrize("sent,settled,status", [(False, True, "complete"), (False, False, "complete"),
@@ -441,3 +472,21 @@ def test_real_sdk_borrow_records_are_not_extra_usage_or_budget(tmp_path, sdk, mo
         assert all(path.read_bytes() == content for path, content in before.items())
     finally:
         router.close()
+
+
+def test_usage_limits_each_read_and_skips_a_long_line_as_one_bad_row(tmp_path, monkeypatch):
+    import io
+
+    limit = 1024 * 1024
+    content = ('{"ok":1}' + ' ' * (limit - 9) + '\n' + ' ' * (2 * limit) + '\n'
+               + ' ' * (limit + 1) + '{"not_another_row": true}\n{"ok":2}')
+
+    class Bounded(io.StringIO):
+        def readline(self, size=-1):
+            assert 0 < size <= limit + 1
+            return super().readline(size)
+
+    path = tmp_path / "llm_metrics_2026-11-15.jsonl"
+    monkeypatch.setattr(usage, "_metric_files", lambda _: [path])
+    monkeypatch.setattr(Path, "open", lambda *_args, **_kw: Bounded(content))
+    assert list(usage._metric_rows(tmp_path)) == [{"ok": 1}, None, {"ok": 2}]

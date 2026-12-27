@@ -31,6 +31,8 @@ import time
 from typing import Any, Dict, Optional
 
 import parser as douyin_parser
+from file_lock import atomic_json
+from storage import JsonlStorage
 
 logger = logging.getLogger("danmu")
 
@@ -74,68 +76,31 @@ def _summarize_payload(payload: bytes, max_bytes: int = 512) -> str:
     """原始 payload → hex 字符串（截断到 max_bytes，标注是否截断）。"""
     if payload is None:
         return ""
-    head = payload[:max_bytes]
-    suffix = "" if len(payload) <= max_bytes else "..."
-    return head.hex() + suffix
+    return payload[:max_bytes].hex() + ("..." if len(payload) > max_bytes else "")
 
 
-class _DateJsonl:
+class _DateJsonl(JsonlStorage):
     """按日期切分的 JSONL 追加写文件（与 storage.JsonlStorage 同款模式，
-    但文件名前缀不同，且互不共享状态）。每条写入即 flush。"""
+    但文件名前缀不同，且互不共享状态）。每条写入即 flush。
+
+    ★ 与 storage.JsonlStorage._ensure_file / llm_service.DailyJsonlWriter
+      同源同修（2026-11-01 审计 P0）：先 open 成功再换 _file/_current_date，
+      open 失败时旧句柄保持可用、下一次写入自己重试。原实现先 close 再 open，
+      失败后 _current_date 已是新日期 → 永不重试，句柄已关闭 → 每条都抛
+      ValueError 被旁路吞掉 → 监控层静默停写（stats/events 全部丢失）。
+    """
+
+    _logger = logger
+    _close_warning = "关闭旧监控落盘文件失败（不影响新文件）: %s"
+    _rotation_info = None
+    _path = JsonlStorage.current_path
 
     def __init__(self, output_dir: str, name_prefix: str) -> None:
-        self.output_dir = output_dir
+        super().__init__(output_dir)
         self.name_prefix = name_prefix
-        os.makedirs(output_dir, exist_ok=True)
-        self._file = None
-        self._current_date: Optional[str] = None
-        self._path: Optional[str] = None
 
     def _path_for(self, date_str: str) -> str:
         return os.path.join(self.output_dir, f"{self.name_prefix}_{date_str}.jsonl")
-
-    @staticmethod
-    def _today() -> str:
-        return time.strftime("%Y-%m-%d", time.localtime())
-
-    def _ensure_file(self) -> None:
-        """确保当前文件句柄对应当天日期，跨天则切文件。
-
-        ★ 与 storage.JsonlStorage._ensure_file / llm_service.DailyJsonlWriter
-          同源同修（2026-11-01 审计 P0）：先 open 成功再换 _file/_current_date，
-          open 失败时旧句柄保持可用、下一次写入自己重试。原实现先 close 再 open，
-          失败后 _current_date 已是新日期 → 永不重试，句柄已关闭 → 每条都抛
-          ValueError 被旁路吞掉 → 监控层静默停写（stats/events 全部丢失）。
-        """
-        today = self._today()
-        if self._file is not None and today == self._current_date:
-            return
-        path = self._path_for(today)
-        new_file = open(path, "a", encoding="utf-8")   # 失败就抛，旧状态不变
-        old_file = self._file
-        self._file = new_file
-        self._current_date = today
-        self._path = path
-        if old_file is not None:
-            try:
-                old_file.close()
-            except Exception as e:  # noqa: BLE001 旧句柄关不掉不影响新文件
-                logger.warning("关闭旧监控落盘文件失败（不影响新文件）: %s", e)
-
-    def write(self, record: Dict[str, Any]) -> None:
-        self._ensure_file()
-        self._file.write(json.dumps(record, ensure_ascii=False) + "\n")
-        self._file.flush()
-
-    @property
-    def current_path(self) -> Optional[str]:
-        return self._path
-
-    def close(self) -> None:
-        if self._file is not None:
-            self._file.close()
-            self._file = None
-            self._current_date = None
 
 
 class Monitor:
@@ -181,14 +146,10 @@ class Monitor:
         for msg in getattr(response, "messages_list", None) or []:
             if msg.method not in RAW_METHODS:
                 continue
-            ts = int(time.time())
+            payload = msg.payload or b""
             self._events.write({
-                "ts": ts,
-                "type": "raw_event",
-                "platform": self.platform,
-                "method": msg.method,
-                "payload_len": len(msg.payload or b""),
-                "payload_hex": _summarize_payload(msg.payload or b""),
+                "ts": int(time.time()), "type": "raw_event", "platform": self.platform,
+                "method": msg.method, "payload_len": len(payload), "payload_hex": _summarize_payload(payload),
                 "note": "proto 无对应类；hex 可离线用 scripts/pb_decode.py 反解",
             })
             self.raw_count += 1
@@ -202,10 +163,7 @@ class Monitor:
         # 场次标识：日期 + 房间号（开播真实边界拿不到时的稳定标识）
         meta.setdefault("session_id", f"{meta.get('room_id', '')}_{time.strftime('%Y-%m-%d')}")
         meta["fetched_at"] = int(time.time())
-        tmp = self._meta_path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(meta, f, ensure_ascii=False, indent=2)
-        os.replace(tmp, self._meta_path)
+        atomic_json(self._meta_path, meta, indent=2)
 
     def read_room_meta(self) -> Dict[str, Any]:
         """读回已落盘的房间元数据（不存在/损坏返回 {}）。
@@ -213,24 +171,21 @@ class Monitor:
         用途：``client._fetch_room_info`` 在重连时判断「本次拿到的元数据质量是否更低」，
         避免用兜底值（房间页 HTML 正则）覆盖上一次 enter 接口拿到的好值。
         """
+        return self._read_meta("读取房间元数据失败（按空处理）: %s") or {}
+
+    def _read_meta(self, warning):
         if not os.path.exists(self._meta_path):
             return {}
         try:
             with open(self._meta_path, "r", encoding="utf-8") as f:
-                return json.load(f) or {}
+                return json.load(f)
         except Exception as e:
-            logger.warning("读取房间元数据失败（按空处理）: %s", e)
+            logger.warning(warning, e)
             return {}
 
     def patch_room_meta(self, **kwargs) -> None:
         """增量补写元数据（如首条消息时间）。文件不存在则先建骨架。"""
-        meta: Dict[str, Any] = {}
-        if os.path.exists(self._meta_path):
-            try:
-                with open(self._meta_path, "r", encoding="utf-8") as f:
-                    meta = json.load(f)
-            except Exception as e:
-                logger.warning("读取房间元数据失败，将覆盖: %s", e)
+        meta = self._read_meta("读取房间元数据失败，将覆盖: %s")
         meta.update(kwargs)
         self.write_room_meta(meta)
 

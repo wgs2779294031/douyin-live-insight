@@ -1,31 +1,8 @@
 #!/usr/bin/env python
-"""录制分片 → 主播原话 jsonl（主播原话工程化 · 第 2 步）。
+"""按主播与日期把已闭合 FLV 转为可恢复的 speech_<tag>_<date>.jsonl。
 
-输入：``data/audio_<tag>_<YYYY-MM-DD>/seg_NNNN.flv``（stream_recorder.py 产出，音频轨 only）
-输出：``data/speech_<tag>_<YYYY-MM-DD>.jsonl``，一行一句，**与弹幕 jsonl 同构**：
-
-    {"ts": 1792400201.4, "time": "2026-10-19 16:56:41", "text": "……", "dur": 3.2,
-     "tag": "研途-张老师团队", "seg": "seg_0001", "off": 12.5}
-
-- `ts` = 绝对墙钟秒（= 分片起始墙钟 + 句内偏移），和 danmu 的 ts 可直接对齐做交叉分析
-- `dur` = 该句时长（秒）
-- `off` = 在分片内的偏移（秒），需要回听原片时用 `seg`+`off`
-
-流程：分片 flv 直接喂 faster-whisper（PyAV 解码，内部统一到 16k mono）→ 落 jsonl；
-      解不动时才用 ffmpeg 抽 flac 兜底（本机 ffmpeg 是 QQ 浏览器裁剪版，无 pcm 编码器，不能出 wav）。
-幂等：写者发布的闭合来源、每片原子规范结果及可恢复的 speech 投影共同验证；
-      ``--force`` 新代次成功前保留旧结果和文本，未知旧数据保守拒写。
-
-模型：``--model`` 显式值优先；auto 时先用 ``WB_ASR_MODEL`` 指定的完整本地目录，
-      未设置时兼容旧目录 ``D:/wb-bin/models/faster-whisper-small`` / small 默认。
-      显式本地路径或环境目录无效/加载失败会报错，不静默回退联网下载。
-
-用法
-----
-    python scripts/transcribe_backfill.py --list                     # 看还有哪些没转
-    python scripts/transcribe_backfill.py --tag 框框看升学 --date 2026-10-19
-    python scripts/transcribe_backfill.py --all                      # 全部补齐
-    python scripts/transcribe_backfill.py --tag X --date Y --force   # 重做
+--list 和 --verify 仅读。--all 或 --tag/--date 补缺；--force 完成前保留旧结果。
+每句 ts 为分片墙钟加 off 秒，seg 指向原片，dur 为句长。模型选择见 load_model。
 """
 from __future__ import annotations
 
@@ -38,9 +15,10 @@ import subprocess
 import sys
 import tempfile
 import time
+from contextlib import suppress
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, List, Optional, Tuple
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -56,35 +34,17 @@ activate_customer_environment(CUSTOMER)
 
 # 模型缓存/下载走国内源（必须在 import huggingface_hub 之前设）
 os.environ.setdefault("HF_ENDPOINT", "https://hf-mirror.com")
-pass  # Use explicit HF_HOME or the standard Hugging Face cache.
 
 
 def _fix_stdio() -> None:
-    """Windows 下 stdout 默认按 locale（cp936）编码，`print("▶ ...")` 会直接抛
-    UnicodeEncodeError 把整个进程打断。
-
-    2026-10-26 实测：stream_recorder 的 `spawn_transcribe()` 起子进程时没传
-    PYTHONIOENCODING，子进程按 GBK 写日志 → 每场直播下播即转的任务**在打印第
-    一个 `▶` 时就崩了**，一天 5 场 643 MB 音频一片都没转出去，而日志里只留一行
-    traceback（外层只看到 exit=1）。
-
-    这里只放宽 errors（不换 encoding）：真控制台仍是 GBK，中文照常显示，
-    个别符号退化成 `?`；重定向到 utf-8 文件时行为不变。
-    """
+    """保留控制台编码，避免打印 GBK 不支持的状态符号时中断任务。"""
     for stream in (sys.stdout, sys.stderr):
-        try:
+        with suppress(AttributeError, ValueError, OSError):
             stream.reconfigure(errors="replace")   # type: ignore[attr-defined]
-        except (AttributeError, ValueError, OSError):
-            pass
 
 
 def _tee_log(path: Path) -> None:
-    """把 stdout/stderr 同时追加进日志文件。
-
-    计划任务改成直调 `python.exe` 后没有 shell 的 `>>` 重定向（原来靠
-    `transcribe_all.bat`，但那个 bat 里的中文路径写成了 GBK 乱码，`cd` 一直失败，
-    每天 02:30 的任务其实从未真正跑过）。有了 tee，不管谁调用都留得下日志。
-    """
+    """无 shell 重定向时也把 stdout 和 stderr 追加到日志。"""
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         fh = open(path, "a", encoding="utf-8", buffering=1)
@@ -97,18 +57,14 @@ def _tee_log(path: Path) -> None:
 
         def write(self, s: str) -> int:
             for st in self.streams:
-                try:
+                with suppress(Exception):
                     st.write(s)
-                except Exception:
-                    pass
             return len(s)
 
         def flush(self) -> None:
             for st in self.streams:
-                try:
+                with suppress(Exception):
                     st.flush()
-                except Exception:
-                    pass
 
         def isatty(self) -> bool:
             return False
@@ -131,10 +87,7 @@ def _release_run_lock() -> None:
 
 
 def _acquire_run_lock() -> bool:
-    """全局单实例锁：`--all` 是从 02:30 定时任务和「下播即转」两条路进来的，
-    两路撞上会同时写同一个 speech_*.jsonl / .transcribed.json，把进度文件写坏。
-    拿不到锁返回明确busy；--list / --verify 不占锁、不加载模型。
-    """
+    """定时任务与下播即转争用同一把锁，非阻塞。"""
     global _run_lock
     if _run_lock is not None:
         return False
@@ -179,16 +132,12 @@ def list_audio_dirs(tag: Optional[str] = None, date: Optional[str] = None) -> Li
             continue
         # audio_<tag>_<YYYY-MM-DD>
         try:
-            ddate = d.name[-10:]
+            dtag, ddate = dir_tag_date(d)
             datetime.strptime(ddate, "%Y-%m-%d")
         except Exception:
             continue
-        dtag = d.name[len("audio_"):-11]
-        if tag and dtag != tag:
-            continue
-        if date and ddate != date:
-            continue
-        out.append(d)
+        if (not tag or dtag == tag) and (not date or ddate == date):
+            out.append(d)
     return out
 
 
@@ -198,11 +147,7 @@ def dir_tag_date(d: Path) -> Tuple[str, str]:
 
 # ------------------------------------------------------------------ ffmpeg
 def extract_flac(ffmpeg: str, src: Path, dst: Path) -> bool:
-    """兜底抽音轨。
-
-    ⚠️ 不用 wav：本机可直接调用的 ffmpeg 来自 QQ 浏览器（--disable-everything 裁剪版），
-       **没有 pcm_s16le 编码器**，`-f wav` 必失败；flac 编码器在，且无损。
-    """
+    """兼容只有 FLAC 编码器的精简版 ffmpeg。"""
     cmd = [ffmpeg, "-y", "-hide_banner", "-loglevel", "error", "-i", str(src),
            "-vn", "-ac", "1", "-ar", "16000", "-f", "flac", str(dst)]
     try:
@@ -218,17 +163,22 @@ def extract_flac(ffmpeg: str, src: Path, dst: Path) -> bool:
 
 
 # ------------------------------------------------------------------ 转写
+MODEL_FILES = ("model.bin", "config.json", "tokenizer.json")
+
+
+def is_local_path(value: str) -> bool:
+    # C://models is a Windows path. Do not probe network or drive-relative URIs.
+    return (bool(value.strip()) and not value.startswith(("\\\\", "//"))
+            and (not re.match(r"^[A-Za-z][A-Za-z0-9+.-]*:", value) or bool(re.match(r"^[A-Za-z]:[\\/]", value))))
+
+
 def _local_model_directory(value: str, source: str) -> str:
-    # C://models is a local Windows drive path, not a URL scheme.
-    windows_absolute = re.match(r"^[A-Za-z]:[\\/]", value)
-    uri_scheme = re.match(r"^[A-Za-z][A-Za-z0-9+.-]*:", value)
-    if not value.strip() or value.startswith(("\\\\", "//")) or (uri_scheme and not windows_absolute):
+    if not is_local_path(value):
         raise ValueError("%s 必须指向本地模型目录，不能留空或使用网络地址" % source)
     try:
         directory = Path(value).expanduser()
         valid_directory = directory.is_dir()
-        required = ("model.bin", "config.json", "tokenizer.json")
-        missing = [name for name in required if not (directory / name).is_file()
+        missing = [name for name in MODEL_FILES if not (directory / name).is_file()
                    or (directory / name).stat().st_size == 0] if valid_directory else []
     except (OSError, ValueError, RuntimeError):
         raise ValueError("%s 本地模型目录无法访问，拒绝回退下载" % source) from None
@@ -257,16 +207,15 @@ def load_model(model_arg: str, device: str = "cpu", compute_type: str = "int8", 
     local_source = ""
     if model_arg == "auto":
         if "WB_ASR_MODEL" in os.environ:
-            local_source = "WB_ASR_MODEL"
-            path = _local_model_directory(os.environ[local_source].strip(), local_source)
+            path, local_source = os.environ["WB_ASR_MODEL"].strip(), "WB_ASR_MODEL"
         elif CUSTOMER:
-            local_source = "customer local model"
-            path = _local_model_directory(str(LOCAL_MODEL), local_source)
+            path, local_source = str(LOCAL_MODEL), "customer local model"
         else:
             path = str(LOCAL_MODEL) if LOCAL_MODEL.exists() else "small"
     elif _is_explicit_local_model(model_arg):
         local_source = "--model"
-        path = _local_model_directory(model_arg, local_source)
+    if local_source:
+        path = _local_model_directory(path, local_source)
     from faster_whisper import WhisperModel
     log("加载模型 %s（%s/%s）…" % (path, device, compute_type))
     t0 = time.time()
@@ -286,29 +235,21 @@ def load_model(model_arg: str, device: str = "cpu", compute_type: str = "int8", 
 
 
 def decode_audio_16k_mono(path: Path):
-    """自己解码成 16k mono float32 —— 不走 faster_whisper.decode_audio。
-
-    ⚠️ faster-whisper 1.2.1 调用 `av.open(..., metadata_errors="ignore")`，PyAV 19 已删这个
-       参数（TypeError）。而 av 14 没有 cp313 轮子（要从源码编）。→ 自己用 PyAV 解码，
-       版本无关，顺手省掉一次临时文件。
-    """
+    """直接用 PyAV 解码为单声道 16k float32，兼容不再支持 metadata_errors 的版本。"""
     import av
     import numpy as np
 
-    pcm_parts = []
     with av.open(str(path)) as container:
         if not container.streams.audio:
             raise RuntimeError("无音频轨")
-        stream = container.streams.audio[0]
         res = av.AudioResampler(format="s16", layout="mono", rate=16000)
-        for frame in container.decode(stream):
-            for out in res.resample(frame):
-                pcm_parts.append(out.to_ndarray().reshape(-1))
-        try:
-            for out in res.resample(None):
-                pcm_parts.append(out.to_ndarray().reshape(-1))
-        except Exception:
-            pass
+
+        def samples(frame):
+            return (out.to_ndarray().reshape(-1) for out in res.resample(frame))
+
+        pcm_parts = [part for frame in container.decode(container.streams.audio[0]) for part in samples(frame)]
+        with suppress(Exception):
+            pcm_parts.extend(samples(None))
     if not pcm_parts:
         raise RuntimeError("解不出音频帧")
     pcm = np.concatenate(pcm_parts)
@@ -355,7 +296,21 @@ def transcribe_audio(model, path: Path, prompt: str = DEFAULT_PROMPT):
     return out, audio_sec
 
 
-# ------------------------------------------------------------------ 主流程
+def recognize_with_fallback(model, source, *args, ffmpeg, temp_dir):
+    """主进程和补录共用解码流程。仅在直接识别失败后查找 ffmpeg、创建临时文件。"""
+    try:
+        return transcribe_audio(model, source, *args)
+    except Exception as error:
+        executable = ffmpeg(error)
+        if not executable:
+            raise RuntimeError("ffmpeg 兜底不可用或抽取失败") from error
+        with tempfile.TemporaryDirectory(prefix="decode-", dir=temp_dir()) as work:
+            target = Path(work) / "audio.flac"
+            if not extract_flac(executable, source, target):
+                raise RuntimeError("ffmpeg 兜底不可用或抽取失败") from error
+            return transcribe_audio(model, target, *args)
+
+
 class TranscriptionError(RuntimeError):
     def __init__(self, completed: int, failed: List[str]) -> None:
         self.completed = completed
@@ -387,47 +342,50 @@ def _directory_status(folder):
 
 def transcribe_dir(model, d: Path, ffmpeg: Optional[str], force: bool, model_name: str,
                   prompt: str = DEFAULT_PROMPT) -> int:
-    # Also protect direct Python callers. FileLock is reentrant in the CLI's
-    # owning thread, using the same permanent global sidecar in every entry.
-    lock = FileLock(DATA / ".transcribe.run", timeout=0)
-    if not lock.acquire(blocking=False):
-        raise durable.WriterBusy("busy")
-    try:
-        status = _directory_status(d)
-        completed, failed = 0, []
+    lazy = isinstance(model, _LazyModel)
 
-        def recognize(path):
-            actual_model = model.get() if isinstance(model, _LazyModel) else model
-            try:
-                return transcribe_audio(actual_model, path, prompt)
-            except Exception as error:
-                log("  ⚠️ 直接解码失败（%s），转 ffmpeg 兜底" % str(error)[:80])
-                fallback = find_ffmpeg() if isinstance(model, _LazyModel) else ffmpeg
-                with tempfile.TemporaryDirectory(prefix="tr_", dir=str(d)) as td:
-                    flac = Path(td) / "a.flac"
-                    if not fallback or not extract_flac(fallback, path, flac):
-                        raise RuntimeError("ffmpeg 兜底不可用或抽取失败") from error
-                    return transcribe_audio(actual_model, flac, prompt)
+    def fallback(error):
+        log("  ⚠️ 直接解码失败（%s），转 ffmpeg 兜底" % str(error)[:80])
+        return find_ffmpeg() if lazy else ffmpeg
 
-        for item in status:
+    def recognize(path):
+        return recognize_with_fallback(model.get() if lazy else model, path, prompt,
+                                       ffmpeg=fallback, temp_dir=lambda: d)
+
+    with durable.writer(DATA):
+        completed, failed, repairs = 0, [], []
+        for item in _directory_status(d):
             name = item["name"]
+            if not force and item["audio_cleaned"] and item["state"] == "projection_pending":
+                # Only the directory projection needs repair. Recheck the cleanup proof afterwards.
+                repairs.append(name)
+                continue
             result = durable.process_segment(DATA, d, name, recognize, model_name, force=force)
             completed += bool(result.get("completed_now"))
-            if result.get("state") not in ("completed", "reused"):
+            if result.get("state") not in durable.ACCEPTED_STATES:
                 failed.append(name)
                 log("  ✗ %s: %s" % (name, result.get("reason", result.get("state", "unknown"))))
         try:
             projection = durable.rebuild_projection(DATA, d)
             if not projection.get("projection_ready"):
                 failed.append("projection:" + projection.get("reason", "unconfirmed"))
-        except (OSError, ValueError, durable.ResultError) as error:
+            else:
+                for name in repairs:
+                    if not durable.cleaned_history(durable.validate_success(DATA, d, name)):
+                        failed.append(name)
+        except (OSError, ValueError) as error:
             failed.append("projection:" + str(error))
         if failed:
             raise TranscriptionError(completed, failed)
         log("  ✓ 本次提交%d片，兼容投影已验证；未提交片不计成功" % completed)
         return completed
-    finally:
-        lock.release()
+
+
+def _print_status(item, directory=None):
+    """The read-only commands share one public row and one completion rule."""
+    row = {key: value for key, value in item.items() if key != "closed"}
+    print(json.dumps(row if directory is None else dict(directory=directory, **row), ensure_ascii=False))
+    return item["history_usable"] is True
 
 
 def verify_speech(tag: Optional[str], date: Optional[str]) -> int:
@@ -437,12 +395,10 @@ def verify_speech(tag: Optional[str], date: Optional[str]) -> int:
         folder_tag, folder_date = dir_tag_date(folder)
         known.add("speech_%s_%s.jsonl" % (folder_tag, folder_date))
         try:
-            status = _directory_status(folder)
-            for item in status:
-                print(json.dumps({key: value for key, value in item.items() if key != "closed"}, ensure_ascii=False))
-                ok = ok and bool(item.get("result_committed") and item.get("projection_ready")
-                                 and item.get("current_result"))
-        except (OSError, ValueError, durable.ResultError) as error:
+            for item in _directory_status(folder):
+                if not _print_status(item):
+                    ok = False
+        except (OSError, ValueError) as error:
             print("来源/结果无法验证：%s" % error)
             ok = False
     for path in DATA.glob("speech_*.jsonl"):
@@ -480,13 +436,11 @@ def main() -> int:
         for d in dirs:
             try:
                 status = _directory_status(d)
-            except (OSError, ValueError, durable.ResultError) as exc:
+            except (OSError, ValueError) as exc:
                 log("无法列出来源/结果状态（材料保留）：%s" % exc)
                 return 1
             for item in status:
-                print(json.dumps(dict(directory=d.name, **{key: value for key, value in item.items() if key != "closed"}), ensure_ascii=False))
-                total_pending += not bool(item.get("result_committed") and item.get("projection_ready")
-                                          and item.get("current_result"))
+                total_pending += not _print_status(item, directory=d.name)
         print("未确认完成合计 %d 片（含来源未知/投影待恢复；不自动派发）" % total_pending)
         return 0
 
@@ -518,7 +472,7 @@ def main() -> int:
             except durable.WriterBusy:
                 log("busy: 未取得全局writer，无完成结论")
                 return 3
-            except (OSError, ValueError, durable.ResultError) as exc:
+            except (OSError, ValueError) as exc:
                 failed_dirs += 1
                 log("  ✗ 转写未完成，原进度保留：%s" % exc)
         if failed_dirs:

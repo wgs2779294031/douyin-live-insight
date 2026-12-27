@@ -157,6 +157,11 @@ def test_strict_get_parameters_and_methods_are_rejected_before_not_ready(boards)
 def test_not_ready_gets_have_zero_initialization_discovery_or_business_effect(boards, monkeypatch):
     from scripts import material_facts, transcript_results as results
     item = boards()
+    # Only the GET handlers may touch this tree during the comparison. The
+    # independent SSE poller locks the first byte of the roster sidecar on Windows.
+    item.broadcaster.stop()
+    item.broadcaster._thread.join(2)
+    assert not item.broadcaster._thread.is_alive()
     before = bytes_under(Path(item.context["data"]).parent)
     def forbidden(*_args, **_kwargs):
         raise AssertionError("GET caused initialization/discovery/business action")

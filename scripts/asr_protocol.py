@@ -1,35 +1,32 @@
 """Small file protocol for the one customer ASR lane, never a task ledger."""
 from __future__ import annotations
 
-import json
 import hashlib
-import math
 import os
 from pathlib import Path
 import stat
 import uuid
 
-from scripts import audio_segments as audio
-from scripts.backfill_tasks import process_identity, process_parent_pid
+from scripts import audio_segments as audio, record_io
+from scripts.process_info import process_identity, process_parent_pid
 from scripts.local_context import role_receipt_path
 from scripts.local_process import same_identity
+from scripts.record_io import identity_valid
 
 ROLE = "asr:global"
 MAX_RECORD = 65536
 
 
-class ProtocolError(ValueError):
-    def __init__(self, reason):
-        self.reason = reason
-        super().__init__(reason)
+class ProtocolError(record_io.RecordError):
+    pass
+
+
+_require = ProtocolError.require
 
 
 def valid_boot_identity(value):
-    return (isinstance(value, dict) and set(value) == {"schema", "kind", "installation", "counter"}
-            and type(value.get("schema")) is int and value["schema"] == 1
-            and value.get("kind") == "windows_boot"
-            and isinstance(value.get("installation"), str) and len(value["installation"]) == 64
-            and all(character in "0123456789abcdef" for character in value["installation"])
+    return (record_io.has_schema(value, "windows_boot") and set(value) == {"schema", "kind", "installation", "counter"}
+            and record_io.valid_hex(value.get("installation"))
             and type(value.get("counter")) is int and 0 <= value["counter"] <= 0xffffffff)
 
 
@@ -80,72 +77,35 @@ def paths(context):
 
 def ensure(context, expected_scope=None):
     scope = audio.data_scope(context["data"])
-    if expected_scope is not None and scope != expected_scope:
-        raise ProtocolError("data_scope_changed")
+    _require(expected_scope is None or scope == expected_scope, "data_scope_changed")
     for path in (Path(context["data"]) / ".local_app", paths(context)["directory"], paths(context)["ready"].parent):
-        if audio.data_scope(context["data"]) != scope:
-            raise ProtocolError("data_scope_changed")
+        _require(audio.data_scope(context["data"]) == scope, "data_scope_changed")
         audio._no_links(path.parent)
         path.mkdir(exist_ok=True)
         audio._no_links(path)
-        if not stat.S_ISDIR(path.lstat().st_mode):
-            raise ProtocolError("runtime_path_unavailable")
+        _require(stat.S_ISDIR(path.lstat().st_mode), "runtime_path_unavailable")
     return scope
 
 
 def read_record(path, limit=MAX_RECORD):
     try:
-        path = Path(path)
-        info = audio._regular(path)
-        if info.st_size > limit:
-            raise ProtocolError("record_too_large")
-        signature = audio._signature(info)
-        with path.open("rb") as stream:
-            if audio._signature(os.fstat(stream.fileno())) != signature:
-                raise ProtocolError("record_unavailable")
-            raw = stream.read(limit + 1)
-            if len(raw) > limit or audio._signature(os.fstat(stream.fileno())) != signature:
-                raise ProtocolError("record_unavailable")
-        if audio._signature(audio._regular(path)) != signature:
-            raise ProtocolError("record_unavailable")
-        value = json.loads(raw, object_pairs_hook=_unique, parse_constant=_invalid)
-        if not isinstance(value, dict):
-            raise ProtocolError("record_unavailable")
+        raw = record_io.read_bytes(Path(path), audio._regular, limit, ProtocolError("record_unavailable"),
+                                   oversized=ProtocolError("record_too_large"))
+        value = record_io.decode(raw, ProtocolError("record_unavailable"))
+        _require(isinstance(value, dict), "record_unavailable")
         return value
     except FileNotFoundError:
         return None
+    except ProtocolError:
+        raise
     except (OSError, ValueError) as error:
-        if isinstance(error, ProtocolError):
-            raise
         raise ProtocolError("record_unavailable") from error
 
 
-def _unique(pairs):
-    value = {}
-    for key, item in pairs:
-        if key in value:
-            raise ProtocolError("record_unavailable")
-        value[key] = item
-    return value
-
-
-def _invalid(_value):
-    raise ProtocolError("record_unavailable")
-
-
 def write_record(path, value):
-    # audio.atomic_json adds the final newline and verifies its exact JSON value.
-    if len(json.dumps(value, ensure_ascii=False, sort_keys=True, allow_nan=False,
-                      separators=(",", ":")).encode("utf-8")) + 1 > MAX_RECORD:
-        raise ProtocolError("record_too_large")
+    # audio.atomic_json includes one trailing newline.
+    _require(len(record_io.json_bytes(value)) + 1 <= MAX_RECORD, "record_too_large")
     audio.atomic_json(path, value)
-
-
-def identity_valid(value):
-    return (isinstance(value, dict) and value.get("state") == "alive"
-            and type(value.get("pid")) is int and value["pid"] > 0
-            and type(value.get("created")) in (int, float)
-            and math.isfinite(value["created"]) and value["created"] > 0)
 
 
 def envelope(context, nonce, parent, worker, kind, scope=None):
@@ -158,8 +118,7 @@ def envelope(context, nonce, parent, worker, kind, scope=None):
 
 
 def valid_envelope(value, kind):
-    return (isinstance(value, dict) and type(value.get("schema")) is int and value["schema"] == 1
-            and value.get("kind") == kind and value.get("role") == ROLE
+    return (record_io.has_schema(value, kind) and value.get("role") == ROLE
             and isinstance(value.get("instance_id"), str) and bool(value["instance_id"])
             and isinstance(value.get("nonce"), str) and 0 < len(value["nonce"]) <= 128
             and isinstance(value.get("scope"), dict) and identity_valid(value.get("parent"))
@@ -211,8 +170,8 @@ def permission(context, nonce, parent, worker, scope=None):
             return "unknown"
         app_stop = read_record(Path(context["data"]) / ".local_app/application-stop.json", 4096)
         if app_stop is not None:
-            if (type(app_stop.get("schema")) is not int or app_stop["schema"] != 1
-                    or app_stop.get("action") != "stop" or not isinstance(app_stop.get("instance_id"), str)
+            if (not record_io.has_schema(app_stop) or app_stop.get("action") != "stop"
+                    or not isinstance(app_stop.get("instance_id"), str)
                     or not app_stop["instance_id"] or not identity_valid({"state": "alive",
                         "pid": app_stop.get("pid"), "created": app_stop.get("created")})):
                 return "unknown"
@@ -255,7 +214,7 @@ def scope_from_environment():
         raw = os.environ["DY_ASR_SCOPE"]
         if len(raw.encode("utf-8")) > MAX_RECORD:
             raise ValueError
-        scope = json.loads(raw, object_pairs_hook=_unique, parse_constant=_invalid)
+        scope = record_io.decode(raw, ProtocolError("record_unavailable"))
         if (not isinstance(scope, dict) or set(scope) != {"path", "dev", "ino"}
                 or not isinstance(scope["path"], str) or not scope["path"]
                 or type(scope["dev"]) is not int or scope["dev"] < 0

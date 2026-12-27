@@ -116,7 +116,7 @@ def test_config_deadline_does_not_write_and_next_edit_can_resume(tmp_path, monke
 
 
 def test_room_config_waits_for_main_edit_then_reads_fresh_snapshot(tmp_path, monkeypatch):
-    monkeypatch.setattr(watch_anchor_live, "ROOT", tmp_path)
+    monkeypatch.setattr(watch_anchor_live, "DATA", tmp_path / "data")
     config = tmp_path / "config.json"
     config.write_text('{"llm": {"daily_token_budget": 1}, "web_rid": "old"}', encoding="utf-8")
     started = threading.Event()
@@ -142,7 +142,7 @@ def test_room_config_waits_for_main_edit_then_reads_fresh_snapshot(tmp_path, mon
 
 
 def test_room_config_failed_replace_preserves_existing_copy(tmp_path, monkeypatch):
-    monkeypatch.setattr(watch_anchor_live, "ROOT", tmp_path)
+    monkeypatch.setattr(watch_anchor_live, "DATA", tmp_path / "data")
     config = tmp_path / "config.json"
     config.write_text('{"llm": {"enabled": false}}', encoding="utf-8")
     derived = watch_anchor_live.make_config("old-room", "synthetic", False, config)

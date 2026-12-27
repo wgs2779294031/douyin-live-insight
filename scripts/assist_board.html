@@ -116,6 +116,12 @@ function hideLogin(){
   $("#loginErr").textContent="";
   $("#password").value="";
 }
+function clearSession(){
+  if(ES){ES.close();ES=null;}
+  ME=null;
+  $("#who").textContent="";
+  $("#logoutBtn").hidden=true;
+}
 $("#loginForm").addEventListener("submit", async ev=>{
   ev.preventDefault();
   const btn=$("#loginBtn");
@@ -136,8 +142,8 @@ $("#loginForm").addEventListener("submit", async ev=>{
 });
 $("#logoutBtn").addEventListener("click", async ()=>{
   try{ await fetch("/api/logout",{method:"POST"}); }catch(e){}
-  if(ES){ES.close();ES=null;}
-  ME=null; SNAP=null; $("#who").textContent=""; $("#logoutBtn").hidden=true;
+  clearSession();
+  SNAP=null;
   $("#main").innerHTML=""; $("#tabs").innerHTML="";
   showLogin("已退出");
 });
@@ -161,8 +167,7 @@ function startSSE(){
     try{
       const r=await fetch("/api/me",{cache:"no-store"});
       if(!r.ok){
-        if(ES){ES.close();ES=null;}
-        ME=null; $("#who").textContent=""; $("#logoutBtn").hidden=true;
+        clearSession();
         showLogin("登录已过期，请重新登录");
       }
     }catch(e){}
@@ -179,6 +184,11 @@ async function boot(){
 }
 
 // ---------------- 渲染 ----------------
+function kpi(label,value,hint,tone=""){
+  const cls=tone?"v "+tone:"v";
+  return '<div class="kpi"><div class="k">'+label+'</div><div class="'+cls+'">'+value+'</div><div class="s">'+hint+'</div></div>';
+}
+const events = [["danmaku","弹幕"],["enter","进入"],["like","点赞"],["gift","礼物"]];
 function render(){
   if(!SNAP) return;
   const tags=SNAP.tags||[];
@@ -215,14 +225,10 @@ function render(){
   const hovering=oldFeed?oldFeed.dataset.hover==="1":false;
 
   const cold=t.cold||{state:"normal",lines:[]};
-  let coldHtml;
-  if(cold.state==="cold"){
-    coldHtml='<div class="k">冷场预警</div><div class="v">冷场中</div>'
-      +'<div class="coldlines">'+(cold.lines||[]).map(l=>esc(l)).join("<br>")+'</div>';
-  }else{
-    coldHtml='<div class="k">冷场预警</div><div class="v">正常</div>'
-      +'<div class="s">'+(cold.ts?('上次冷场 '+fmtT(cold.ts)):'今日暂无冷场事件')+'</div>';
-  }
+  const isCold=cold.state==="cold";
+  const coldHtml='<div class="k">冷场预警</div><div class="v">'+(isCold?'冷场中':'正常')+'</div>'
+    +(isCold?'<div class="coldlines">'+(cold.lines||[]).map(esc).join("<br>")+'</div>'
+      :'<div class="s">'+(cold.ts?('上次冷场 '+fmtT(cold.ts)):'今日暂无冷场事件')+'</div>');
   const qa=(t.questions||[]).map(q=>
     '<li><span class="q">'+esc(q.topic||"—")+'</span><span class="c">×'+(q.count||0)+'</span>'
     +((q.examples&&q.examples.length)?'<div class="ex">如：'+esc(q.examples[0])+'</div>':"")+'</li>').join("")
@@ -235,15 +241,14 @@ function render(){
 
   $("#main").innerHTML=
    '<div class="kpis">'
-   +'<div class="kpi"><div class="k">当前在线</div><div class="v online">'+fmtN(t.online)+'</div><div class="s">'+esc(t.live[1])+'</div></div>'
-   +'<div class="kpi"><div class="k">今日累计观看 PV</div><div class="v">'+fmtN(t.total_pv)+'</div><div class="s">来源 stats 流 room_user_seq</div></div>'
-   +'<div class="kpi"><div class="k">弹幕流速</div><div class="v">'+t.rate_per_min+'</div><div class="s">条/分 · 近5分钟均值</div></div>'
-   +'<div class="kpi '+(cold.state==="cold"?"cold-bad":"cold-ok")+'">'+coldHtml+'</div>'
+   +kpi("当前在线",fmtN(t.online),esc(t.live[1]),"online")
+   +kpi("今日累计观看 PV",fmtN(t.total_pv),"来源 stats 流 room_user_seq")
+   +kpi("弹幕流速",t.rate_per_min,"条/分 · 近5分钟均值")
+   +'<div class="kpi '+(isCold?"cold-bad":"cold-ok")+'">'+coldHtml+'</div>'
    +'</div>'
    +'<div class="panel trend"><h3>在线人数走势（近120s）</h3>'+trend(t.online_series,SNAP.now_ts)+'</div>'
    +'<div class="strip">'
-   +'<span>弹幕<b>'+fmtN(t.totals.danmaku)+'</b></span><span>进入<b>'+fmtN(t.totals.enter)+'</b></span>'
-   +'<span>点赞<b>'+fmtN(t.totals.like)+'</b></span><span>礼物<b>'+fmtN(t.totals.gift)+'</b></span>'
+   +events.map(([key,label])=>'<span>'+label+'<b>'+fmtN(t.totals[key])+'</b></span>').join("")
    +(t.portrait_ts?'<span>画像快照<b>'+fmtT(t.portrait_ts)+'</b></span>':'')
    +'</div>'
    +'<div class="cols">'

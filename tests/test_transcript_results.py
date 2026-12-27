@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import sys
 import threading
 
 import pytest
@@ -230,25 +231,61 @@ def test_projection_replace_failure_preserves_old_output_and_new_result(day, mon
     assert not list(data.glob("*.tmp"))
 
 
+def deny_replace(day, monkeypatch, blocked):
+    replace = results.os.replace
+    def fail(source, target):
+        if Path(target) == blocked:
+            raise PermissionError("generated replace failure")
+        return replace(source, target)
+    with monkeypatch.context() as patch:
+        patch.setattr(results.os, "replace", fail)
+        with pytest.raises(PermissionError, match="generated replace failure"):
+            results.rebuild_projection(*day)
+
+
 def test_projection_receipt_failure_keeps_recoverable_owned_output(day, monkeypatch):
     data, folder = day
     name = committed(day)
     speech, receipt, pending = results.projection_paths(data, folder)
-    replace = results.os.replace
-    def fail(source, target):
-        if Path(target) == receipt:
-            raise PermissionError("generated receipt failure")
-        return replace(source, target)
-    with monkeypatch.context() as patch:
-        patch.setattr(results.os, "replace", fail)
-        with pytest.raises(PermissionError):
-            results.rebuild_projection(data, folder)
+    deny_replace(day, monkeypatch, receipt)
     assert speech.exists() and pending.exists() and not receipt.exists()
     assert not results.validate_success(data, folder, name)["cleanup_eligible"]
     assert results.process_segment(data, folder, name, never, "model")["state"] == "reused"
     results.rebuild_projection(data, folder)
     assert results.validate_success(data, folder, name)["cleanup_eligible"]
     assert not pending.exists()
+
+
+def test_repeated_publication_failures_keep_first_text_recoverable(day, monkeypatch):
+    first = committed(day)
+    speech, receipt, pending = results.projection_paths(*day)
+    deny_replace(day, monkeypatch, receipt)
+    previous = speech.read_bytes()
+    second = committed(day)
+    # The sole evidence for the first output must survive an interrupted second publish.
+    deny_replace(day, monkeypatch, speech)
+    assert speech.read_bytes() == previous
+    assert not results.validate_success(*day, second)["cleanup_eligible"]
+    assert results.rebuild_projection(*day)["rows"] == 2
+    assert not pending.exists() and not list(day[0].rglob("*.tmp"))
+    assert [json.loads(line)["seg"] for line in speech.read_bytes().splitlines()] == [
+        Path(first).stem, Path(second).stem]
+    for name in (first, second):
+        assert results.process_segment(*day, name, never, "moved-model")["state"] == "reused"
+        assert results.validate_success(*day, name)["cleanup_eligible"]
+
+
+def test_unrecognized_first_output_cannot_be_promoted_to_receipt(day, monkeypatch):
+    name = committed(day)
+    speech, receipt, pending = results.projection_paths(*day)
+    deny_replace(day, monkeypatch, receipt)
+    proof = pending.read_bytes()
+    speech.write_bytes(b"unrecognized older text\n")
+    with pytest.raises(results.ResultError, match="legacy_conflict"):
+        results.rebuild_projection(*day)
+    assert not receipt.exists() and pending.read_bytes() == proof
+    assert not results.validate_success(*day, name)["cleanup_eligible"]
+    assert speech.read_bytes() == b"unrecognized older text\n"
 
 
 @pytest.mark.parametrize("damage", ["projection_truncated", "projection_missing", "result_truncated", "result_replaced", "source_replaced"])
@@ -306,6 +343,34 @@ def test_missing_audio_preserves_result_and_text_but_cannot_redo_or_cleanup(day)
     assert results.process_segment(data, folder, name, never, "model", force=True)["state"] == "source_unconfirmed"
     results.rebuild_projection(data, folder)
     assert speech.read_bytes() == previous
+
+
+@pytest.mark.parametrize("reason", ["source_missing", "source_changed"])
+def test_cli_and_directory_reject_unexplained_audio_loss_with_intact_text(day, monkeypatch, capsys, reason):
+    from scripts import transcribe_backfill as tb
+
+    data, folder = day
+    name = committed(day)
+    results.rebuild_projection(*day)
+    source = folder / name
+    retained = source.rename(source.with_suffix(".retained"))
+    if reason == "source_changed":
+        source.write_bytes(retained.read_bytes())
+        info = retained.stat()
+        os.utime(source, ns=(info.st_atime_ns, info.st_mtime_ns))
+    before = {path: path.read_bytes() for path in data.rglob("*") if path.is_file()}
+    item, = results.directory_status(*day)
+    assert item["current_result"] and item["projection_ready"] and not item["history_usable"]
+    assert item["state"] == item["reason"] == reason
+    monkeypatch.setattr(tb, "DATA", data)
+    monkeypatch.setattr(sys, "argv", ["transcribe_backfill", "--verify"])
+    assert tb.main() == 1
+    assert json.loads(capsys.readouterr().out)["state"] == reason
+    monkeypatch.setattr(sys, "argv", ["transcribe_backfill", "--list"])
+    assert tb.main() == 0
+    row, summary = capsys.readouterr().out.splitlines()
+    assert json.loads(row)["state"] == reason and "未确认完成合计 1 片" in summary
+    assert before == {path: path.read_bytes() for path in data.rglob("*") if path.is_file()}
 
 
 def test_valid_no_speech_is_success_but_small_or_undecoded_is_not(day):
@@ -464,3 +529,27 @@ def test_replaced_old_result_cannot_roll_back_a_published_force_generation(day, 
         results.rebuild_projection(data, folder)
     assert speech.read_bytes() == published
     assert not results.validate_success(data, folder, name)["cleanup_eligible"]
+
+
+@pytest.mark.parametrize("field", ["audio_seconds", "timestamp"])
+def test_oversized_result_time_never_authorizes_projection_or_cleanup(day, field):
+    name = committed(day)
+    results.rebuild_projection(*day)
+    speech, receipt, _ = results.projection_paths(*day)
+    published = speech.read_bytes(), receipt.read_bytes()
+    path = results.result_path(*day, name)
+    value = audio.read_json(path)
+    value.pop("checksum")
+    if field == "audio_seconds":
+        value["audio_seconds"] = 10 ** 400
+    else:
+        # A finite, exactly representable value outside the native time range.
+        offset = 2 ** 70
+        value["rows"][0].update(off=offset, ts=float(value["source"]["start_ts"]) + offset)
+    results._atomic(path, results._seal(value))
+    status = results.validate_success(*day, name)
+    assert status["reason"] == "result_invalid" and not status["cleanup_eligible"]
+    assert not status["current_result"] and not status["projection_ready"]
+    with pytest.raises(results.ResultError, match="result_invalid"):
+        results.rebuild_projection(*day)
+    assert (speech.read_bytes(), receipt.read_bytes()) == published

@@ -1,21 +1,10 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
-"""事后批量画像：重放落盘弹幕 → 规则快照 → LLM 画像 → portrait jsonl。
+"""重放冻结的弹幕文件，通过实时分析器和无主播卡的 PortraitService 生成画像。
 
-用途：事后按需对指定主播标签/日期的已有弹幕生成画像。
-  与实时版**同构**：同一 DanmuAnalyzer.get_snapshot() 快照、同一
-  PortraitService（含匿名化/normalize）；新任务行带
-  {"ts","task_id","room_tag","purpose","portrait"}，兼容原有画像读取。
-
-要点：
-- 走 LLMRouter并沿用既有token账本、门禁和metrics，不据此推断金额；
-- 每 --every 秒一个画像点；冷场窗口弹幕数 < --min-danmaku 的点跳过
-  （对齐实时版空窗熔断 portrait_min_danmaku）；
-- --max-calls限制每个任务的generate调用数，不代表HTTP尝试数或金额；
-- 标准CLI/API通过TaskStore按物理tag/日期互斥，普通请求复用耐久任务结果；
-- 输入一次读取冻结SHA/范围；--force新建独立run并追加归属行，保留旧输出；
-- 旧纯内存backfill_tag helper仅供兼容测试，不是标准接单/成功判定入口；
-- 无人设路径（竞品号无 anchor profile，与实时无人设 prompt 逐字符一致）。
+标准 CLI/API 由 TaskStore 互斥和记账，保留模型门禁、预算与 metrics。
+--max-calls 限制 generate 次数，--force 新建任务并追加归属行，不覆盖历史。
+backfill_tag 仅保留旧式调用兼容，不负责耐久任务的成功判定。
 
 用法：
   python scripts/portrait_backfill.py --tag synthetic --date 2026-10-12
@@ -27,28 +16,52 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import math
 import os
 import sys
 import time
 import uuid
-from datetime import date as CalendarDate
+from collections import deque
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from types import SimpleNamespace
+from typing import Any, Dict, List
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
 
 import analyzer as az  # noqa: E402
+from backfill_tasks import DEFAULT_PARAMETERS, valid_day  # noqa: E402
 from file_lock import file_lock  # noqa: E402
+from llm_client import PROVIDER_FIELDS  # noqa: E402
+from scripts.record_io import finite  # noqa: E402
 from llm_service import (  # noqa: E402
-    DailyJsonlWriter, LLMConfig, PortraitService, load_llm_config,
+    DailyJsonlWriter, LLMConfig, PortraitService, close_llm_resources, load_llm_config,
 )
 
-DEFAULT_EVERY = 120          # 画像点间隔（秒），对齐实时 portrait_interval_seconds
-DEFAULT_MIN_DANMAKU = 1      # 冷场窗口弹幕下限，对齐实时 portrait_min_danmaku
-DEFAULT_MAX_CALLS = 40       # 单任务generate上限，不代表HTTP尝试数
+DEFAULT_EVERY = DEFAULT_PARAMETERS["every"]  # 画像点间隔（秒），对齐实时 portrait_interval_seconds
+DEFAULT_MIN_DANMAKU = DEFAULT_PARAMETERS["min_danmaku"]  # 冷场窗口弹幕下限，对齐实时 portrait_min_danmaku
+DEFAULT_MAX_CALLS = DEFAULT_PARAMETERS["max_calls"]  # 单任务generate上限，不代表HTTP尝试数
+
+
+def _parse_records(text, *, legacy=False):
+    """旧入口先去空白，并保留其接受布尔值和非有限时间戳的历史行为。"""
+    records, invalid = [], 0
+    parse_errors = json.JSONDecodeError if legacy else (ValueError, TypeError)
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        try:
+            record = json.loads(line.strip() if legacy else line)
+        except parse_errors:
+            record = None
+        ts = record.get("ts") if isinstance(record, dict) else None
+        valid = isinstance(ts, (int, float)) if legacy else finite(ts)
+        if valid:
+            records.append(record)
+        else:
+            invalid += 1
+    records.sort(key=lambda item: item["ts"])
+    return records, invalid
 
 
 def _snapshot_input(data_dir: Path, tag: str, date: str):
@@ -59,21 +72,7 @@ def _snapshot_input(data_dir: Path, tag: str, date: str):
         missing = False
     except FileNotFoundError:
         raw, missing = b"", True
-    records, invalid = [], 0
-    for line in raw.decode("utf-8-sig", errors="replace").splitlines():
-        if not line.strip():
-            continue
-        try:
-            record = json.loads(line)
-        except (ValueError, TypeError):
-            invalid += 1
-            continue
-        ts = record.get("ts") if isinstance(record, dict) else None
-        if type(ts) not in (int, float) or not math.isfinite(ts):
-            invalid += 1
-            continue
-        records.append(record)
-    records.sort(key=lambda item: item["ts"])
+    records, invalid = _parse_records(raw.decode("utf-8-sig", errors="replace"))
     return records, {
         "input_ref": name, "captured_at": time.time(), "missing": missing,
         "sha256": hashlib.sha256(raw).hexdigest(), "bytes": len(raw),
@@ -83,54 +82,47 @@ def _snapshot_input(data_dir: Path, tag: str, date: str):
     }
 
 
-def _replay_windows(records, every):
-    analyzer = az.DanmuAnalyzer(az.AnalyzerConfig())
+def _window_ends(analyzer, records, every):
     last_snapshot = None
     for record in records:
         try:
             analyzer.feed(record)
         except Exception:
-            continue
+            continue  # 单条坏记录不影响整体重放
         ts = record["ts"]
-        if last_snapshot is None:
-            last_snapshot = ts
-        elif ts - last_snapshot >= every:
-            last_snapshot = ts
-            yield ts, analyzer.get_snapshot()
+        if last_snapshot is not None:
+            if ts - last_snapshot < every:
+                continue
+            yield ts
+        last_snapshot = ts  # 对齐实时「首窗不推」
+
+
+def _replay_windows(records, every, *, minimum=None, maximum=None):
+    """冻结完整时间范围。过冷和超出调用上限的窗口只记录时间，不持有完整快照。"""
+    analyzer = az.DanmuAnalyzer(az.AnalyzerConfig())
+    eligible = 0
+    for ts in _window_ends(analyzer, records, every):
+        snapshot = None
+        if maximum is None or eligible < maximum:
+            sample = analyzer.get_snapshot()
+            if minimum is None or _cold_count(sample) >= minimum:
+                snapshot = sample
+                eligible += 1
+        yield ts, snapshot
 
 
 def _dates_for_tag(data_dir, tag):
     prefix = f"danmu_douyin_{tag}_"
-    dates = []
-    for path in data_dir.glob("danmu_douyin_*.jsonl"):
-        if not path.stem.startswith(prefix):
-            continue
-        suffix = path.stem[len(prefix):]
-        try:
-            if CalendarDate.fromisoformat(suffix).isoformat() == suffix:
-                dates.append(suffix)
-        except ValueError:
-            continue
-    return dates
+    suffixes = (path.stem[len(prefix):] for path in data_dir.glob("danmu_douyin_*.jsonl")
+                if path.stem.startswith(prefix))
+    return [suffix for suffix in suffixes if valid_day(suffix)]
 
 
 def _read_records(path: Path) -> List[Dict[str, Any]]:
     """读弹幕 jsonl，按 ts 升序；坏行跳过。"""
-    records: List[Dict[str, Any]] = []
     if not path.exists():
-        return records
-    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            rec = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(rec, dict) and isinstance(rec.get("ts"), (int, float)):
-            records.append(rec)
-    records.sort(key=lambda r: r["ts"])
-    return records
+        return []
+    return _parse_records(path.read_text(encoding="utf-8", errors="replace"), legacy=True)[0]
 
 
 def backfill_tag(data_dir: Path, tag: str, date: str, svc: PortraitService,
@@ -138,71 +130,45 @@ def backfill_tag(data_dir: Path, tag: str, date: str, svc: PortraitService,
                  min_danmaku: int = DEFAULT_MIN_DANMAKU,
                  max_calls: int = DEFAULT_MAX_CALLS,
                  force: bool = False) -> Dict[str, Any]:
-    """Legacy pure in-memory helper; standard entry points use execute_task.
-
-    :return: 汇总 {"status": skipped|done|no_danmu, "windows", "ok",
-                   "fail", "out_path"}
-    """
+    """兼容旧入口，返回状态、窗口数、成功失败计数和输出路径。"""
     out_path = data_dir / f"portrait_{tag}_{date}.jsonl"
+    result = {"status": "skipped", "windows": 0, "ok": 0, "fail": 0, "out_path": str(out_path)}
     if not force and out_path.exists() and out_path.stat().st_size > 0:
-        return {"status": "skipped", "windows": 0, "ok": 0, "fail": 0,
-                "out_path": str(out_path)}
+        return result
 
     records = _read_records(data_dir / f"danmu_douyin_{tag}_{date}.jsonl")
     if not records:
-        return {"status": "no_danmu", "windows": 0, "ok": 0, "fail": 0,
-                "out_path": str(out_path)}
+        result["status"] = "no_danmu"
+        return result
 
-    cfg = az.AnalyzerConfig()
-    az_analyzer = az.DanmuAnalyzer(cfg)
-    last_snap_ts: Optional[float] = None
-    calls = 0
-    ok = fail = windows = 0
-
-    # 逐点落盘 + 逐点打日志（2026-10-25）：
-    # 原实现把行攒在内存里、最后一次性写，跑 40 次调用要好几分钟，中途一看
-    # 日志是空的、文件也不存在，等于「点了按钮什么也看不到」；真挂了还全丢。
-    # 顺带把进度打出来，前端能拿日志末行当状态。
+    prefix = f"[{tag} {date}]"
+    # 逐点落盘并刷新日志，让前端能展示进度，中途退出也保留已完成的点。
     with open(out_path, "a", encoding="utf-8") as fout:
-        for rec in records:
-            try:
-                az_analyzer.feed(rec)
-            except Exception:
-                continue  # 单条坏记录不影响整体重放
-            ts = rec["ts"]
-            if last_snap_ts is None:
-                last_snap_ts = ts          # 首点只记起点，对齐实时「首窗不推」
-                continue
-            if ts - last_snap_ts < every:
-                continue
-            windows += 1
-            last_snap_ts = ts
+        for ts, snap in _replay_windows(records, every, minimum=min_danmaku, maximum=max_calls):
+            result["windows"] += 1
+            calls = result["ok"] + result["fail"]
             if calls >= max_calls:
                 break
-            snap = az_analyzer.get_snapshot()
-            cw = int((snap.get("cold_window") or {}).get("count") or 0)
-            if cw < min_danmaku:
-                continue                   # 空窗熔断，对齐实时
+            if snap is None:
+                continue
             calls += 1
-            print(f"[{tag} {date}] 第 {calls}/{max_calls} 次调用中…", flush=True)
+            print(f"{prefix} 第 {calls}/{max_calls} 次调用中…", flush=True)
             portrait = svc.generate(snap, profile=None)
             if portrait is None:
-                fail += 1
-                print(f"[{tag} {date}] 第 {calls} 次失败", flush=True)
+                result["fail"] += 1
+                print(f"{prefix} 第 {calls} 次失败", flush=True)
                 continue
-            ok += 1
-            fout.write(json.dumps({
-                "ts": int(snap.get("ts") or ts),
-                "room_tag": tag,
-                "portrait": portrait,
-            }, ensure_ascii=False) + "\n")
+            result["ok"] += 1
+            row = {"ts": int(snap.get("ts") or ts), "room_tag": tag, "portrait": portrait}
+            fout.write(json.dumps(row, ensure_ascii=False) + "\n")
             fout.flush()
-            print(f"[{tag} {date}] 第 {ok} 个画像点已落盘（调用 {calls}/{max_calls}）",
-                  flush=True)
+            print(f"{prefix} 第 {result['ok']} 个画像点已落盘（调用 {calls}/{max_calls}）", flush=True)
+    result["status"] = "done"
+    return result
 
-    # 行已逐点写入（见上面的 with open）—— 这里不再重复写一遍
-    return {"status": "done", "windows": windows, "ok": ok, "fail": fail,
-            "out_path": str(out_path)}
+
+def _cold_count(snapshot):
+    return int((snapshot.get("cold_window") or {}).get("count") or 0)
 
 
 class _TaskAbort(RuntimeError):
@@ -219,8 +185,7 @@ _BLOCK_REASONS = {
 
 
 def _credentials(cfg):
-    return tuple(sorted((name, *(str(row.get(key) or "") for key in
-                        ("api_key", "base_url", "model", "protocol")))
+    return tuple(sorted((name, *(str(row.get(key) or "") for key in PROVIDER_FIELDS))
                         for name, row in cfg.providers.items()))
 
 
@@ -256,81 +221,68 @@ def execute_task(run, data_dir: Path, config_path: str) -> Dict[str, Any]:
     record = dict(run.record)
     task_id, tag, date = record["task_id"], record["tag"], record["data_date"]
     parameters = record.get("parameters") or {}
-    counts = {"windows_total": 0, "windows_seen": 0, "calls": 0,
-              "ok": 0, "fail": 0, "skipped": 0, "unknown": 0}
+    counts = dict.fromkeys(("windows_total", "windows_seen", "calls", "ok", "fail", "skipped", "unknown"), 0)
     output_ref = {"path": f"portrait_{tag}_{date}.jsonl", "task_id": task_id,
                   "rows": 0, "byte_start": None, "byte_end": None}
     captured = None
     router = metrics_writer = None
-    context = {"reason": "", "pending": False, "sent": False,
-               "signature": None, "stages": []}
+    context = SimpleNamespace(reason="", sent=False, signature=None)
+    stages = []
     state, reason = "failed", "execution_failed"
     processed = {}
 
-    def stop_reason():
-        return (getattr(run, "stop_reason", "") or context["reason"]
+    def guard_failure():
+        try:
+            if not context.reason and run.guard():
+                if context.signature is None or _credentials(load_llm_config(config_path)) == context.signature:
+                    return ""
+                context.reason = "credentials_changed"
+        except Exception:
+            context.reason = "task_state_unavailable"
+        return (getattr(run, "stop_reason", "") or context.reason
                 or getattr(router, "last_block_reason", "") or "task_blocked")
 
-    def guarded():
-        if context["reason"]:
-            return False
-        try:
-            if not run.guard():
-                return False
-            if context["signature"] is not None:
-                fresh = load_llm_config(config_path)
-                if _credentials(fresh) != context["signature"]:
-                    context["reason"] = "credentials_changed"
-                    return False
-            return True
-        except Exception:
-            context["reason"] = "task_state_unavailable"
-            return False
-
-    def fields():
+    def fields(settled):
         return {"counts": dict(counts), "input_snapshot": captured,
-                "output_ref": dict(output_ref), "processed": dict(processed)}
+                "output_ref": dict(output_ref), "processed": dict(processed), "dispatch_settled": settled}
 
-    def progress(settled=False):
+    def progress(settled=None):
+        # 普通进度保留账本中的发送状态。只有发送前的标记和结果确认能改变它。
         try:
-            run.progress(dispatch_settled=settled, **fields())
+            run.progress(**fields(settled))
             if settled:
-                context["pending"] = False
+                stages.clear()  # 仅在结果已持久确认后清空本次调用的阶段。
         except Exception:
-            context["reason"] = "task_state_unavailable"
+            context.reason = "task_state_unavailable"
             raise _TaskAbort("unknown", "task_state_unavailable") from None
 
     def dispatch(provider, model):
-        if not guarded():
+        if guard_failure():
             raise RuntimeError("task_blocked")
         try:
-            stages = context["stages"]
-            if not stages or (stages[-1]["provider"], stages[-1]["model"]) != (provider, model):
-                stages.append({"provider": provider, "model": model, "observed": False})
-            context["pending"] = True  # A failed marker write can itself be uncertain.
+            # 同一供应商和模型的重试共用一个阶段。切换后不能替前一个阶段确认结果。
+            if not stages or stages[-1].target != (provider, model):
+                stages.append(SimpleNamespace(target=(provider, model), observed=False))
+            # 发送标记写失败也可能处于不确定状态。
             if run.before_send(provider, model) is False:
                 raise RuntimeError("task_blocked")
-            context["sent"] = True
+            context.sent = True
         except Exception:
-            context["reason"] = getattr(run, "stop_reason", "") or "task_state_unavailable"
+            context.reason = getattr(run, "stop_reason", "") or "task_state_unavailable"
             raise RuntimeError("task_state_unavailable") from None
 
     def metrics(rec):
         error_type = str(rec.get("error_type") or "")
-        stages = context["stages"]
-        # SDK callbacks are synchronous: retries share this provider/model stage,
-        # and a later provider cannot settle an earlier provider's unknown result.
-        if (stages and (rec.get("provider"), rec.get("model"))
-                == (stages[-1]["provider"], stages[-1]["model"])
-                and not rec.get("probe") and (rec.get("success") is True
-                or error_type in ("empty_content", "credential_in_response")
-                or error_type.rsplit("_", 1)[-1] in ("400", "401", "403", "404", "422"))):
-            stages[-1]["observed"] = True
+        known = (rec.get("success") is True or error_type in ("empty_content", "credential_in_response")
+                 or error_type.rsplit("_", 1)[-1] in ("400", "401", "403", "404", "422"))
+        target = (rec.get("provider"), rec.get("model"))
+        if known and not rec.get("probe") and stages and stages[-1].target == target:
+            stages[-1].observed = True
         item = dict(rec, task_id=task_id, room_tag=tag, purpose="review", data_date=date)
         try:
             metrics_writer.write(item)
         except Exception:
-            context["reason"] = "task_state_unavailable"
+            context.reason = "task_state_unavailable"
             raise RuntimeError("task_state_unavailable") from None
 
     try:
@@ -341,52 +293,47 @@ def execute_task(run, data_dir: Path, config_path: str) -> Dict[str, Any]:
             raise _TaskAbort("failed", "invalid_parameters")
         output_path = _data_path(data_dir, output_ref["path"])
         _data_path(data_dir, f"danmu_douyin_{tag}_{date}.jsonl")
-        if not guarded():
-            raise _TaskAbort("blocked", stop_reason())
+        if blocked := guard_failure():
+            raise _TaskAbort("blocked", blocked)
         cfg = load_llm_config(config_path)
-        context["signature"] = _credentials(cfg)
+        context.signature = _credentials(cfg)
         records, captured = _snapshot_input(Path(data_dir), tag, date)
-        windows = list(_replay_windows(records, every))
+        windows = deque(_replay_windows(records, every, minimum=minimum, maximum=maximum))
         counts["windows_total"] = len(windows)
         progress()
         if not records:
             raise _TaskAbort("failed", "no_data")
+        del records
         metrics_writer = DailyJsonlWriter(str(data_dir), "llm_metrics")
         router = cfg.build_router(on_metrics=metrics, budget_dir=str(data_dir), tag=tag,
                                   automatic=False, control_epoch=record["control_epoch"],
-                                  request_guard=guarded, control_data_dir=str(data_dir),
+                                  request_guard=lambda: not guard_failure(), control_data_dir=str(data_dir),
                                   on_dispatch=dispatch)
         if router is None or not router.is_available:
             raise _TaskAbort("blocked", "client_unavailable")
         svc = PortraitService(router, purpose="review")
-        for ts, snapshot in windows:
-            if not guarded():
-                raise _TaskAbort("unknown" if stop_reason() == "task_state_unavailable" else "blocked", stop_reason())
+        while windows:
+            if blocked := guard_failure():
+                raise _TaskAbort("unknown" if blocked == "task_state_unavailable" else "blocked", blocked)
             if counts["calls"] >= maximum:
                 state, reason = ("partial" if counts["ok"] else "failed"), "call_limit"
                 break
+            ts, snapshot = windows.popleft()
             counts["windows_seen"] += 1
             processed["current_window_ts"] = ts
-            if int((snapshot.get("cold_window") or {}).get("count") or 0) < minimum:
+            if snapshot is None:
                 counts["skipped"] += 1
                 processed["processed_ts_end"] = ts
                 progress()
                 continue
             progress()
             counts["calls"] += 1
-            context["stages"] = []
             try:
                 portrait = svc.generate(snapshot, profile=None)
             except Exception:
                 portrait = None
-            allowed = guarded()
-            blocked = (stop_reason() if not allowed else getattr(router, "last_block_reason", ""))
-            unresolved = context["pending"] and any(not stage["observed"] for stage in context["stages"])
-            if portrait is None and unresolved:
-                counts["unknown"] += 1
-                progress()
-                raise _TaskAbort("unknown", "task_state_unavailable" if context["reason"]
-                                 == "task_state_unavailable" else "request_result_unknown")
+            blocked = guard_failure() or getattr(router, "last_block_reason", "")
+            unresolved = any(not stage.observed for stage in stages)
             if portrait is not None:
                 try:
                     start, end = _append_task_output(output_path, {
@@ -401,46 +348,44 @@ def execute_task(run, data_dir: Path, config_path: str) -> Dict[str, Any]:
                 if output_ref["byte_start"] is None:
                     output_ref["byte_start"] = start
                 output_ref["byte_end"] = end
-            elif not blocked:
+            elif not blocked and not unresolved:
                 counts["fail"] += 1
-            processed["processed_ts_end"] = ts
+            if portrait is not None or not unresolved:
+                processed["processed_ts_end"] = ts
             if unresolved:
                 counts["unknown"] += 1
-                progress()
-                raise _TaskAbort("unknown", "task_state_unavailable" if context["reason"]
+                progress(settled=False)
+                raise _TaskAbort("unknown", "task_state_unavailable" if context.reason
                                  == "task_state_unavailable" else "request_result_unknown")
-            progress(settled=context["reason"] != "task_state_unavailable"
-                     and blocked != "task_state_unavailable")
+            progress(settled="task_state_unavailable" not in (context.reason, blocked))
             if blocked:
                 raise _TaskAbort("blocked" if blocked in _BLOCK_REASONS else "unknown", blocked)
         else:
-            state = "partial" if counts["ok"] and counts["fail"] else "failed" if counts["fail"] else "succeeded"
-            reason = "completed_with_failures" if counts["fail"] else "no_eligible_windows" if not counts["calls"] else "completed"
+            state = "succeeded"
+            reason = "completed" if counts["calls"] else "no_eligible_windows"
+            if counts["fail"]:
+                state, reason = ("partial" if counts["ok"] else "failed"), "completed_with_failures"
     except _TaskAbort as error:
         state, reason = error.state, error.reason
     except Exception:
-        state, reason = ("unknown" if context["sent"] else "failed"), "execution_failed"
+        state, reason = ("unknown" if context.sent else "failed"), "execution_failed"
     finally:
-        for resource in (metrics_writer, router):
-            close = getattr(resource, "close", None)
-            if callable(close):
-                try:
-                    close()
-                except Exception:
-                    state, reason = "unknown", "cleanup_failed"
-        try:
-            run.finish(state, reason=reason, dispatch_settled=not context["pending"], **fields())
-        except Exception:
-            state, reason = "unknown", "task_state_unavailable"
+        if not close_llm_resources(metrics_writer, router):
+            state, reason = "unknown", "cleanup_failed"
+        unavailable = {"task_id": task_id, "state": "unknown", "status": "unknown",
+                       "reason": "task_state_unavailable"}
+        for settled in (not stages, False):
             try:
-                run.finish(state, reason=reason, dispatch_settled=False, **fields())
+                run.finish(state, reason=reason, **fields(settled))
+                break
             except Exception:
-                return {"task_id": task_id, "state": state, "status": state, "reason": reason}
+                state, reason = unavailable["state"], unavailable["reason"]
+        else:
+            return unavailable
     try:
         return run.public()
     except Exception:
-        return {"task_id": task_id, "state": "unknown", "status": "unknown",
-                "reason": "task_state_unavailable"}
+        return unavailable
 
 
 def main(argv=None) -> int:
@@ -463,8 +408,8 @@ def main(argv=None) -> int:
     ap.add_argument("--data-dir", default=str(REPO_ROOT / "data"))
     ap.add_argument("--config", default=str(REPO_ROOT / "config.json"))
     args = ap.parse_args(argv)
-    if args.task_id and (args.tag or args.date or args.all_dates or args.force
-                         or any(value is not None for value in (args.every, args.min_danmaku, args.max_calls))):
+    overrides = {key: value for key, value in vars(args).items() if key in DEFAULT_PARAMETERS and value is not None}
+    if args.task_id and (args.tag or args.date or args.all_dates or args.force or overrides):
         ap.error("子任务只允许从任务记录读取处理范围与参数")
     if not args.task_id and (not args.tag or bool(args.date) == bool(args.all_dates)):
         ap.error("请提供 --tag，并选择 --date 或 --all-dates")
@@ -478,14 +423,10 @@ def main(argv=None) -> int:
             print(json.dumps(result, ensure_ascii=False), flush=True)
             return 0 if result.get("state", result.get("status")) == "succeeded" else 2
         code = 0
-        parameters = {"every": args.every if args.every is not None else DEFAULT_EVERY,
-                      "min_danmaku": args.min_danmaku if args.min_danmaku is not None else DEFAULT_MIN_DANMAKU,
-                      "max_calls": args.max_calls if args.max_calls is not None else DEFAULT_MAX_CALLS}
+        parameters = dict(DEFAULT_PARAMETERS, **overrides)
         seen = set()
         for tag in dict.fromkeys(item.strip() for item in args.tag):
-            dates = list(args.date or [])
-            if args.all_dates:
-                dates = _dates_for_tag(data_dir, tag)
+            dates = _dates_for_tag(data_dir, tag) if args.all_dates else args.date
             for date in sorted(set(item.strip() for item in dates)):
                 physical = os.path.normcase(str(data_dir / f"portrait_{tag}_{date}.jsonl"))
                 if physical in seen:

@@ -1,4 +1,4 @@
-"""Only generated metadata, fake Jobs and one exact owned toy process tree."""
+"""Generated metadata, fake Jobs and isolated Windows process trees."""
 import json
 import os
 from pathlib import Path
@@ -15,7 +15,33 @@ import local_app as app
 import local_process as process
 from local_asr import AsrLane
 from scripts import asr_protocol as protocol
-from test_local_app import make_context
+from test_local_app import make_context, wait_for
+
+
+def test_worker_scan_defaults_and_constraints_are_independent_of_disk_samples():
+    from local_asr import _summary
+
+    storage = {"schema": 1, "snapshot_at": 100, "audio_bytes": 2**53 - 1, "audio_files": 10**9,
+               "transcription_pending": 0, "cleanup_pending": 0, "cleanup_blocked": 0, "cleanup_failed": 0,
+               "scan": {"started_at": 98, "updated_at": 100, "last_complete_at": 101,
+                        "checked": 1, "partial": False, "private": "omit"},
+               "disk": {"free_bytes": 1, "total_bytes": 2, "sampled_at": 99, "error": "", "low_space": False},
+               "last_cleanup": {"at": 98, "state": "kept", "reason": "generated_token",
+                                "segment": "seg_" + "1" * 61, "path": "omit"}}
+    raw = {"storage": storage, "scan": {"checked": True, "last_complete_at": 103}}
+    safe = _summary(raw, 100)
+    assert safe["scan"]["checked"] == 0 and safe["scan"]["last_complete_at"] is None
+    result = safe["storage"]
+    assert not result["scan"]["partial"] and result["scan"]["last_complete_at"] is None
+    assert result["disk"]["low_space"] is True and not result["disk"]["verified"]
+    assert result["last_cleanup"]["segment"] == storage["last_cleanup"]["segment"][:64]
+    assert result["last_cleanup"]["reason"] == "cleanup_unconfirmed" and "omit" not in json.dumps(safe)
+    storage["scan"]["started_at"] = 101
+    storage["last_cleanup"]["at"] = 103
+    storage["disk"]["free_bytes"] = True
+    result = _summary(raw, 102)["storage"]
+    assert result["scan"]["started_at"] is None and result["scan"]["partial"]
+    assert result["disk"]["error"] == "disk_sample_invalid" and result["last_cleanup"] is None
 
 
 class Job:
@@ -92,6 +118,29 @@ def admitted(item, **kwargs):
     item.lane.tick()
     assert item.lane.admitted
     return worker
+
+
+@pytest.mark.parametrize("extra", ["none", "proof", "boot"])
+def test_legacy_release_requires_confirmed_end_even_with_newer_fields(lane, extra):
+    """Old releases have no boot protocol. Extra keys cannot replace process checks."""
+    value = lane.lane
+    value.tick()
+    record = protocol.read_record(value.paths["release"])
+    record.update(schema=1, empty=True)
+    for key in ("phase", "proof", "boot"):
+        record.pop(key)
+    current_boot = dict(schema=1, kind="windows_boot", installation="a" * 64, counter=20)
+    if extra == "proof":
+        record.update(proof="boot_advanced")
+    elif extra == "boot":
+        record.update(boot=dict(current_boot, counter=10))
+    protocol.write_record(value.paths["release"], record)
+    fresh = AsrLane(lane.manager, identity=lane.identity, wall_time=lambda: lane.wall[0],
+                    boot_identity=lambda: current_boot)
+    assert not fresh.drained() and not fresh.retry()["ok"]
+    assert len(lane.spawned) == 1
+    value.owned.job.count = 0
+    assert fresh.drained()
 
 
 def test_lane_is_singleton_and_independent_of_roster_and_get(lane):
@@ -609,6 +658,52 @@ def test_application_status_does_not_revive_asr_from_a_dead_or_stale_parent(lane
     assert not app.status(lane.context, probe=False)["asr"]["verified"]
 
 
+@pytest.mark.skipif(os.name != "nt", reason="uses nested Windows Jobs and the real ASR worker")
+def test_same_boot_crash_after_real_admission_keeps_unknown_job_held(tmp_path):
+    """An outer test Job can clean up its own tree. A restarted lane cannot infer that."""
+    context = make_context(tmp_path)
+    directory = app.runtime_dir(context)
+    admitted = directory / "test-admitted"
+    # Drive only ASR with an empty generated data set. Never start the Board or a browser.
+    parent = """
+import json, sys, time
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import local_app
+directory = Path(sys.argv[2])
+context = json.loads((directory / 'context.json').read_bytes())
+lane = local_app.RoleManager(context).asr
+until = time.monotonic() + 20
+while time.monotonic() < until:
+    lane.tick()
+    if lane.admitted:
+        (directory / 'test-admitted').touch()
+        time.sleep(15)
+        break
+    time.sleep(.05)
+"""
+    command = [sys.executable, "-B", "-c", parent, str(ROOT / "scripts"), str(directory)]
+    owned = process.OwnedProcess.start(command, env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1"),
+                                       cwd=ROOT, log_path=directory / "test-parent.log")
+    try:
+        wait_for(lambda: admitted.exists() or owned.proc.poll() is not None)
+        assert admitted.exists()
+        path = protocol.paths(context)["release"]
+        record = protocol.read_record(path)
+        assert record["phase"] == "admission" and record["empty"] is False
+        assert owned.worker_identity(record["parent"]) is not None
+        assert app.process_fact(record["worker"]) == "alive"
+        retained = path.read_bytes()
+    finally:
+        assert owned.close(force=True), "clean up only the outer test Job"
+    wait_for(lambda: app.process_fact(record["worker"]) in ("dead", "reused"))
+    fresh = app.RoleManager(context, spawn=lambda *_a, **_k: pytest.fail("duplicate ASR worker")).asr
+    fresh.tick()
+    assert fresh.snapshot()["resource_held"] and not fresh.retry()["ok"]
+    fresh.begin_stop()
+    assert not fresh.drained() and path.read_bytes() == retained
+
+
 @pytest.mark.skipif(os.name != "nt", reason="uses the actual Windows private Job")
 def test_exact_owned_toy_descendant_keeps_lane_occupied_after_root_exit(tmp_path):
     context = make_context(tmp_path)
@@ -648,3 +743,41 @@ subprocess.Popen([sys.executable,'-c','import time; time.sleep(2.5)'],creationfl
     finally:
         if not owned.closed:
             assert owned.close(force=True), "only this exact test Job may be force-cleaned"
+
+
+def test_oversized_worker_creation_time_cannot_admit_or_release(lane):
+    value = lane.lane
+    value.tick()
+    worker = ack(lane)
+    path = value.paths["ready"]
+    invalid = dict(worker, created=10 ** 400)
+    protocol.write_record(path, dict(protocol.read_record(path), created=invalid["created"]))
+    lane.clock[0] += 21
+    value.tick()
+    assert not protocol.identity_valid(invalid) and not process.same_identity(invalid, invalid)
+    assert value.state == "identity_unknown" and not value.paths["admission"].exists()
+    assert value.snapshot()["resource_held"] and not value.drained()
+    ack(lane)
+    value.tick()
+    assert value.admitted and len(lane.spawned) == 1 and value.owned.job.forced == 0
+
+
+@pytest.mark.parametrize("field", ["worker", "updated_at"])
+def test_oversized_status_claim_does_not_advance_receipt(lane, field):
+    value = lane.lane
+    admitted(lane)
+    status(lane)
+    value.tick()
+    record = status(lane, sequence=2)
+    if field == "worker":
+        record["worker"]["created"] = 10 ** 400
+    else:
+        record["updated_at"] = 10 ** 400
+    protocol.write_record(value.paths["status"], record)
+    value.tick()
+    snapshot = value.snapshot()
+    assert value.state == "snapshot_unconfirmed" and not snapshot["verified"]
+    assert snapshot["sequence"] == 1 and snapshot["resource_held"]
+    status(lane, sequence=2)
+    value.tick()
+    assert value.snapshot()["verified"] and value.snapshot()["sequence"] == 2

@@ -206,6 +206,44 @@ def test_later_projection_and_new_segment_keep_cleaned_history_complete(tmp_path
         lane.close()
 
 
+@pytest.mark.parametrize("lose_proof", [False, True])
+def test_backfill_repairs_cleaned_history_once_and_rechecks_proof(tmp_path, monkeypatch, lose_proof):
+    from scripts import transcribe_backfill as tb
+
+    folder, source = committed(tmp_path)
+    clean(tmp_path, folder, source)
+    operation = cleanup.operation_path(tmp_path, folder, source.name)
+    before = text_facts(tmp_path, folder, source)
+    speech, _, _ = results.projection_paths(tmp_path, folder)
+    speech.write_bytes(b'{"generated-truncated-speech":')
+    monkeypatch.setattr(tb, "DATA", tmp_path)
+    monkeypatch.setattr(cleanup, "cleanup_segment", forbidden)
+    monkeypatch.setattr(tb, "load_model", forbidden)
+    model = tb._LazyModel("generated", "cpu", "int8")
+    assert tb.verify_speech(None, None) == 1
+    with monkeypatch.context() as patch:
+        patch.setattr(results, "process_segment", forbidden)
+        if lose_proof:
+            rebuild = results.rebuild_projection
+
+            def lose_cleanup_proof(*args):
+                projection = rebuild(*args)
+                operation.rename(operation.with_suffix(".retained"))
+                return projection
+
+            patch.setattr(results, "rebuild_projection", lose_cleanup_proof)
+            with pytest.raises(tb.TranscriptionError) as failure:
+                tb.transcribe_dir(model, folder, None, False, "generated")
+            assert failure.value.failed == [source.name] and tb.verify_speech(None, None) == 1
+        else:
+            assert tb.transcribe_dir(model, folder, None, False, "generated") == 0
+            assert tb.verify_speech(None, None) == 0
+    assert text_facts(tmp_path, folder, source) == before and not source.exists()
+    with pytest.raises(tb.TranscriptionError) as failure:
+        tb.transcribe_dir(model, folder, None, True, "generated")
+    assert failure.value.failed == [source.name]
+
+
 @pytest.mark.parametrize("damage", ["missing", "truncated"])
 def test_cleaned_audio_with_damaged_speech_repairs_only_projection(tmp_path, monkeypatch, damage):
     folder, source = committed(tmp_path)

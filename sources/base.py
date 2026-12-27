@@ -22,6 +22,7 @@ record，统一为以下 8 个字段）::
 from __future__ import annotations
 
 import abc
+import queue
 from typing import Any, Dict, Optional
 
 # platform 取值（本期枚举；未来接入官方源时在此扩充）
@@ -32,7 +33,40 @@ PLATFORM_BILIBILI = "bilibili"
 EVENT_TYPES = ("danmaku", "enter", "like", "gift")
 
 
-class SourceAdapter(abc.ABC):
+class SourceBinding:
+    """Per-room resources shared by legacy clients and registered adapters."""
+
+    def __init__(self, cfg, storage, record_queue=None, shared_state=None,
+                 monitor=None) -> None:
+        self.cfg = cfg
+        self.storage = storage
+        # 下游旁路队列：可选；提供则每条 record 落盘后投递（满则丢弃）
+        self.record_queue = record_queue
+        # 可选共享容器：房间号解析成功后写 shared_state.room_id（LLM 人设卡用）
+        self.shared_state = shared_state
+        # v3.3 监控层旁路：可选 Monitor（抖音源接线；B站源接收但不使用）
+        self.monitor = monitor
+
+    def _share_room(self, room_id):
+        if self.shared_state is not None:
+            self.shared_state.room_id = str(room_id)
+
+    def _publish(self, raw, room_id):
+        # Count only after storage completes and the non-blocking fanout is attempted.
+        record = normalize_record(self.platform, raw, room_id=room_id)
+        write_record(self.storage, self.record_queue, record)
+        return record
+
+    @staticmethod
+    def _accept_open(ws, stopped):
+        # Close may have raced with the handshake while no socket was available.
+        if stopped.is_set():
+            ws.close()
+            return False
+        return True
+
+
+class SourceAdapter(SourceBinding, abc.ABC):
     """数据源适配器抽象基类。
 
     实现约定：
@@ -56,17 +90,6 @@ class SourceAdapter(abc.ABC):
     # 基类保留空 dict 仅作占位，未覆盖即契约测试失败。
     capabilities: dict = {}
 
-    def __init__(self, cfg, storage, record_queue=None, shared_state=None,
-                 monitor=None) -> None:
-        self.cfg = cfg
-        self.storage = storage
-        # 下游旁路队列：可选；提供则每条 record 落盘后投递（满则丢弃）
-        self.record_queue = record_queue
-        # 可选共享容器：房间号解析成功后写 shared_state.room_id（LLM 人设卡用）
-        self.shared_state = shared_state
-        # v3.3 监控层旁路：可选 Monitor（抖音源接线；B站源接收但不使用）
-        self.monitor = monitor
-
     @abc.abstractmethod
     def run(self) -> None:
         """阻塞运行采集主循环。"""
@@ -79,6 +102,21 @@ class SourceAdapter(abc.ABC):
     @abc.abstractmethod
     def msg_count(self) -> int:
         """本次运行累计接收消息数。"""
+
+
+def offer_record(record_queue, record):
+    """高峰时允许旁路丢弃本次投递，绝不阻塞采集。"""
+    if record_queue is not None:
+        try:
+            record_queue.put_nowait(record)
+        except queue.Full:
+            pass
+
+
+def write_record(storage, record_queue, record):
+    # 规则层旁路：落盘后推入队列供 analyzer 独立线程消费
+    storage.write(record)
+    offer_record(record_queue, record)
 
 
 def normalize_record(platform: str, record: Dict[str, Any],

@@ -404,6 +404,18 @@ def test_manifest_capacity_is_explicit(snapshot):
     assert reason(error) == "manifest_capacity"
 
 
+def test_local_manifest_keeps_input_and_public_views_stay_filtered(snapshot):
+    snapshot.add([row()])
+    group = snapshot.manifest["groups"][0]
+    group["source"]["internal"] = "local-only"
+    group["completeness"]["internal"] = "local-only"
+    before = copy.deepcopy(snapshot.manifest)
+    assert query._manifest(snapshot) is snapshot.manifest
+    for result in (query.list_groups(snapshot), query.query(snapshot)):
+        assert result["items"] and "local-only" not in repr(result)
+    assert snapshot.manifest == before
+
+
 def test_source_and_facts_known_keys_only(snapshot):
     record = row(0)
     record["source"]["private_key"] = "not-public"

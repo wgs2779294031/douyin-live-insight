@@ -170,3 +170,61 @@ def test_generator_produces_valid_synthetic_template(tmp_path, monkeypatch):
     out = json.loads(dst.read_text(encoding="utf-8"))
     assert out["anchor"]["profile_dir"] == "anchor_profiles.example"
     assert not example.validate_example(out)
+
+
+def test_offline_frame_summary_with_zero_raw_samples(tmp_path, monkeypatch):
+    frames, output = tmp_path / "frames.jsonl", tmp_path / "decoded.json"
+    rows = [{"opcode": 1}, {"opcode": 2}, {"opcode": 2, "payloadData": "AQ=="}]
+    frames.write_text("\r\n".join(json.dumps(row) for row in rows), encoding="utf-8")
+    monkeypatch.setattr(decode_frames, "_resolve", lambda _: frames)
+    monkeypatch.setattr(decode_frames, "PushFrame", lambda: SimpleNamespace(parse=lambda payload: SimpleNamespace(payload=payload)))
+    message = SimpleNamespace(method="Synthetic", payload=b"x")
+    monkeypatch.setattr(decode_frames, "Response", lambda: SimpleNamespace(parse=lambda _: SimpleNamespace(messages_list=[message])))
+    monkeypatch.setattr(sys, "argv", ["decode", "frames.jsonl", "--out", str(output), "--max-raw", "0"])
+    assert decode_frames.main() == 0
+    assert json.loads(output.read_text(encoding="utf-8")) == {
+        "file": str(frames), "frames": 2, "parse_failed_frames": 1, "messages": 1,
+        "methods": {"Synthetic": 1}, "raw": {"Synthetic": []}}
+
+
+def test_offline_field_decoder_keeps_nested_and_opaque_bytes():
+    import pb_decode as decoder
+
+    nested = b"\x0a\x02\x08\x07"
+    assert decoder._parse(nested, max_depth=0)[0]["hex"] == "0807"
+    fields = decoder._parse(nested + b"\x12\x03abc\x1a\x01\xff\x25\x12\x34\x56\x78")
+    assert decoder._fmt(fields) == [
+        "#1 msg(2):", "  #1 varint = 7", "#2 str(3) = 'abc'", "#3 bytes(1) = ff", "#4 fixed32 = 12345678"]
+
+
+@pytest.mark.parametrize("module,method,timeout,pooled", [
+    (sweep, "fetch_feed_once", 102, True), (hunt, "refresh_rooms_from_feed", 90, False)])
+def test_feed_helpers_preserve_timeouts_and_return_empty_on_failure(
+        module, method, timeout, pooled, tmp_path, monkeypatch):
+    monkeypatch.setenv("WB_CAPTURES_DIR", str(tmp_path))
+    monkeypatch.setenv("NODE_BIN", "synthetic-node")
+    monkeypatch.delenv("MSYS_NO_PATHCONV", raising=False)
+    seen = []
+
+    def fail_on_second(args, **options):
+        seen.append((args[2], options["timeout"], options["env"].get("MSYS_NO_PATHCONV")))
+        if len(seen) == 2:
+            raise TimeoutError
+
+    monkeypatch.setattr(module.subprocess, "run", fail_on_second)
+    assert getattr(module, method)("synthetic") == []
+    marker = "1" if pooled else None
+    assert seen == [("goto", 60, marker), ("net", timeout, marker)]
+
+
+def test_tab_actions_use_the_original_snapshot_in_order(monkeypatch):
+    import tabs
+
+    calls = []
+    pages = [{"id": i, "url": url} for i, url in enumerate(
+        ("live.douyin.com/example", "chrome://newtab", "chrome://newtab", "live.douyin.com/example", "", ""))]
+    monkeypatch.setattr(tabs, "_pages", lambda: pages)
+    monkeypatch.setattr(tabs, "_close", lambda key: calls.append(key) or True)
+    monkeypatch.setattr(sys, "argv", ["tabs", "--close-live", "--sweep"])
+    assert tabs.main() == 0
+    assert calls == [3, 0, 3]

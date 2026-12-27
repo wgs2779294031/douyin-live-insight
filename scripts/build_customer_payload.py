@@ -9,13 +9,20 @@ import hashlib
 import json
 import os
 from pathlib import Path, PurePosixPath
-import re
-import stat
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
-BLOCK = 1024 * 1024
-RESERVED = {'CON', 'PRN', 'AUX', 'NUL', *(f'COM{i}' for i in range(1, 10)), *(f'LPT{i}' for i in range(1, 10))}
+if __package__:
+    from . import prepare_customer_assets as assets
+else:
+    # A standalone -I invocation need not put this source tree on sys.path.
+    import importlib.util
+    spec = importlib.util.spec_from_file_location('prepare_customer_assets', ROOT / 'scripts/prepare_customer_assets.py')
+    assets = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(assets)
+
+BLOCK = assets.BLOCK
+RESERVED = assets.RESERVED
 
 
 def require(condition, code):
@@ -24,12 +31,7 @@ def require(condition, code):
 
 
 def relative(value):
-    require(isinstance(value, str) and 0 < len(value) <= 2048, 'invalid_relative_path')
-    parts = value.split('/')
-    require(all(p and p not in ('.', '..') and len(p) <= 255 and not p.endswith((' ', '.'))
-                and p.split('.')[0].upper() not in RESERVED and not re.search(r'[<>:"\\|?*\x00-\x1f]', p)
-                for p in parts), 'invalid_relative_path')
-    return PurePosixPath(value)
+    return assets._relative(value, 2048, require)
 
 
 def program_path(name):
@@ -41,11 +43,7 @@ def program_path(name):
 
 
 def no_link(path, directory=False):
-    info = Path(path).lstat()
-    require(not stat.S_ISLNK(info.st_mode) and not getattr(info, 'st_file_attributes', 0) & 0x400, 'linked_path')
-    require(stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode) and info.st_nlink == 1,
-            'invalid_file_kind')
-    return info
+    return assets._no_link(Path(path), directory, require, 'invalid_file_kind')
 
 
 def directory(path):
@@ -66,28 +64,18 @@ def local_path(value):
 
 
 def absent(path):
-    try:
-        path.lstat()
-    except FileNotFoundError:
-        return
-    raise ValueError('output_must_be_new')
+    assets._absent(path, ValueError('output_must_be_new'))
 
 
 def signature(info):
-    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_nlink
+    return assets.signature(info)
 
 
 def read_json(path):
     path = local_path(path)
     directory(path.parent)
     require(no_link(path).st_size <= 8 * BLOCK, 'manifest_too_large')
-    def unique(pairs):
-        value = {}
-        for key, item in pairs:
-            require(key not in value, 'duplicate_json_key')
-            value[key] = item
-        return value
-    return json.loads(path.read_bytes(), object_pairs_hook=unique,
+    return json.loads(path.read_bytes(), object_pairs_hook=lambda pairs: assets._unique(pairs, require),
         parse_constant=lambda _v: (_ for _ in ()).throw(ValueError('invalid_json_number')))
 
 
@@ -99,14 +87,15 @@ def inventory(value):
         require(isinstance(row, dict) and set(row) >= {'path', 'bytes', 'sha256'}, 'invalid_inventory_row')
         name = str(relative(row['path']))
         require(name.casefold() not in folded and type(row['bytes']) is int and row['bytes'] >= 0
-                and isinstance(row['sha256'], str) and re.fullmatch('[0-9a-f]{64}', row['sha256']), 'invalid_inventory_row')
+                and assets._digest(row['sha256']), 'invalid_inventory_row')
         folded.add(name.casefold())
         files[name] = row
     dirs = value.get('directories', [])
     require(isinstance(dirs, list) and len(dirs) <= 10000, 'invalid_directories')
     normalized = [str(relative(name)) for name in dirs]
-    require(len(normalized) == len({name.casefold() for name in normalized}), 'directory_alias')
-    require(not {name.casefold() for name in normalized} & folded, 'file_directory_alias')
+    directory_names = {name.casefold() for name in normalized}
+    require(len(normalized) == len(directory_names), 'directory_alias')
+    require(directory_names.isdisjoint(folded), 'file_directory_alias')
     return files, set(normalized)
 
 
@@ -116,12 +105,9 @@ def verify_tree(root, files, dirs, ignore=()):
     for path in root.rglob('*'):
         name = path.relative_to(root).as_posix()
         relative(name)
-        if path.is_dir():
-            no_link(path, True)
-            observed_dirs.add(name)
-        else:
-            no_link(path)
-            observed_files.add(name)
+        is_dir = path.is_dir()
+        no_link(path, is_dir)
+        (observed_dirs if is_dir else observed_files).add(name)
     require(observed_files == set(files) | set(ignore) and observed_dirs == dirs, 'unlisted_prepared_path')
     return root
 
@@ -166,48 +152,43 @@ def build(args):
             copied_dirs.add(current.relative_to(output).as_posix())
 
     def copy(source_root, name, target_name, row):
-        source = source_root.joinpath(*relative(name).parts)
+        source = source_root / relative(name)
         directory(source.parent)
-        parent_name = PurePosixPath(target_name).parent.as_posix()
-        if parent_name != '.':
-            make_dir(parent_name)
-        target = output.joinpath(*relative(target_name).parts)
+        parent = PurePosixPath(target_name).parent
+        if parent.parts:
+            make_dir(parent.as_posix())
+        target = output / relative(target_name)
         require(target_name.casefold() not in copied, 'duplicate_payload_target')
-        before = no_link(source)
-        h, count = hashlib.sha256(), 0
+        before = signature(no_link(source))
         with source.open('rb') as incoming, target.open('xb') as outgoing:
-            require(signature(os.fstat(incoming.fileno())) == signature(before), 'input_changed')
-            while chunk := incoming.read(BLOCK):
-                count += len(chunk)
-                require(count <= row['bytes'], 'input_size_changed')
-                h.update(chunk)
-                outgoing.write(chunk)
-            require(signature(os.fstat(incoming.fileno())) == signature(before), 'input_changed')
-        require(signature(no_link(source)) == signature(before) and count == row['bytes'] and h.hexdigest() == row['sha256'],
+            require(signature(os.fstat(incoming.fileno())) == before, 'input_changed')
+            count, digest = assets._copy_blocks(incoming, outgoing, row['bytes'], ValueError('input_size_changed'))
+            require(signature(os.fstat(incoming.fileno())) == before, 'input_changed')
+        require(signature(no_link(source)) == before and count == row['bytes'] and digest == row['sha256'],
                 'input_integrity_mismatch')
-        copied[target_name.casefold()] = {'path': target_name, 'bytes': count, 'sha256': h.hexdigest()}
+        copied[target_name.casefold()] = {'path': target_name, 'bytes': count, 'sha256': digest}
 
-    for name, row in sorted(program_files.items()):
-        program_path(name)
-        copy(ROOT, name, 'app/' + name, row)
-    for name in sorted(python_dirs):
-        make_dir('runtime/python/' + name)
-    for name, row in sorted(python_files.items()):
-        if name not in excludes:
-            copy(python_root, name, 'runtime/python/' + name, row)
+    destinations = {'node': 'runtime/node', 'ffmpeg': 'runtime/ffmpeg',
+                    'model': 'assets/models/faster-whisper-small', 'notices': 'notices'}
 
     def asset_target(name):
         parts = relative(name).parts
-        destinations = {'node': 'runtime/node', 'ffmpeg': 'runtime/ffmpeg',
-                        'model': 'assets/models/faster-whisper-small', 'notices': 'notices'}
         if name == 'origin.json':
             return 'notices/assets-origin.json'
         require(parts[0] in destinations, 'unexpected_asset_component')
         return '/'.join((destinations[parts[0]], *parts[1:]))
-    for name in sorted(asset_dirs):
-        make_dir(asset_target(name))
-    for name, row in sorted(asset_files.items()):
-        copy(asset_root, name, asset_target(name), row)
+
+    # Only declared trees are projected. Empty directories survive each projection.
+    for root, files, directories, project, skip in (
+        (ROOT, program_files, (), lambda name: 'app/' + program_path(name), ()),
+        (python_root, python_files, python_dirs, lambda name: 'runtime/python/' + name, excludes),
+        (asset_root, asset_files, asset_dirs, asset_target, ()),
+    ):
+        for name in sorted(directories):
+            make_dir(project(name))
+        for name, row in sorted(files.items()):
+            if name not in skip:
+                copy(root, name, project(name), row)
     descriptor_name = 'baseline/installation-layout.example.json'
     copy(ROOT, descriptor_name, 'installation.json', program_files[descriptor_name])
     if str(ROOT) not in sys.path:
@@ -230,12 +211,11 @@ def build(args):
         write_json(layout['context_file'], context)
         for path in (layout['config'], layout['roster'], layout['context_file']):
             raw = path.read_bytes()
-            copied[path.relative_to(output).as_posix().casefold()] = {'path': path.relative_to(output).as_posix(),
-                'bytes': len(raw), 'sha256': hashlib.sha256(raw).hexdigest()}
+            name = path.relative_to(output).as_posix()
+            copied[name.casefold()] = {'path': name, 'bytes': len(raw), 'sha256': hashlib.sha256(raw).hexdigest()}
     result = {'schema': 1, 'kind': 'customer_payload_sample', 'ready_to_export': False,
-              'program_lock_sha256': hashlib.sha256(Path(args.program_lock).read_bytes()).hexdigest(),
-              'python_manifest_sha256': hashlib.sha256(Path(args.python_manifest).read_bytes()).hexdigest(),
-              'assets_manifest_sha256': hashlib.sha256(Path(args.assets_manifest).read_bytes()).hexdigest(),
+              **{key + '_sha256': hashlib.sha256(Path(getattr(args, key)).read_bytes()).hexdigest()
+                 for key in ('program_lock', 'python_manifest', 'assets_manifest')},
               'sample_state': args.sample_state, 'directories': sorted(copied_dirs),
               'files': sorted(copied.values(), key=lambda row: row['path']),
               'excluded_generated_wrappers': sorted(excludes),

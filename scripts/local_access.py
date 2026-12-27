@@ -10,13 +10,16 @@ import time
 from urllib.parse import urlsplit
 
 
+def cookie_name(namespace):
+    return "dy_local_" + hashlib.sha256(namespace.encode("utf-8")).hexdigest()[:16]
+
+
 class LocalAccess:
     ttl = 8 * 60 * 60
     max_sessions = 32
 
     def __init__(self, namespace):
-        suffix = hashlib.sha256(namespace.encode("utf-8")).hexdigest()[:16]
-        self.cookie_name = "dy_local_" + suffix
+        self.cookie_name = cookie_name(namespace)
         self._sessions = {}
         self._lock = threading.RLock()
 

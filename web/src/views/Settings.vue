@@ -1,9 +1,11 @@
 <script setup>
 import { ref, computed, watch, onMounted, onBeforeUnmount } from 'vue'
 import { api, useBoard, usageDisplay } from '../store'
+import { fmtCount as fmtTok, PRICE_AMOUNT, CURRENCY } from '../utils'
 import BrowserLoginGuide from '../components/BrowserLoginGuide.vue'
 import AsrStatusCard from '../components/AsrStatusCard.vue'
 import FeishuNotifications from '../components/FeishuNotifications.vue'
+import UsageDetails from '../components/UsageDetails.vue'
 
 const board = useBoard()
 const llm = ref(null)
@@ -21,7 +23,7 @@ const providerRecords = (provider) => dailyUsage.value.providers?.find((row) => 
 const globalControlBusy = computed(() => llmBusy.value
   || (!!providerBusy.value && !(providerBusy.value === 'test' && globalAllowed.value)))
 const permissionMessage = computed(() => {
-  if (!controlKnown.value || llm.value?.control?.reason === 'control_unavailable') {
+  if (!controlKnown.value) {
     return '许可状态待确认，本页暂不发起连接测试。请重新读取状态，确认其他内置AI调用是否已暂停。'
   }
   return globalAllowed.value
@@ -38,9 +40,10 @@ const providerNoticeKind = ref('')
 const connectionNotice = ref('')
 const connectionKind = ref('')
 const deletingKey = ref(false)
-const selectedProvider = computed(() => (llm.value?.providers || [])
-  .find((item) => item.name === editorProvider.value) || null)
-const hasConfiguredKeys = computed(() => (llm.value?.providers || []).some((item) => item.has_key))
+const providers = computed(() => llm.value?.providers || [])
+const findProvider = (name) => providers.value.find((item) => item.name === name)
+const selectedProvider = computed(() => findProvider(editorProvider.value) || null)
+const hasConfiguredKeys = computed(() => providers.value.some((item) => item.has_key))
 const providerId = computed(() => editorProvider.value === '__new__'
   ? newProvider.value.trim() : editorProvider.value)
 
@@ -56,34 +59,28 @@ function resetProviderForm() {
   deletingKey.value = false
 }
 watch(editorProvider, resetProviderForm)
-watch(() => [providerForm.value.protocol, providerForm.value.base_url, providerForm.value.model,
-  providerForm.value.api_key, newProvider.value], () => {
+watch([providerForm, newProvider], () => {
   connectionNotice.value = ''
   deletingKey.value = false
-}, { flush: 'sync' })
+}, { deep: true, flush: 'sync' })
 
-function providerPayload() {
-  const key = providerForm.value.api_key.trim()
-  return { provider: providerId.value, protocol: providerForm.value.protocol,
-    base_url: providerForm.value.base_url.trim(), model: providerForm.value.model.trim(),
-    ...(key ? { api_key: key } : {}) }
-}
-
-function validProviderDraft() {
-  if (!providerId.value || !providerForm.value.base_url.trim() || !providerForm.value.model.trim()) {
+function takeProviderDraft() {
+  const { protocol, base_url, model, api_key } = providerForm.value
+  providerForm.value.api_key = ''
+  if (!providerId.value || !base_url.trim() || !model.trim()) {
     providerNotice.value = '请填写提供商标识、API 地址和模型名。'
     providerNoticeKind.value = 'error'
-    providerForm.value.api_key = ''
-    return false
+    return null
   }
-  return true
+  return { provider: providerId.value, protocol, base_url: base_url.trim(), model: model.trim(),
+    ...(api_key.trim() ? { api_key: api_key.trim() } : {}) }
 }
 
 async function reloadLLM() {
   try {
     llm.value = await api.llm()
     controlUncertain.value = typeof llm.value?.control?.allowed !== 'boolean'
-    chosen.value = llm.value.active_provider || (llm.value.providers[0] || {}).name || ''
+    chosen.value = llm.value.active_provider || llm.value.providers[0]?.name || ''
   } catch (error) {
     controlUncertain.value = true
     throw error
@@ -117,70 +114,45 @@ function describeConfigError(error) {
   }
 }
 
-async function saveProvider() {
-  if (providerBusy.value || !validProviderDraft()) return
-  providerBusy.value = 'save'
+async function updateProvider(deleting) {
+  if (providerBusy.value || (deleting && !selectedProvider.value?.has_key)) return
+  if (deleting && !deletingKey.value) {
+    providerForm.value.api_key = ''
+    deletingKey.value = true
+    return
+  }
+  const payload = deleting ? { provider: providerId.value } : takeProviderDraft()
+  if (!payload) return
+  providerBusy.value = deleting ? 'delete' : 'save'
   providerNotice.value = ''
   connectionNotice.value = ''
-  deletingKey.value = false
-  const payload = providerPayload()
-  providerForm.value.api_key = ''
+  if (!deleting) deletingKey.value = false
+  if (deleting) providerForm.value.api_key = ''
   try {
-    const result = await api.llmSettings(payload)
-    describeSave(result)
+    const result = deleting ? await api.llmDeleteKey(payload.provider) : await api.llmSettings(payload)
+    describeSave(result, deleting)
     if (result.config_saved) {
-      const id = payload.provider
       try {
         await reloadLLM()
-        if (editorProvider.value === '__new__') {
-          editorProvider.value = id
+        if (!deleting && editorProvider.value === '__new__') {
+          editorProvider.value = payload.provider
           // Selection watcher clears the old draft; retain the outcome below.
           await Promise.resolve()
           describeSave(result)
         }
       } catch (_) {
         providerNoticeKind.value = 'warning'
-        providerNotice.value = '配置已保存，但状态刷新失败；请刷新页面确认。连接尚未验证。'
+        providerNotice.value = deleting ? '密钥删除已保存，但状态刷新失败；请刷新页面确认。'
+          : '配置已保存，但状态刷新失败；请刷新页面确认。连接尚未验证。'
       }
     }
   } catch (error) {
     describeConfigError(error)
     if (error?.result?.config_saved) {
-      try { await reloadLLM() } catch (_) { /* Keep the accurate partial-save notice. */ }
+      try { await reloadLLM() } catch (_) { /* Keep the partial-save or partial-delete notice. */ }
     }
   } finally {
-    providerForm.value.api_key = ''
-    providerBusy.value = ''
-  }
-}
-
-async function deleteProviderKey() {
-  if (providerBusy.value || !selectedProvider.value?.has_key) return
-  if (!deletingKey.value) {
-    providerForm.value.api_key = ''
-    deletingKey.value = true
-    return
-  }
-  providerBusy.value = 'delete'
-  providerNotice.value = ''
-  connectionNotice.value = ''
-  providerForm.value.api_key = ''
-  try {
-    const result = await api.llmDeleteKey(providerId.value)
-    describeSave(result, true)
-    if (result.config_saved) {
-      try { await reloadLLM() } catch (_) {
-        providerNoticeKind.value = 'warning'
-        providerNotice.value = '密钥删除已保存，但状态刷新失败；请刷新页面确认。'
-      }
-    }
-  } catch (error) {
-    describeConfigError(error)
-    if (error?.result?.config_saved) {
-      try { await reloadLLM() } catch (_) { /* Keep the partial-delete notice. */ }
-    }
-  } finally {
-    deletingKey.value = false
+    if (deleting) deletingKey.value = false
     providerForm.value.api_key = ''
     providerBusy.value = ''
   }
@@ -210,18 +182,17 @@ async function testProvider() {
       : connectionMessages.control_unavailable
     return
   }
-  if (!validProviderDraft()) return
+  const payload = takeProviderDraft()
+  if (!payload) return
   providerBusy.value = 'test'
   connectionNotice.value = ''
   deletingKey.value = false
-  const payload = providerPayload()
-  providerForm.value.api_key = ''
   try {
     const result = await api.llmTest(payload)
-    connectionKind.value = result.ok ? 'success'
-      : (['global_paused', 'control_unavailable'].includes(result.code) ? 'warning' : 'error')
+    const paused = ['global_paused', 'control_unavailable'].includes(result.code)
+    connectionKind.value = result.ok ? 'success' : (paused ? 'warning' : 'error')
     connectionNotice.value = connectionMessages[result.code] || '连接尚未验证，请检查配置后重试。'
-    if (['global_paused', 'control_unavailable'].includes(result.code)) {
+    if (paused) {
       controlUncertain.value = true
       try { await reloadLLM() } catch (_) { /* Remain paused when permission cannot be read. */ }
     }
@@ -238,94 +209,72 @@ async function testProvider() {
 
 onBeforeUnmount(() => { providerForm.value.api_key = '' })
 
-async function toggleLLM() {
+async function runControl(operation, message = llmHint, permissionError = '') {
+  llmBusy.value = true
+  message.value = ''
+  try {
+    message.value = await operation() || ''
+  } catch (e) {
+    if (permissionError) controlUncertain.value = true
+    message.value = permissionError || '失败：' + (e.message || '')
+  } finally {
+    llmBusy.value = false
+  }
+}
+
+function toggleLLM() {
   if (!llm.value || globalControlBusy.value) return
   const turningOn = !globalAllowed.value
   if (turningOn && !window.confirm(
     '允许后，用户主动测试/按次分析以及已开启自动实况的主播可以发起模型请求，可能产生费用。'
     + '此操作不会替你开启任何主播的自动实况分析。\n\n确定允许内置AI调用？')) return
-  llmBusy.value = true
-  llmHint.value = ''
-  try {
+  return runControl(async () => {
     const r = await api.llmGate(turningOn)
     llm.value = r
-    controlUncertain.value = typeof r?.control?.allowed !== 'boolean'
-      || r.control.allowed !== turningOn
-    llmHint.value = controlKnown.value && r.control.allowed === turningOn
+    controlUncertain.value = r?.control?.allowed !== turningOn
+    return controlKnown.value
       ? (turningOn ? '已允许内置AI调用；各主播自动实况设置保持不变。'
         : '已暂停新的内置AI调用；已发送请求可按原规则收尾。')
       : '许可更新尚未确认，连接测试保持暂停。请重新读取状态。'
-  } catch (_) {
-    controlUncertain.value = true
-    llmHint.value = '许可更新未确认，连接测试保持暂停。请重新读取状态后再操作。'
-  } finally {
-    llmBusy.value = false
-  }
+  }, llmHint, '许可更新未确认，连接测试保持暂停。请重新读取状态后再操作。')
 }
 
-async function refreshControl() {
-  if (llmBusy.value) return
-  llmBusy.value = true
-  llmHint.value = ''
-  try {
-    await reloadLLM()
-  } catch (_) {
-    llmHint.value = '无法读取当前许可状态，连接测试保持暂停。'
-  } finally {
-    llmBusy.value = false
-  }
+function refreshControl() {
+  if (!llmBusy.value) return runControl(reloadLLM, llmHint, '无法读取当前许可状态，连接测试保持暂停。')
 }
 
-async function switchProvider() {
-  llmBusy.value = true
-  llmHint.value = ''
-  try {
-    const r = await api.llmProvider(chosen.value)
-    llm.value = r
-    llmHint.value = r.hint || ''
-  } catch (e) {
-    llmHint.value = '失败：' + (e.message || '')
-  } finally {
-    llmBusy.value = false
-  }
+function switchProvider() {
+  return runControl(async () => {
+    llm.value = await api.llmProvider(chosen.value)
+    return llm.value.hint
+  })
 }
 
 // The existing budget is a token guard, independent of optional estimate prices.
 const budgetTokens = ref('')
 const budgetMsg = ref('')
 
-function fmtTok(n) {
-  if (!Number.isSafeInteger(n) || n < 0) return '未知'
-  return n.toLocaleString('zh-CN')
-}
 const fmtCap = (n) => n === 0 ? '不设限' : fmtTok(n) + ' token'
 
 function syncBudgetField() {
   // 优先用 config 里的目标值：账本的 cap 是采集进程启动时写死的，改完不会立刻变
-  const b = (llm.value && llm.value.budget) || {}
-  const cap = b.config_cap_tokens != null ? b.config_cap_tokens : b.cap_tokens
+  const b = llm.value?.budget
+  const cap = b?.config_cap_tokens ?? b?.cap_tokens
   budgetTokens.value = Number.isSafeInteger(cap) && cap >= 0 ? String(cap) : ''
 }
 
-async function saveBudget() {
-  budgetMsg.value = ''
+function saveBudget() {
   const raw = String(budgetTokens.value).trim()
   const tokens = Number(raw)
   if (!/^\d+$/.test(raw) || !Number.isSafeInteger(tokens) || tokens < 0) {
     budgetMsg.value = '请填写非负整数 token 数（0 = 不设限）'
     return
   }
-  llmBusy.value = true
-  try {
-    const r = await api.llmBudget(tokens)
-    llm.value = r
+  return runControl(async () => {
+    llm.value = await api.llmBudget(tokens)
     syncBudgetField()
-    budgetMsg.value = r.hint || '已保存'
-  } catch (e) {
-    budgetMsg.value = '失败：' + (e.message || '')
-  } finally {
-    llmBusy.value = false
-  }
+    return llm.value.hint || '已保存'
+  }, budgetMsg)
 }
 
 const priceBook = ref({ schema: 1, entries: [] })
@@ -340,9 +289,9 @@ const priceNoticeError = ref(false)
 const pricesKnown = ref(false)
 const savedPrice = computed(() => priceBook.value.entries.find((entry) => entry.provider === priceProvider.value
   && entry.model === priceModel.value.trim()) || null)
-const priceProviders = computed(() => [...new Set([...(llm.value?.providers || []).map((p) => p.name),
+const priceProviders = computed(() => [...new Set([...providers.value.map((p) => p.name),
   ...priceBook.value.entries.map((p) => p.provider)])].filter((value) => typeof value === 'string' && value))
-const priceModels = computed(() => [...new Set([(llm.value?.providers || []).find((p) => p.name === priceProvider.value)?.model,
+const priceModels = computed(() => [...new Set([findProvider(priceProvider.value)?.model,
   ...priceBook.value.entries.filter((p) => p.provider === priceProvider.value).map((p) => p.model)])].filter(Boolean))
 const priceText = (value) => typeof value === 'number' && Number.isFinite(value) && value >= 0 ? String(value) : '未配置'
 function syncPriceForm() {
@@ -352,68 +301,58 @@ function syncPriceForm() {
   priceOutput.value = entry?.output_per_million == null ? '' : String(entry.output_per_million)
 }
 watch(priceProvider, () => {
-  priceModel.value = (llm.value?.providers || []).find((p) => p.name === priceProvider.value)?.model || ''
+  priceModel.value = findProvider(priceProvider.value)?.model || ''
 }, { flush: 'sync' })
 watch([priceProvider, priceModel], () => { syncPriceForm(); priceNotice.value = '' }, { flush: 'sync' })
 watch(() => llm.value?.providers, () => {
   if (!priceProvider.value) priceProvider.value = chosen.value || llm.value?.providers?.[0]?.name || ''
 })
-async function reloadPrices() {
+async function requestPrices(payload) {
   if (priceBusy.value) return
-  priceBusy.value = 'read'
+  priceBusy.value = payload ? 'save' : 'read'
   pricesKnown.value = false
   priceNotice.value = ''
   try {
-    const result = await api.llmPrices()
-    if (result.schema !== 1 || !Array.isArray(result.entries)) throw new Error('Invalid prices')
-    priceBook.value = result
+    const result = payload ? await api.llmSavePrices(payload) : await api.llmPrices()
+    if (payload && (result.ok !== true || result.config_saved !== true)) throw new Error('Unconfirmed price save')
+    const book = payload ? result.prices : result
+    if (book?.schema !== 1 || !Array.isArray(book.entries)) throw new Error('Invalid prices')
+    priceBook.value = book
     pricesKnown.value = true
     syncPriceForm()
     priceNoticeError.value = false
+    if (payload) priceNotice.value = result.entry ? '估算单价已保存，仅用于后续记录的价格快照；没有测试或启用模型。'
+      : '当前估算单价已清除；历史记录仍保留原价格快照，没有调用模型。'
   } catch (_) {
     priceNoticeError.value = true
-    priceNotice.value = '单价读取失败，当前单价状态待确认；不会测试或调用模型。'
+    priceNotice.value = payload ? '单价保存结果未确认，请只读重新读取单价；不会自动重试、测试或启用模型。'
+      : '单价读取失败，当前单价状态待确认；不会测试或调用模型。'
   } finally { priceBusy.value = '' }
 }
+const reloadPrices = () => requestPrices()
 async function savePrices(clear = false) {
   if (priceBusy.value) return
   priceNotice.value = ''
   const parse = (value) => {
     const raw = String(value).trim()
-    return raw === '' ? null : /^(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(raw) ? Number(raw) : NaN
+    return raw === '' ? null : PRICE_AMOUNT.test(raw) ? Number(raw) : NaN
   }
   const input = clear ? null : parse(priceInput.value), output = clear ? null : parse(priceOutput.value)
   const currency = clear ? '' : priceCurrency.value.trim().toUpperCase()
   const provider = priceProvider.value, model = priceModel.value.trim()
   if (!provider || !model || [input, output].some((value) => value !== null && (!Number.isFinite(value) || value < 0))
-    || ((input !== null || output !== null) && !/^[A-Z]{3,8}$/.test(currency))) {
+    || ((input !== null || output !== null) && !CURRENCY.test(currency))) {
     priceNoticeError.value = true
     priceNotice.value = '请填写提供商、模型与 3–8 位字母币种代码；单价须为非负有限数字，留空表示未配置。'
     return
   }
-  priceBusy.value = 'save'
-  pricesKnown.value = false
-  try {
-    const result = await api.llmSavePrices({ provider, model, currency,
-      input_per_million: input, output_per_million: output })
-    if (result.ok !== true || result.config_saved !== true || result.prices?.schema !== 1
-      || !Array.isArray(result.prices.entries)) throw new Error('Unconfirmed price save')
-    priceBook.value = result.prices
-    pricesKnown.value = true
-    syncPriceForm()
-    priceNoticeError.value = false
-    priceNotice.value = result.entry ? '估算单价已保存，仅用于后续记录的价格快照；没有测试或启用模型。'
-      : '当前估算单价已清除；历史记录仍保留原价格快照，没有调用模型。'
-  } catch (_) {
-    priceNoticeError.value = true
-    priceNotice.value = '单价保存结果未确认，请只读重新读取单价；不会自动重试、测试或启用模型。'
-  } finally { priceBusy.value = '' }
+  return requestPrices({ provider, model, currency, input_per_million: input, output_per_million: output })
 }
 onMounted(reloadPrices)
 
-const oldPwd = ref('')
-const newPwd = ref('')
-const newPwd2 = ref('')
+const passwordLabels = { current: '当前密码', next: '新密码（至少 6 位）', confirm: '再输一次' }
+const blankPasswords = () => ({ current: '', next: '', confirm: '' })
+const passwords = ref(blankPasswords())
 const pwdMsg = ref('')
 const pwdErr = ref('')
 const pwdBusy = ref(false)
@@ -421,22 +360,14 @@ const showPwd = ref(false)
 
 async function changePwd() {
   pwdMsg.value = ''
-  pwdErr.value = ''
-  if (newPwd.value.length < 6) {
-    pwdErr.value = '新密码至少 6 位'
-    return
-  }
-  if (newPwd.value !== newPwd2.value) {
-    pwdErr.value = '两次输入不一致'
-    return
-  }
+  const { current, next, confirm } = passwords.value
+  pwdErr.value = next.length < 6 ? '新密码至少 6 位' : next !== confirm ? '两次输入不一致' : ''
+  if (pwdErr.value) return
   pwdBusy.value = true
   try {
-    const r = await api.passwd(oldPwd.value, newPwd.value)
+    const r = await api.passwd(current, next)
     pwdMsg.value = r.note || '已修改'
-    oldPwd.value = ''
-    newPwd.value = ''
-    newPwd2.value = ''
+    passwords.value = blankPasswords()
   } catch (e) {
     pwdErr.value = e.message || '修改失败'
   } finally {
@@ -466,14 +397,12 @@ onMounted(async () => {
         </button>
       </div>
 
-      <label style="font-size: 12px; color: var(--dim)">当前密码</label>
-      <input v-model="oldPwd" :type="showPwd ? 'text' : 'password'" class="field" style="width: 100%; margin: 4px 0 10px" autocomplete="current-password" />
-
-      <label style="font-size: 12px; color: var(--dim)">新密码（至少 6 位）</label>
-      <input v-model="newPwd" :type="showPwd ? 'text' : 'password'" class="field" style="width: 100%; margin: 4px 0 10px" autocomplete="new-password" />
-
-      <label style="font-size: 12px; color: var(--dim)">再输一次</label>
-      <input v-model="newPwd2" :type="showPwd ? 'text' : 'password'" class="field" style="width: 100%; margin: 4px 0 12px" autocomplete="new-password" />
+      <template v-for="(label, field) in passwordLabels" :key="field">
+        <label style="font-size: 12px; color: var(--dim)">{{ label }}</label>
+        <input v-model="passwords[field]" :type="showPwd ? 'text' : 'password'" class="field"
+          :style="{ width: '100%', margin: field === 'confirm' ? '4px 0 12px' : '4px 0 10px' }"
+          :autocomplete="field === 'current' ? 'current-password' : 'new-password'" />
+      </template>
 
       <button class="btn primary" :disabled="pwdBusy" @click="changePwd">
         {{ pwdBusy ? '修改中…' : '修改密码' }}
@@ -529,7 +458,7 @@ onMounted(async () => {
           <span style="font-size: 11px; color: var(--dim-2)">切换只改名字，不碰密钥</span>
         </div>
 
-        <form class="provider-editor" aria-label="提供商配置" novalidate @submit.prevent="saveProvider">
+        <form class="provider-editor" aria-label="提供商配置" novalidate @submit.prevent="updateProvider(false)">
           <h4>提供商配置</h4>
           <p v-if="!hasConfiguredKeys" class="model-hint" data-testid="no-key-notice">
             尚未配置密钥。基础采集、转写和数据查询仍可使用。
@@ -575,7 +504,7 @@ onMounted(async () => {
               {{ providerBusy === 'test' ? '测试中…' : '测试连接' }}
             </button>
             <button class="btn" type="button" :disabled="!!providerBusy || llmBusy || !selectedProvider?.has_key"
-              @click="deleteProviderKey" data-testid="delete-provider-key">
+              @click="updateProvider(true)" data-testid="delete-provider-key">
               {{ providerBusy === 'delete' ? '删除中…' : (deletingKey ? '确认删除密钥' : '删除已保存密钥') }}
             </button>
             <button v-if="deletingKey" class="btn ghost" type="button" @click="deletingKey = false">取消</button>
@@ -587,27 +516,24 @@ onMounted(async () => {
           <p v-if="connectionNotice" class="provider-result" :class="connectionKind" role="status" data-testid="connection-notice">{{ connectionNotice }}</p>
         </form>
 
-        <table style="width: 100%; border-collapse: collapse; font-size: 13px">
+        <table class="board-table" style="--cell-padding: 6px 8px">
           <thead>
-            <tr style="color: var(--dim); font-size: 12px; text-align: left">
-              <th style="padding: 6px 8px">provider</th>
-              <th style="padding: 6px 8px">模型</th>
-              <th style="padding: 6px 8px">密钥</th>
-              <th style="padding: 6px 8px; text-align: right">今日业务记录</th>
+            <tr>
+              <th v-for="heading in ['provider', '模型', '密钥', '今日业务记录']" :key="heading">{{ heading }}</th>
             </tr>
           </thead>
           <tbody>
-            <tr v-for="p in llm.providers" :key="p.name" style="border-top: 1px solid var(--line-soft)">
-              <td style="padding: 6px 8px">
+            <tr v-for="p in llm.providers" :key="p.name" class="data-row">
+              <td>
                 <span class="dot" :class="p.active ? 'on' : ''"></span>
                 <span style="margin-left: 6px">{{ p.name }}</span>
                 <span v-if="p.active" style="font-size: 11px; color: var(--green); margin-left: 4px">在用</span>
               </td>
-              <td style="padding: 6px 8px; color: var(--ink-2)">{{ p.model || '—' }}</td>
-              <td style="padding: 6px 8px; color: var(--dim-2); font-family: ui-monospace, monospace">
+              <td style="color: var(--ink-2)">{{ p.model || '—' }}</td>
+              <td style="color: var(--dim-2); font-family: ui-monospace, monospace">
                 {{ p.has_key ? '已配置' : '未配置' }}
               </td>
-              <td style="padding: 6px 8px; text-align: right; color: var(--ink-2)">
+              <td style="color: var(--ink-2)">
                 {{ providerRecords(p) }}
               </td>
             </tr>
@@ -621,23 +547,7 @@ onMounted(async () => {
           <h4>全局业务用量<span class="sub">实际调用日：{{ dailyUsage.callDate || '待确认' }}</span></h4>
           <p class="model-hint">仅汇总已落盘指标，不是提供商完整账单。SDK 尝试不等于 HTTP 次数；任务成功不代表费用覆盖完整。当前连接测试不落盘，日报内存报告及其他未落盘消费者不计入这里。</p>
           <div v-if="!dailyUsage.available" class="provider-result warning">用量口径待确认；不能据此认为用量或费用为零。</div>
-          <template v-else>
-            <div class="usage-state" data-testid="global-usage-coverage">{{ dailyUsage.coverage }}</div>
-            <div class="usage-line">业务指标记录 {{ dailyUsage.records }} · SDK 尝试 {{ dailyUsage.attempts }} · 未发送记录 {{ dailyUsage.notSent }} · 失败记录 {{ dailyUsage.failed }}</div>
-            <div class="usage-line">已知输入 {{ dailyUsage.input }} token · 已知输出 {{ dailyUsage.output }} token · usage 已知记录 {{ dailyUsage.knownRecords }}</div>
-            <div v-for="gap in dailyUsage.gaps" :key="gap" class="provider-result warning">{{ gap }}</div>
-            <div class="usage-line">探测记录 {{ dailyUsage.probeRecords }} · 连接测试记录 {{ dailyUsage.testRecords }}；{{ dailyUsage.diagnosticsExcluded ? '独立标记，不计上述业务用量、估算及原业务护栏' : '诊断纳入口径待确认' }}。</div>
-            <div v-if="!dailyUsage.estimates.length" class="provider-result warning" data-testid="global-estimate-missing">没有可用估价依据，不代表费用为零；可能缺少已知 usage 或发送时价格快照。</div>
-            <div v-for="estimate in dailyUsage.estimates" :key="estimate.currency" class="estimate-row" data-testid="global-estimate">
-              <b>{{ estimate.partial ? '已知部分估算' : '已记录部分估算' }}：{{ estimate.currency }} {{ estimate.amount }}</b>
-              <div>已定价分量 {{ estimate.priced }} · 缺价格分量 {{ estimate.unpriced }}；币种分列，不换汇合并。</div>
-              <div>发送时价格版本：{{ estimate.versions.join('、') || '未记录' }}</div>
-              <div v-for="snapshot in estimate.snapshots" :key="snapshot.version">{{ snapshot.source }} · 版本 {{ snapshot.version }} · 快照保存时点 {{ snapshot.saved_at }}</div>
-            </div>
-            <details v-if="dailyUsage.providers.length" class="usage-line"><summary>按发送时提供商 / 模型查看</summary>
-              <div v-for="row in dailyUsage.providers" :key="row.provider + ':' + row.model">{{ row.provider }} / {{ row.model }} · 指标 {{ row.records }} · SDK 尝试 {{ row.attempts }} · 已知输入 {{ row.input }} / 输出 {{ row.output }} token</div>
-            </details>
-          </template>
+          <UsageDetails v-else scope="global" :view="dailyUsage" />
         </div>
 
         <div style="margin-top: 14px; font-size: 12px; color: var(--ink-2); line-height: 2">
@@ -700,15 +610,12 @@ onMounted(async () => {
 .saved-key { margin-left: 8px; color: var(--dim-2); }
 .model-hint { margin: 6px 0 0; color: var(--dim-2); font-size: 12px; line-height: 1.7; }
 .provider-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
-.provider-result { margin: 10px 0 0; font-size: 12px; line-height: 1.7; overflow-wrap: anywhere; }
+.provider-result, .usage-box :deep(.provider-result) { margin: 10px 0 0; font-size: 12px; line-height: 1.7; overflow-wrap: anywhere; }
 .provider-result.success { color: var(--green); }
-.provider-result.warning { color: var(--amber); }
+.provider-result.warning, .usage-box :deep(.provider-result.warning) { color: var(--amber); }
 .provider-result.error { color: var(--red); }
 .usage-box, .price-editor { margin-top: 18px; padding-top: 14px; border-top: 1px solid var(--line-soft); }
 .usage-box h4, .price-editor h4 { margin: 0 0 8px; font-size: 14px; }
-.usage-state { margin-top: 10px; font-weight: 600; font-size: 13px; }
-.usage-line, .estimate-row { font-size: 12px; line-height: 1.9; overflow-wrap: anywhere; margin-top: 7px; }
-.estimate-row { padding: 8px 10px; border: 1px solid var(--line-soft); border-radius: 6px; }
 .price-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px; margin-top: 12px; }
 .price-fields label { font-size: 12px; color: var(--dim); }
 .price-fields .field { display: block; width: 100%; margin-top: 5px; }

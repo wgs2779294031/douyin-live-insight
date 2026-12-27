@@ -33,23 +33,22 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import subprocess# 子进程统一不开控制台窗口：父进程若是无控制台形态（pythonw/NO_WINDOW），
-# 控制台子进程会被 Windows 新开一个黑框闪出来（2026-10-19/20 反复踩）。
-_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-
+import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))   # 便于 import scan_luckybox
 
 from config import load_config  # noqa: E402
-from scan_luckybox import parse_feed_capture, query_luckybox  # noqa: E402
-from browser_tools import captures_dir, cdp_script, node_binary  # noqa: E402
+from scan_luckybox import by_popularity, parse_feed_capture, query_luckybox  # noqa: E402
+from browser_tools import capture_feed, capture_path, cdp_env, cdp_script, node_binary  # noqa: E402
+from scripts.scan_feed import scan_output  # noqa: E402
 
 _REPO = Path(__file__).resolve().parents[1]
+_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)  # 后台运行时避免子进程弹出控制台。
 
 
 def _node_bin() -> str:
@@ -58,11 +57,8 @@ def _node_bin() -> str:
 
 def capture_frames(web_rid: str, wait_ms: int, tag: str) -> Dict[str, Any]:
     """导航到房间 + 抓 WSS 帧 + 解码。返回解码统计。"""
-    caps_dir = captures_dir()
-    caps_dir.mkdir(parents=True, exist_ok=True)
-    raw = caps_dir / f"ws-lottery-{tag}.jsonl"
-    env = dict(os.environ, CDP_PORT=os.environ.get("CDP_PORT", "9222"),
-               CDP_TARGET_URL="live.douyin.com")
+    raw = capture_path(f"ws-lottery-{tag}.jsonl")
+    env = cdp_env()
     url = f"https://live.douyin.com/{web_rid}"
     print(f"[抓帧] 导航 {url}，抓 {wait_ms} ms 的 WSS 帧 ...", flush=True)
     r = subprocess.run([_node_bin(), str(cdp_script()), "wsframes", str(raw),
@@ -97,23 +93,10 @@ def refresh_rooms_from_feed(tag: str) -> List[Dict[str, Any]]:
     固定一份清单蹲福袋，命中率取决于那批房间的类型 —— 游戏/带货房常发，
     生活/助眠/聊天房基本不发。所以长蹲要**定期换房源**。
     """
-    caps_dir = captures_dir()
-    caps_dir.mkdir(parents=True, exist_ok=True)
-    out = caps_dir / f"feed-hunt-{tag}.json"
-    env = dict(os.environ, CDP_PORT=os.environ.get("CDP_PORT", "9222"))
-    env["CDP_TARGET_URL"] = "live.douyin.com"
+    out = capture_path(f"feed-hunt-{tag}.json")
+    env = cdp_env()
     try:
-        # ⚠️ 先回直播首页再抓：feed 只由**首页**触发，
-        # 呆在某个直播间页里 reload 是抓不到 /webcast/feed/ 的（实测抓到 2 字节空文件）。
-        subprocess.run([_node_bin(), str(cdp_script()), "goto", "https://live.douyin.com/"],
-                       cwd=str(_REPO), env=env, capture_output=True, text=True,
-                       encoding="utf-8", errors="replace", timeout=60,
-                       creationflags=_NO_WINDOW)
-        subprocess.run([_node_bin(), str(cdp_script()), "net", "/webcast/feed/", str(out),
-                        "12000", "reload"],
-                       cwd=str(_REPO), env=env, capture_output=True, text=True,
-                       encoding="utf-8", errors="replace", timeout=90,
-                       creationflags=_NO_WINDOW)
+        capture_feed(out, env, 12000, 90, node=_node_bin, bridge=cdp_script)
     except Exception as e:
         print(f"[refresh] feed 重抓失败: {e}", flush=True)
         return []
@@ -126,7 +109,7 @@ def refresh_rooms_from_feed(tag: str) -> List[Dict[str, Any]]:
         print("[refresh] 本次没抓到 feed（页面不在首页？）→ 沿用旧清单", flush=True)
         return []
     # 高流量优先（人多的房更可能发福袋）
-    rooms.sort(key=lambda r: -(r.get("user_count") or 0))
+    rooms.sort(key=by_popularity)
     print(f"[refresh] 新清单 {len(rooms)} 房", flush=True)
     return rooms
 
@@ -150,8 +133,8 @@ def main() -> int:
     if not rooms:
         print("抓包里没有解析出房间")
         return 1
-    rooms.sort(key=lambda r: -(r.get("user_count") or 0))
-    out_path = Path(args.out or f"data/hunt_lottery_{time.strftime('%Y-%m-%d')}.json")
+    rooms.sort(key=by_popularity)
+    out_path = Path(scan_output(args.out, "hunt_lottery", "json"))
     print(f"待扫 {len(rooms)} 房 × {args.rounds} 轮，间隔 {args.interval}s", flush=True)
 
     log: List[Dict[str, Any]] = []

@@ -5,6 +5,7 @@ session remains owned by the caller, which must close this wrapper after use.
 """
 from __future__ import annotations
 
+from contextlib import suppress
 from dataclasses import dataclass
 import ipaddress
 import json
@@ -82,32 +83,30 @@ class WindowsDnsProvider:
         scripts_dir = os.path.dirname(os.path.abspath(__file__))
         worker = os.path.join(scripts_dir, "stream_dns_worker.py")
         command = [sys.executable, "-B", "-E", "-s", worker, hostname]
-        timed_out = False
         try:
-            try:
-                result = self.runner(command, cwd=os.path.dirname(scripts_dir), capture_output=True,
-                                     timeout=self.timeout, creationflags=NO_WINDOW)
-            except subprocess.TimeoutExpired as error:
-                timed_out = True
-                raw = error.stdout or b""
-            else:
-                if result.returncode:
-                    raise StreamNetworkError("uplink_dns_query_failed")
-                raw = result.stdout
+            result = self.runner(command, cwd=os.path.dirname(scripts_dir), capture_output=True,
+                                 timeout=self.timeout, creationflags=NO_WINDOW)
+        except subprocess.TimeoutExpired as error:
+            raw, timed_out = error.stdout or b"", True
+        except (OSError, ValueError, TypeError):
+            raise StreamNetworkError("uplink_dns_query_failed") from None
+        else:
+            if result.returncode:
+                raise StreamNetworkError("uplink_dns_query_failed")
+            raw, timed_out = result.stdout, False
 
+        try:
             if not isinstance(raw, (bytes, str)):
                 raise TypeError("invalid_dns_output_type")
             if len(raw) > 65536:
                 raise StreamNetworkError("uplink_dns_reply_invalid")
             if timed_out:
                 # Keep only complete output from lookups that finished before the deadline.
-                newline = b"\n" if isinstance(raw, bytes) else "\n"
-                raw = raw.rpartition(newline)[0]
+                raw = raw.rpartition(b"\n" if isinstance(raw, bytes) else "\n")[0]
             if isinstance(raw, bytes):
                 raw = raw.decode("utf-8-sig")
             if not raw.strip():
                 raise ValueError("empty_dns_output")
-
             records = []
             for line in raw.splitlines():
                 payload = json.loads(line)
@@ -117,34 +116,17 @@ class WindowsDnsProvider:
                 records.extend(AddressRecord(row.get("address"), row.get("ttl", 0))
                                for row in batch if isinstance(row, dict))
             if timed_out and not any(_public_address(record.address) for record in records):
-                raise StreamNetworkError("uplink_dns_query_timeout")
+                raise ValueError("no_complete_public_answer")
             return records
-        except StreamNetworkError:
+        except (OSError, TypeError, ValueError, StreamNetworkError) as error:
             if timed_out:
                 raise StreamNetworkError("uplink_dns_query_timeout") from None
-            raise
-        except (OSError, UnicodeError, ValueError, TypeError):
-            reason = "uplink_dns_query_timeout" if timed_out else "uplink_dns_query_failed"
-            raise StreamNetworkError(reason) from None
+            if isinstance(error, StreamNetworkError):
+                raise
+            raise StreamNetworkError("uplink_dns_query_failed") from None
 
 
-class _Response:
-    def __init__(self, raw, owner):
-        self._raw, self._owner, self._closed = raw, owner, False
-
-    def __getattr__(self, name):
-        return getattr(self._raw, name)
-
-    def close(self):
-        if self._closed:
-            return
-        self._closed = True
-        self._owner._responses.discard(self)
-        try:
-            self._raw.close()
-        except Exception:
-            raise StreamNetworkError("stream_response_close_failed") from None
-
+class _Closeable:
     def __enter__(self):
         return self
 
@@ -152,7 +134,26 @@ class _Response:
         self.close()
 
 
-class DirectDnsSession:
+class _Response(_Closeable):
+    def __init__(self, raw, owner):
+        self._raw, self._owner, self._closed = raw, owner, False
+
+    def __getattr__(self, name):
+        return getattr(self._raw, name)
+
+    def close(self):
+        with self._owner._lock:
+            if self._closed:
+                return
+            self._closed = True
+            self._owner._responses.discard(self)
+            try:
+                self._raw.close()
+            except Exception:
+                raise StreamNetworkError("stream_response_close_failed") from None
+
+
+class DirectDnsSession(_Closeable):
     """Small synchronous GET wrapper; redirects are resolved one host at a time."""
 
     def __init__(self, base, provider=None, *, resolve_option=None, proxy_option=None, clock=time.monotonic,
@@ -182,16 +183,14 @@ class DirectDnsSession:
         try:
             resolver = getattr(self.provider, "resolve", self.provider)
             records = resolver(hostname)
-        except StreamNetworkError as error:
-            detail = error.reason
+        except Exception as error:
+            detail = error.reason if isinstance(error, StreamNetworkError) else None
             if not isinstance(detail, str) or detail not in DNS_PROVIDER_REASONS:
                 detail = None
             raise StreamNetworkError("uplink_dns_resolution_failed", dns_reason=detail) from None
-        except Exception:
-            raise StreamNetworkError("uplink_dns_resolution_failed") from None
         if not isinstance(records, (list, tuple)):
             raise StreamNetworkError("uplink_dns_reply_invalid")
-        addresses, ttls = [], []
+        addresses, ttl = {}, self.max_cache_ttl
         for row in records:
             if isinstance(row, dict):
                 row = AddressRecord(row.get("address"), row.get("ttl", 0))
@@ -200,15 +199,15 @@ class DirectDnsSession:
             address = _public_address(row.address)
             if address is None:
                 continue
-            ttl = row.ttl
-            if type(ttl) not in (int, float) or not math.isfinite(ttl) or ttl < 0:
+            # Keep first-seen order, but let duplicate records shorten the lifetime too.
+            addresses[address] = None
+            value = row.ttl
+            if type(value) not in (int, float) or not 0 <= value < math.inf:
                 ttl = 0
-            if address not in addresses:
-                addresses.append(address)
-            ttls.append(ttl)
+            else:
+                ttl = min(ttl, value)
         if not addresses:
             raise StreamNetworkError("uplink_dns_no_public_address")
-        ttl = min([self.max_cache_ttl, *ttls])
         result = tuple(addresses)
         if ttl > 0:
             if len(self._cache) >= 128:
@@ -265,10 +264,8 @@ class DirectDnsSession:
         except Exception as error:
             response = getattr(error, "response", None)
             if response is not None:
-                try:
+                with suppress(Exception):
                     response.close()
-                except Exception:
-                    pass
             code = getattr(error, "code", None)
             raise StreamNetworkError("stream_connect_failed", code=code,
                                      response=response) from None
@@ -279,11 +276,10 @@ class DirectDnsSession:
         with self._lock:
             if self._closed:
                 raise StreamNetworkError("stream_session_closed")
-            kwargs = dict(kwargs)
             kwargs["allow_redirects"] = False
             kwargs.pop("max_redirects", None)
-            seen, redirects = set(), 0
-            while True:
+            seen = set()
+            for redirects in range(self.max_redirects + 1):
                 try:
                     key = urldefrag(url)[0] if isinstance(url, str) else None
                 except (ValueError, TypeError):
@@ -291,24 +287,18 @@ class DirectDnsSession:
                 if key in seen:
                     raise StreamNetworkError("stream_redirect_loop")
                 seen.add(key)
-                raw = self._get_once(url, kwargs)
-                if raw.status_code not in _REDIRECTS:
-                    response = _Response(raw, self)
-                    self._responses.add(response)
+                response = _Response(self._get_once(url, kwargs), self)
+                self._responses.add(response)
+                if response.status_code not in _REDIRECTS:
                     return response
-                try:
-                    location = raw.headers.get("Location") or raw.headers.get("location")
+                # Each intermediate response closes before resolving the next host.
+                with response:
+                    location = response.headers.get("Location") or response.headers.get("location")
                     if not isinstance(location, str) or not location:
                         raise StreamNetworkError("stream_redirect_location_missing")
                     if redirects >= self.max_redirects:
                         raise StreamNetworkError("stream_redirect_limit")
-                    following = urljoin(url, location)
-                finally:
-                    try:
-                        raw.close()
-                    except Exception:
-                        raise StreamNetworkError("stream_response_close_failed") from None
-                url, redirects = following, redirects + 1
+                    url = urljoin(url, location)
 
     def close(self):
         with self._lock:
@@ -316,24 +306,14 @@ class DirectDnsSession:
                 return
             self._closed = True
             failed = False
-            for response in tuple(self._responses):
+            for resource in (*self._responses, self._base):
                 try:
-                    response.close()
+                    resource.close()
                 except Exception:
                     failed = True
-            try:
-                self._base.close()
-            except Exception:
-                failed = True
             self._cache.clear()
             if failed:
                 raise StreamNetworkError("stream_session_close_failed")
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *args):
-        self.close()
 
 
 def wrap_session(base, provider=None, **kwargs):
@@ -341,8 +321,6 @@ def wrap_session(base, provider=None, **kwargs):
     try:
         return DirectDnsSession(base, provider, **kwargs)
     except Exception:
-        try:
+        with suppress(Exception):
             base.close()
-        except Exception:
-            pass
         raise

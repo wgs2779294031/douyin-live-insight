@@ -18,6 +18,8 @@ RoomRuntime 的装配。但「main.py 的多房间编排」是另一层——房
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import argparse
 import json
 import os
@@ -82,13 +84,10 @@ class _FakeAdapter:
 
 
 def _install_fake_adapter() -> None:
-    def _build(source_name, cfg, storage, record_queue=None, shared_state=None):
-        rid = storage.room
-        # 落盘文件名里是 label（安全化后），映射回 room_id
-        for r in ROOMS:
-            if cfg.web_rid == r["room_id"]:
-                return _FakeAdapter(r["room_id"], storage, record_queue)
-        raise AssertionError(f"替身拿到未知房间 {rid!r} / web_rid={cfg.web_rid!r}")
+    def _build(source_name, cfg, storage, record_queue=None, shared_state=None, monitor=None):
+        if cfg.web_rid in TEXTS:
+            return _FakeAdapter(cfg.web_rid, storage, record_queue)
+        raise AssertionError(f"替身拿到未知房间 {storage.room!r} / web_rid={cfg.web_rid!r}")
 
     room_runtime.build_adapter = _build
 
@@ -146,38 +145,32 @@ def main() -> int:
     if rc != 0:
         problems.append(f"main() 返回 {rc}，期望 0")
 
-    # ---- 2 每个房间一份弹幕文件，且内容不串
-    for room in ROOMS:
-        tag = room["label"]
-        path = os.path.join(data_dir, f"danmu_douyin_{tag}_{today}.jsonl")
-        if not os.path.exists(path):
-            problems.append(f"缺少落盘文件 {os.path.basename(path)}")
-            continue
-        with open(path, encoding="utf-8") as f:
-            recs = [json.loads(x) for x in f if x.strip()]
+    def records(prefix, label):
+        for room in ROOMS:
+            tag = room["label"]
+            path = Path(data_dir) / f"{prefix}_{tag}_{today}.jsonl"
+            if not path.exists():
+                problems.append(f"缺少{label}文件 {path.name}")
+                continue
+            with path.open(encoding="utf-8") as stream:
+                rows = [json.loads(line) for line in stream if line.strip()]
+            wrong = sum(row.get("room_id") != room["room_id"] for row in rows)
+            yield tag, room["room_id"], rows, wrong
+
+    for tag, room_id, recs, wrong in records("danmu_douyin", "落盘"):
         if len(recs) != RECORDS_PER_ROOM:
             problems.append(f"{tag}: 落盘 {len(recs)} 条，期望 {RECORDS_PER_ROOM}")
-        wrong = [r for r in recs if r["room_id"] != room["room_id"]]
         if wrong:
-            problems.append(f"{tag}: 混入其他房间的记录 {len(wrong)} 条")
-        if any(TEXTS[room["room_id"]] not in r["text"] for r in recs):
+            problems.append(f"{tag}: 混入其他房间的记录 {wrong} 条")
+        if any(TEXTS[room_id] not in r["text"] for r in recs):
             problems.append(f"{tag}: 文本内容不属于本房间")
         print(f"[冒烟] {tag}: {len(recs)} 条弹幕，room_id 全部匹配={not wrong}")
 
-    # ---- 3 每个房间一份飞书指标行，且 room_id 不串
-    for room in ROOMS:
-        tag = room["label"]
-        path = os.path.join(data_dir, f"feishu_out_{tag}_{today}.jsonl")
-        if not os.path.exists(path):
-            problems.append(f"缺少飞书指标文件 {os.path.basename(path)}")
-            continue
-        with open(path, encoding="utf-8") as f:
-            rows = [json.loads(x) for x in f if x.strip()]
+    for tag, _, rows, bad in records("feishu_out", "飞书指标"):
         if not rows:
             problems.append(f"{tag}: 飞书指标行为空")
-        bad = [r for r in rows if r.get("room_id") != room["room_id"]]
         if bad:
-            problems.append(f"{tag}: 飞书行混入其他房间 {len(bad)} 行")
+            problems.append(f"{tag}: 飞书行混入其他房间 {bad} 行")
         # 口径不变量：首行 _cum + Σ_delta == 末行 _cum
         for key in ("danmaku", "enter", "like", "gift", "total_records"):
             ck, dk = f"{key}_cum", f"{key}_delta"

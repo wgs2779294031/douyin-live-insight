@@ -13,83 +13,43 @@ argv[2] = 批量建记录 JSON（喂给 `lark-cli base +record-batch-create --js
 
 from __future__ import annotations
 
-import io
 import json
-import queue
 import sys
-import threading
-import time
+from pathlib import Path
 
 sys.path.insert(0, ".")
 
-from analyzer import load_analyzer_config, run_analyzer  # noqa: E402
-from feishu_sink import (  # noqa: E402
-    FeishuSink,
-    build_row,
-    load_feishu_config,
-    row_to_fields,
-)
+from analyzer import load_analyzer_config  # noqa: E402
+from scripts.check_feishu_rows import dry_run_sink, replay_rows  # noqa: E402
+from feishu_sink import build_row, field_type_code, row_to_fields  # noqa: E402
 
 DATA = "data/danmu_douyin_2026-09-17.jsonl"
 LIMIT = 6          # 只取前若干行，够验证契约即可
 
 
 def field_type(value) -> str:
-    if isinstance(value, bool):
-        return "checkbox"
-    if isinstance(value, (int, float)):
-        return "number"
-    return "text"
+    return {1: "text", 2: "number", 7: "checkbox"}[field_type_code(value)]
+
+
+def _write(path, data):
+    Path(path).write_text(json.dumps(data, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
 
 
 def main(out_fields: str, out_records: str) -> int:
     # ---- 1. 列清单：由代码推导，不手抄
     sample = row_to_fields(build_row({}, room_id="x", platform="douyin"))
     fields = [{"name": k, "type": field_type(v)} for k, v in sample.items()]
-    io.open(out_fields, "w", encoding="utf-8").write(
-        json.dumps(fields, ensure_ascii=False, separators=(",", ":"))
-    )
+    _write(out_fields, fields)
     n_text = sum(1 for f in fields if f["type"] == "text")
     n_num = sum(1 for f in fields if f["type"] == "number")
     print(f"[字段] 推出 {len(fields)} 列（文本 {n_text} / 数字 {n_num}）-> {out_fields}")
 
     # ---- 2. 真实指标行：回放真弹幕，按 60 秒窗口产行（= 真跑采集时的口径）
     cfg = load_analyzer_config("config.json")
-    fcfg = load_feishu_config("config.json")
-    fcfg.enabled, fcfg.backend, fcfg.output_dir = True, "dry_run", "data/_probe"
-    fcfg.min_interval_seconds = 0.0
-    sink = FeishuSink(fcfg, room_id="73210123456", platform="douyin",
-                      active_top_cap=cfg.active_top_n)
-
-    rows: list = []
-    q: "queue.Queue" = queue.Queue(maxsize=20000)
-
-    def on_snapshot(snap: dict) -> None:
-        if len(rows) < LIMIT:
-            rows.append(sink.row_from_snapshot(snap))
-
-    # ★ 快照定时用的是**墙上时钟**，不是 record 里的 ts。所以「一口气灌完」
-    #   会让窗口一次都不开（实测 0 行）。这里按真实时间轴节流：每 CHUNK 条
-    #   歇 CHUNK_SLEEP 秒，让 1 秒窗口真的开合。
-    CHUNK, CHUNK_SLEEP = 1800, 1.2
-    th = threading.Thread(
-        target=run_analyzer, args=(q, cfg),
-        kwargs={"on_snapshot": on_snapshot, "snapshot_interval_seconds": 1},
-        name="probe", daemon=True,
-    )
-    th.start()
-    n = 0
-    with io.open(DATA, encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
-            if not line:
-                continue
-            q.put(json.loads(line))
-            n += 1
-            if n % CHUNK == 0:
-                time.sleep(CHUNK_SLEEP)
-    q.put(None)
-    th.join(timeout=120)
+    sink = dry_run_sink(cfg, "73210123456", "data/_probe")
+    # 快照按墙上时钟推送，每 1800 条歇 1.2 秒，让一秒窗口有机会触发。
+    rows, _ = replay_rows(DATA, cfg, sink, limit=LIMIT, name="probe", maxsize=20000,
+                          interval=1, timeout=120, chunk=1800, pause=1.2)
     sink.close()
 
     recs = [row_to_fields(r) for r in rows]
@@ -98,10 +58,7 @@ def main(out_fields: str, out_records: str) -> int:
     for i, r in enumerate(recs):
         assert set(r) == want, f"第 {i} 行字段集与列清单不一致：{set(r) ^ want}"
 
-    payload = {"create_records": recs}
-    io.open(out_records, "w", encoding="utf-8").write(
-        json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
-    )
+    _write(out_records, {"create_records": recs})
     print(f"[记录] 真实弹幕回放产出 {len(recs)} 条指标行，"
           f"字段集 100% 对齐 {len(want)} 列 -> {out_records}")
     for r in recs[:3]:

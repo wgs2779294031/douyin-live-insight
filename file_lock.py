@@ -7,12 +7,60 @@ All writers of a protected resource must cooperate through this module.
 from __future__ import annotations
 
 import errno
+import json
 import math
 import os
+import shutil
+import tempfile
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
+from pathlib import Path
 from typing import Iterator
+
+
+@contextmanager
+def atomic_stream(path, mode="wb", *, directory=None, backup=False, cleanup_error=FileNotFoundError,
+                  check_target=None, replace=None, **options):
+    """Flush and close before publication. A custom replace owns the final commit or raises."""
+    path = Path(path)
+    directory = path.parent if directory is None else directory
+    fd, tmp = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=directory)
+    try:
+        with os.fdopen(fd, mode, **options) as stream:
+            yield stream
+            stream.flush()
+            os.fsync(stream.fileno())
+        # A failed recovery copy must leave the private configuration intact.
+        if backup and os.path.isfile(path):
+            shutil.copy2(str(path), str(path) + ".bak")
+        if check_target is not None:
+            check_target(path)
+        (replace or os.replace)(tmp, path)
+    except BaseException:
+        with suppress(cleanup_error):
+            os.unlink(tmp)
+        raise
+
+
+def atomic_bytes(path, data, *, directory=None, check_target=None, cleanup_error=OSError):
+    """Keep the caller's cleanup policy. Recheck a guarded target immediately before replacement."""
+    with atomic_stream(path, directory=directory, cleanup_error=cleanup_error, check_target=check_target) as stream:
+        if stream.write(data) != len(data):
+            raise OSError("Incomplete write")
+
+
+def atomic_text(path, *, newline=None, backup=False):
+    """Publish UTF-8 only after a successful flush. Callers own locks and formatting."""
+    return atomic_stream(path, "w", encoding="utf-8", newline=newline, backup=backup)
+
+
+def atomic_json(path, value, *, indent=None, newline=False, backup=False):
+    """Publish a complete UTF-8 document. Callers keep their existing transaction locks."""
+    with atomic_text(path, backup=backup) as stream:
+        json.dump(value, stream, ensure_ascii=False, indent=indent)
+        if newline:
+            stream.write("\n")
 
 
 class _State:
@@ -31,10 +79,8 @@ def _after_fork() -> None:
     # A child must not keep an inherited descriptor holding its parent's flock.
     for state in _states.values():
         if state.handle is not None:
-            try:
+            with suppress(OSError):
                 state.handle.close()
-            except OSError:
-                pass
     _states = {}
     _states_guard = threading.Lock()
 

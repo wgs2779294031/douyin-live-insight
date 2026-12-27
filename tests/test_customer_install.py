@@ -226,6 +226,48 @@ def test_forbidden_manifest_paths(name):
         cb.relative(name)
 
 
+def test_vendor_inventory_and_sealed_bundle_use_different_limits():
+    from scripts import build_customer_payload as payload, prepare_customer_assets as assets
+    deep = 'a/' * 32 + 'file.txt'
+    long = 'a/' * 1023 + 'xx'
+    item = {'path': long, 'bytes': 0, 'sha256': '0' * 64, 'source': 'fixture'}
+    assert payload.inventory({'files': [item]}) == ({long: item}, set())
+    assert str(assets.relative(deep)) == deep
+    with pytest.raises(ValueError, match='invalid_relative_path'):
+        payload.relative(long + 'a')
+    with pytest.raises(assets.PreparationError, match='invalid_relative_path'):
+        assets.relative(long)
+    with pytest.raises(cb.BundleError, match='bundle_path_invalid'):
+        cb.relative(deep)
+    with pytest.raises(cb.BundleError, match='bundle_payload_invalid'):
+        list(cb.file_rows([dict(item, path='app/fixture')], set(), payload=True))
+
+
+@pytest.mark.parametrize('verified', [False, True])
+def test_copy_rechecks_source_identity_after_destination_closed(tmp_path, monkeypatch, verified):
+    from types import SimpleNamespace
+    source, target = tmp_path/'source', tmp_path/'copy'
+    source.write_bytes(b'synthetic input')
+    before = cb.no_link(source)
+    expected = row(source, 'source') if verified else None
+    destination = []
+
+    def open_output():
+        destination.append(target.open('xb'))
+        return destination[-1]
+
+    def changed_identity(path):
+        assert path == source and destination[0].closed
+        return SimpleNamespace(st_dev=before.st_dev, st_ino=before.st_ino, st_size=before.st_size,
+                               st_mtime_ns=before.st_mtime_ns + 1, st_nlink=before.st_nlink)
+
+    monkeypatch.setattr(cb, 'no_link', changed_identity)
+    code = 'bundle_integrity_mismatch' if verified else 'bundle_input_changed'
+    with pytest.raises(cb.BundleError, match=code):
+        cb.stream_file(source, before, expected, open_output=open_output, sync=True)
+    assert target.read_bytes() == source.read_bytes()
+
+
 def test_manifest_case_alias_and_real_hardlink_refused(toy):
     manifest = cb.read_json(toy['bundle']/'bundle.manifest.json')
     first = dict(manifest['files'][0])
@@ -442,6 +484,63 @@ def _r1_tree(root):
             item.update(kind='file',bytes=len(raw),sha256=hashlib.sha256(raw).hexdigest())
         result[name] = item
     return result
+
+
+def _older_toy(toy):
+    """Create a B1 fixture with visibly different program bytes. The B2 input stays untouched."""
+    root, payload = toy['root'], toy['payload']
+    name = 'app/web/dist/index.html'
+    write(payload/name, b'older HTML')
+    manifest = cb.read_json(payload/'payload-manifest.json')
+    manifest['files'] = [row(payload/name, name) if item['path'] == name else item for item in manifest['files']]
+    jsonwrite(payload/'payload-manifest.json', manifest)
+    bundle = root/'b1'
+    result = builder.build(payload, root/'python-3.14.10-embeddable-amd64.zip', root/'runtime-lock.json',
+                           root/'console.exe', root/'window.exe', bundle, guide=root/'guide.md', version=cb.VERSION_B1)
+    return bundle, result['bundle_manifest_sha256']
+
+
+@pytest.mark.parametrize('cut', ['after_preparing', 'after_move:0', 'after_commit', 'after_clear'])
+def test_upgrade_recovery_preserves_state(toy, monkeypatch, cut):
+    from scripts import customer_upgrade as upgrade
+
+    target = toy['root']/'t'
+    # No process enumeration, no real program, no stop requests.
+    def empty_process_table(api, path):
+        assert path == target
+    monkeypatch.setattr(upgrade.barrier, '_scan_target_processes', empty_process_table)
+    monkeypatch.setattr(upgrade.barrier._Gate, '_request_stop', lambda *_: pytest.fail('unexpected stop'))
+    b1, sha = _older_toy(toy)
+    installed = ci.install(b1, target, sha, port=41101, cdp_port=41102)
+    assert installed['ok'], installed
+    write(target/'state/data/kept.jsonl', b'{"room":"demo"}\n')
+    state = _r1_tree(target/'state')
+
+    def call(action, **kwargs):
+        return upgrade.transact(action, toy['bundle'], target, toy['sha'], **kwargs)
+
+    for action, code, expected in [('upgrade', 'upgraded', b'synthetic:app/web/dist/index.html'),
+                                   ('rollback', 'rolled_back', b'older HTML')]:
+        def interrupt(point):
+            if point == cut:
+                raise OSError('simulated interruption')
+        failed = call(action, checkpoint=interrupt)
+        assert not failed['ok'] and failed['code'] == 'upgrade_unconfirmed'
+        assert call('upgrade-status')['transaction_id'] == failed['transaction_id']
+        assert _r1_tree(target/'state') == state
+        result = call('recover')
+        if cut == 'after_preparing':
+            assert result['code'] == 'staging_aborted_original_kept'
+            result = call(action)
+        assert result['code'] == code, result
+        assert call('recover')['code'] == 'no_pending_upgrade'
+        assert call(action)['code'] == 'already_' + code
+        assert not call('upgrade-status')['maintenance']['active']
+        assert (target/'app/web/dist/index.html').read_bytes() == expected
+        checked = cb.inspect_install(target, deep=True)
+        assert checked['owner']['install_id'] == installed['install_id']
+        assert (checked['layout']['port'], checked['layout']['cdp_port']) == (41101, 41102)
+        assert _r1_tree(target/'state') == state
 
 
 def _r1_cli(root,digest,target,**options):

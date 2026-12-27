@@ -15,7 +15,6 @@ import re
 import shutil
 import stat
 import subprocess
-import sys
 import time
 import zipfile
 
@@ -25,10 +24,8 @@ DLL_DIRS = ['runtime/python', 'runtime/python/Lib/site-packages/pywin32_system32
  'runtime/python/Lib/site-packages/ctranslate2', 'runtime/python/Lib/site-packages/av.libs',
  'runtime/python/Lib/site-packages/onnxruntime/capi', 'runtime/python/Lib/site-packages/py_mini_racer']
 def digest(path):
-    h = hashlib.sha256()
     with Path(path).open('rb') as stream:
-        for chunk in iter(lambda: stream.read(1048576), b''): h.update(chunk)
-    return h.hexdigest()
+        return hashlib.file_digest(stream, 'sha256').hexdigest()
 def require(condition, reason):
     if not condition: raise ValueError(reason)
 def entry_exists(path):
@@ -74,13 +71,12 @@ def run(args):
       and runtime['python']['abi'] == 'cp314' and runtime['python']['platform'] == 'win_amd64'
       and runtime['python']['free_threaded'] is False, 'unsupported_runtime')
     require(runtime['pth_lines'] == PTH and runtime['dll_directories'] == DLL_DIRS, 'path_policy_mismatch')
-    wheel_lock_path = regular(args.wheel_lock); requirements = regular(args.requirements)
-    shim = regular(args.sitecustomize); builder = regular(args.builder_python)
-    require(digest(wheel_lock_path) == runtime['wheel_lock_sha256'], 'wheel_lock_mismatch')
-    require(digest(requirements) == runtime['requirements_sha256'], 'requirements_mismatch')
-    require(digest(shim) == runtime['sitecustomize_sha256'], 'sitecustomize_mismatch')
-    require(digest(builder) == runtime['builder_python_exe_sha256'], 'builder_python_mismatch')
-    wheels = read_json(wheel_lock_path)['wheels']
+    sources = {'wheel_lock': regular(args.wheel_lock), 'requirements': regular(args.requirements),
+               'sitecustomize': regular(args.sitecustomize), 'builder_python_exe': regular(args.builder_python)}
+    for name, path in sources.items():
+        require(digest(path) == runtime[name + '_sha256'], name.removesuffix('_exe') + '_mismatch')
+    requirements, shim, builder = sources['requirements'], sources['sitecustomize'], sources['builder_python_exe']
+    wheels = read_json(sources['wheel_lock'])['wheels']
     require(len(wheels) == 63 and len({w['filename'] for w in wheels}) == len(wheels), 'wheel_set_unconfirmed')
     expected = ''.join(w['name']+'=='+w['version']+' --hash=sha256:'+w['sha256']+'\n' for w in wheels)
     require(requirements.read_text(encoding='utf-8') == expected, 'requirements_not_exact_wheel_closure')
@@ -92,10 +88,8 @@ def run(args):
         info = wheel_info(path)
         require(re.sub('[-_.]+','-',info['Name']).lower() == re.sub('[-_.]+','-',wheel['name']).lower()
           and info['Version'] == wheel['version'], 'wheel_metadata_mismatch')
-    env = os.environ.copy()
-    for key in list(env):
-        if key.upper().startswith('PYTHON') or key.upper().startswith('PIP_') or key.upper() in ('NODE_OPTIONS','NODE_PATH'):
-            env.pop(key)
+    env = {key: value for key, value in os.environ.items()
+           if not key.upper().startswith(('PYTHON', 'PIP_')) and key.upper() not in ('NODE_OPTIONS', 'NODE_PATH')}
     # --isolated still reads GLOBAL/SITE pip configuration. The explicit null
     # config is pip's documented all-configuration opt-out, including find-links.
     env['PIP_CONFIG_FILE'] = os.devnull
@@ -115,9 +109,8 @@ def run(args):
         require(not entry_exists(output.with_name(output.name+suffix)), 'evidence_already_exists')
     start = time.monotonic(); output.mkdir()
     status = {'schema':1, 'completed':False, 'output_layout':'private Python directory; final installation uses runtime/python',
-      'inputs': {'runtime_lock_sha256':digest(args.runtime_lock), 'wheel_lock_sha256':digest(wheel_lock_path),
-                 'requirements_sha256':digest(requirements), 'sitecustomize_sha256':digest(shim),
-                 'builder_python_exe_sha256':digest(builder)}, 'python':runtime['python'],
+      'inputs': {name + '_sha256': digest(path) for name, path in {'runtime_lock': args.runtime_lock, **sources}.items()},
+      'python': runtime['python'],
       'dll_directories':DLL_DIRS, 'network':'offline; no-index, hash-required, wheel-only', 'ready_to_export':False}
     try:
         build_temp = output.with_name(output.name+'.build-temp')
@@ -155,7 +148,8 @@ def run(args):
             cp = configparser.ConfigParser(); cp.optionxform = str; cp.read(f,encoding='utf-8')
             for section in ('console_scripts','gui_scripts'):
                 if cp.has_section(section):
-                    for name,value in cp.items(section):entrypoints[name] = {'distribution':f.parent.name,'section':section,'entrypoint':value}
+                    for name, value in cp.items(section):
+                        entrypoints[name] = {'distribution': f.parent.name, 'section': section, 'entrypoint': value}
         excludes = []
         for f in sorted((package_root/'bin').glob('*.exe')):
             require(f.stem in entrypoints, 'unknown_bin_executable')
@@ -163,10 +157,8 @@ def run(args):
             require(b'#!' in data and str(builder).encode('utf-8') in data, 'bin_not_confirmed_pip_wrapper')
             excludes.append({'path':str(f.relative_to(output)).replace('\\','/'),'bytes':len(data),'sha256':digest(f),
               'reason':'pip_generated_builder_shebang_not_product_entrypoint','source':entrypoints[f.stem]})
-        status['final_copy_excludes'] = excludes
-        status['prepared_wrappers_retained'] = True
-        status['upstream_modules_data_libs_distinfo_pth_preserved'] = True
-        status['postinstall_scripts_executed'] = False
+        status.update(final_copy_excludes=excludes, prepared_wrappers_retained=True,
+                      upstream_modules_data_libs_distinfo_pth_preserved=True, postinstall_scripts_executed=False)
         status.update(manifest_tree(output))
         status['completed'] = True
     except BaseException as exc:

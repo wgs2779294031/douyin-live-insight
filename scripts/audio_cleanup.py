@@ -5,73 +5,56 @@ from contextlib import ExitStack
 import ctypes
 from ctypes import wintypes
 from datetime import datetime
-import hashlib
-import json
 import os
 from pathlib import Path
 import re
 import stat
 
-from scripts import audio_segments as audio
+from scripts import audio_segments as audio, record_io
+from scripts.record_io import RecordError, json_bytes as _payload, sealed as _seal
 
 _KEYS = {"schema", "kind", "state", "scope", "relative", "file", "source", "generation", "result_sha256", "checksum"}
-_HEX = re.compile(r"[0-9a-f]{64}\Z")
-_GENERATION = re.compile(r"[0-9a-f]{32}\Z")
 _MAX_OPERATION = 65536
 
 
-class CleanupError(ValueError):
-    def __init__(self, reason):
-        self.reason = reason
-        super().__init__(reason)
+class CleanupError(RecordError):
+    pass
 
 
-def _payload(value):
-    return json.dumps(value, ensure_ascii=False, sort_keys=True, allow_nan=False, separators=(",", ":")).encode("utf-8")
-
-
-def _seal(value):
-    return dict(value, checksum=hashlib.sha256(_payload(value)).hexdigest())
+_require = CleanupError.require
 
 
 def operation_path(data, folder, name):
     folder = audio.safe_folder(data, folder)
     audio._number(name)
-    match = re.fullmatch(r"audio_(.+)_([0-9]{4}-[0-9]{2}-[0-9]{2})", folder.name)
-    if match is None:
-        raise CleanupError("invalid_folder")
+    match = audio.DAY_FOLDER.fullmatch(folder.name)
+    _require(match is not None, "invalid_folder")
     try:
         datetime.strptime(match[2], "%Y-%m-%d")
     except ValueError as error:
         raise CleanupError("invalid_folder") from error
     directory = folder / ".cleanup"
     audio._no_links(directory)
-    if directory.exists() and not directory.is_dir():
-        raise CleanupError("cleanup_record_invalid")
+    _require(not directory.exists() or directory.is_dir(), "cleanup_record_invalid")
     return directory / (Path(name).stem + ".json")
 
 
 def read_operation(data, folder, name, closed, generation, result_sha256):
     """Pure read/binding checks; this never grants transcript success."""
     path = operation_path(data, folder, name)
-    if (not isinstance(generation, str) or _GENERATION.fullmatch(generation) is None
-            or not isinstance(result_sha256, str) or _HEX.fullmatch(result_sha256) is None
+    if (not record_io.valid_hex(generation, 32) or not record_io.valid_hex(result_sha256)
             or audio.verify_closed(data, folder, name, require_source=False) != closed):
         raise CleanupError("cleanup_binding_conflict")
     try:
-        if audio._regular(path).st_size > _MAX_OPERATION:
-            raise CleanupError("cleanup_record_invalid")
+        _require(audio._regular(path).st_size <= _MAX_OPERATION, "cleanup_record_invalid")
         value = audio.read_json(path)
     except FileNotFoundError:
         return None
     except (ValueError, OSError) as error:
         raise CleanupError("cleanup_record_invalid") from error
-    if (set(value) != _KEYS or type(value.get("schema")) is not int or value["schema"] != 1
-            or value.get("kind") != "audio_cleanup" or value.get("state") not in ("pending", "deleted")
-            or not isinstance(value.get("checksum"), str) or _HEX.fullmatch(value["checksum"]) is None):
-        raise CleanupError("cleanup_record_invalid")
-    payload = {key: item for key, item in value.items() if key != "checksum"}
-    if value["checksum"] != hashlib.sha256(_payload(payload)).hexdigest():
+    if (set(value) != _KEYS or not record_io.has_schema(value, "audio_cleanup")
+            or value.get("state") not in ("pending", "deleted")
+            or not record_io.checksum_matches(value, _payload)):
         raise CleanupError("cleanup_record_invalid")
     if (value["scope"] != audio.data_scope(data) or value["relative"] != closed["relative"]
             or value["file"] != name or value["source"] != closed or value["generation"] != generation
@@ -81,8 +64,7 @@ def read_operation(data, folder, name, closed, generation, result_sha256):
 
 
 def _write_operation(path, value):
-    if len(_payload(value)) + 1 > _MAX_OPERATION:
-        raise CleanupError("cleanup_record_invalid")
+    _require(len(_payload(value)) + 1 <= _MAX_OPERATION, "cleanup_record_invalid")
     audio.atomic_json(path, value)
 
 
@@ -92,8 +74,7 @@ class _Disposition(ctypes.Structure):
 
 class _Windows:
     def __init__(self):
-        if os.name != "nt":
-            raise CleanupError("cleanup_platform_unsupported")
+        _require(os.name == "nt", "cleanup_platform_unsupported")
         self.api = ctypes.WinDLL("kernel32", use_last_error=True)
         self.api.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
                                         wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
@@ -108,8 +89,7 @@ class _Windows:
     def final_path(self, handle):
         buffer = ctypes.create_unicode_buffer(32768)
         size = self.api.GetFinalPathNameByHandleW(handle, buffer, len(buffer), 0)
-        if not 0 < size < len(buffer):
-            raise CleanupError("cleanup_handle_unconfirmed")
+        _require(0 < size < len(buffer), "cleanup_handle_unconfirmed")
         value = buffer.value
         if value.startswith("\\\\?\\UNC\\"):
             value = "\\\\" + value[8:]
@@ -134,12 +114,16 @@ class _Guard:
         self.mark_unconfirmed = False
 
     def __enter__(self):
-        import msvcrt
         audio._no_links(self.path)
         before = self.path.stat(follow_symlinks=False)
-        self.native = _Windows()
         access = 0x80 if self.directory else 0x80000000  # READ_ATTRIBUTES / GENERIC_READ
         access |= 0x10000 if self.delete else 0  # DELETE
+        return self._open_checked((before.st_dev, before.st_ino), access, CleanupError("cleanup_handle_unconfirmed"))
+
+    def _open_checked(self, identity, access, unconfirmed):
+        """Acquire a handle and verify it still refers to the preflight object."""
+        import msvcrt
+        self.native = _Windows()
         sharing = 0 if self.delete else 0x1 | (0x2 if self.directory else 0)
         flags = 0x200000 | (0x2000000 if self.directory else 0)  # OPEN_REPARSE_POINT / BACKUP_SEMANTICS
         handle = self.native.api.CreateFileW(_extended(self.path), access, sharing, None, 3, flags, None)
@@ -153,10 +137,10 @@ class _Guard:
         try:
             current = os.fstat(self.fd)
             if (getattr(current, "st_file_attributes", 0) & 0x400
-                    or (current.st_dev, current.st_ino) != (before.st_dev, before.st_ino)
+                    or (current.st_dev, current.st_ino) != identity
                     or (stat.S_ISDIR(current.st_mode) if self.directory else stat.S_ISREG(current.st_mode) and current.st_nlink == 1) is not True
                     or self.native.final_path(self.handle) != os.path.normcase(str(self.path.resolve(strict=True)))):
-                raise CleanupError("cleanup_handle_unconfirmed")
+                raise unconfirmed
             self.signature = audio._signature(current)
             self.expected_path = self.native.final_path(self.handle)
             return self
@@ -180,8 +164,7 @@ class _Guard:
             valid = (current.st_dev, current.st_ino) == self.signature[:2]
         else:
             valid = audio._signature(current) == self.signature and current.st_nlink == 1
-        if not valid or self.native.final_path(self.handle) != self.expected_path:
-            raise CleanupError("cleanup_handle_unconfirmed")
+        _require(valid and self.native.final_path(self.handle) == self.expected_path, "cleanup_handle_unconfirmed")
 
     def __exit__(self, *_args):
         self.close()
@@ -189,26 +172,17 @@ class _Guard:
 
 def _fingerprint_handle(guard, *, marked=False):
     before = os.fstat(guard.fd)
-    digest = hashlib.sha256()
     os.lseek(guard.fd, 0, os.SEEK_SET)
-    remaining = before.st_size
-    while remaining:
-        chunk = os.read(guard.fd, min(1024 * 1024, remaining))
-        if not chunk:
-            raise CleanupError("source_changed")
-        digest.update(chunk)
-        remaining -= len(chunk)
-    if os.read(guard.fd, 1) or audio._signature(os.fstat(guard.fd)) != audio._signature(before):
-        raise CleanupError("source_changed")
+    digest = record_io.exact_digest(lambda n: os.read(guard.fd, n), before.st_size,
+                                    CleanupError("source_changed"), 1024 * 1024)
+    _require(audio._signature(os.fstat(guard.fd)) == audio._signature(before), "source_changed")
     if marked:
-        if before.st_nlink != 0 or os.fstat(guard.fd).st_nlink != 0:
-            raise CleanupError("source_changed")
+        _require(before.st_nlink == 0 and os.fstat(guard.fd).st_nlink == 0, "source_changed")
     else:
         current = audio._regular(guard.path)
-        if audio._signature(current) != audio._signature(before):
-            raise CleanupError("source_changed")
+        _require(audio._signature(current) == audio._signature(before), "source_changed")
     return {"dev": before.st_dev, "ino": before.st_ino, "size": before.st_size,
-            "mtime_ns": before.st_mtime_ns, "sha256": digest.hexdigest()}
+            "mtime_ns": before.st_mtime_ns, "sha256": digest}
 
 
 def _verify_source(guard, closed):
@@ -266,20 +240,17 @@ def _facts(results, data, folder, name, closed, generation, digest):
     result, current_digest, ready = results._current_text(data, folder, name)
     if result["source"] != closed or result["generation"] != generation or current_digest != digest:
         raise CleanupError("cleanup_binding_conflict")
-    if not ready:
-        raise CleanupError("projection_pending")
+    _require(ready, "projection_pending")
 
 
 def _settle(data, folder, name, closed, generation, digest, pending):
     source = Path(folder) / name
     if _present(source) or read_operation(data, folder, name, closed, generation, digest) != pending:
         raise CleanupError("cleanup_binding_conflict")
-    value = _seal(dict({key: item for key, item in pending.items() if key != "checksum"}, state="deleted"))
+    value = _seal(dict(record_io.payload(pending), state="deleted"))
     _write_operation(operation_path(data, folder, name), value)
-    if read_operation(data, folder, name, closed, generation, digest) != value:
-        raise CleanupError("cleanup_commit_unconfirmed")
-    if _present(source):
-        raise CleanupError("cleanup_binding_conflict")
+    _require(read_operation(data, folder, name, closed, generation, digest) == value, "cleanup_commit_unconfirmed")
+    _require(not _present(source), "cleanup_binding_conflict")
 
 
 def cleanup_segment(data, folder, name):
@@ -295,8 +266,7 @@ def cleanup_segment(data, folder, name):
             closed = audio.verify_closed(data, folder, name, require_source=False)
             result, digest, ready = results._current_text(data, folder, name)
             generation = result["generation"]
-            if result["source"] != closed or not ready:
-                raise CleanupError("projection_pending")
+            _require(result["source"] == closed and ready, "projection_pending")
             operation = read_operation(data, folder, name, closed, generation, digest)
             present = _present(source)
             if operation is None and not present:

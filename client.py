@@ -21,6 +21,7 @@ TODO(联调):
 from __future__ import annotations
 
 import logging
+from contextlib import suppress
 import queue
 import re
 import threading
@@ -34,7 +35,7 @@ import websocket
 import parser as douyin_parser
 import sign as douyin_sign
 from config import Config
-from sources.base import normalize_record
+from sources.base import SourceBinding
 from storage import JsonlStorage
 
 logger = logging.getLogger(__name__)
@@ -70,23 +71,16 @@ def _prefer_richer_meta(new: Dict[str, Any], prev: Dict[str, Any]) -> Dict[str, 
 _HB_PAYLOAD_TYPE = "hb"
 
 
-class DanmuClient:
+class DanmuClient(SourceBinding):
+    platform = "douyin"
+
     def __init__(self, cfg: Config, storage: JsonlStorage,
                 record_queue: Optional["queue.Queue"] = None,
                 shared_state=None,
                 monitor=None) -> None:
-        self.cfg = cfg
-        self.storage = storage
-        # 规则层旁路队列：可选。若提供，则每条 record 落盘后会推送到该队列，
-        # 由独立线程的 analyzer 消费；队列满时丢旧保新，绝不阻塞采集主循环。
-        self.record_queue = record_queue
-        # v2.3 主播人设卡：可选共享容器，_resolve_room() 成功后写 room_id
-        self.shared_state = shared_state
+        # 规则层旁路和人设共享状态均可选；监控层的落盘与主链路独立。
+        super().__init__(cfg, storage, record_queue, shared_state, monitor)
         self._live_connection = None
-        # v3.3 竞品监控旁路：可选 Monitor 实例（人气快照/系统事件/房间元数据独立落盘），
-        # 与主链路完全独立；None 时零开销（B站源不接监控层）
-        self.monitor = monitor
-
         self._closed = threading.Event()
         self._ws: Optional[websocket.WebSocketApp] = None
         self._stop_heartbeat = threading.Event()
@@ -131,6 +125,12 @@ class DanmuClient:
             return web_rid
         raise RuntimeError(f"web_rid 格式不支持: {raw}")
 
+    def _room_cookie(self, ttwid):
+        cookie = self.cfg.cookie or ""
+        if not ttwid:
+            return cookie
+        return f"{cookie}; ttwid={ttwid}" if cookie else f"ttwid={ttwid}"
+
     def _resolve_room(self) -> Tuple[str, str]:
         """返回 (room_id, ttwid)。先取 ttwid，再请求直播间页面拿真实 room_id。"""
         self._live_connection = self._live_signal("begin_live_connection")
@@ -150,9 +150,7 @@ class DanmuClient:
 
         # 2. room_id：GET 直播间页正则取
         url = f"{self.cfg.api_base}/{web_rid}"
-        cookie = self.cfg.cookie or ""
-        if self._ttwid:
-            cookie = f"{cookie}; ttwid={self._ttwid}" if cookie else f"ttwid={self._ttwid}"
+        cookie = self._room_cookie(self._ttwid)
         cookie = f"{cookie}; msToken={douyin_sign.gen_ms_token()}; __ac_nonce=0123407cc00a9e438deb4"
         try:
             resp = requests.get(url, headers={**headers, "cookie": cookie}, timeout=10)
@@ -163,11 +161,9 @@ class DanmuClient:
         if not matches:
             raise RuntimeError(f"未能从直播间页面解析出 room_id（web_rid={web_rid}）")
         # 排除 SPA 占位 "0"，取最后一个真实房间号
-        real = [m for m in matches if m != "0"]
-        room_id = (real or matches)[-1]
+        room_id = next((m for m in reversed(matches) if m != "0"), matches[-1])
         # v2.3：解析成功后共享给 LLM worker（人设卡惰性加载依据），写入前判空
-        if self.shared_state is not None:
-            self.shared_state.room_id = room_id
+        self._share_room(room_id)
         logger.info("解析到 room_id=%s ttwid=%s... web_rid=%s",
                     room_id, (self._ttwid or "")[:8], web_rid)
         # v3.3 监控层：房间元数据（主播名/标题/开播时间），失败只告警不阻塞
@@ -198,9 +194,7 @@ class DanmuClient:
         live_status = None
         # 1) enter 接口（带真实 cookie）
         try:
-            cookie = self.cfg.cookie or ""
-            if self._ttwid:
-                cookie = f"{cookie}; ttwid={self._ttwid}" if cookie else f"ttwid={self._ttwid}"
+            cookie = self._room_cookie(self._ttwid)
             resp = requests.get(
                 f"{self.cfg.api_base}/webcast/room/web/enter/",
                 params={"aid": "6383", "device_platform": "web", "web_rid": web_rid},
@@ -360,17 +354,7 @@ class DanmuClient:
             # v2.6 适配器改造（最小 diff，唯一改动点）：record 构造后接入统一事件
             # schema，仅新增 platform/room_id/extra 三个字段；归一化逻辑集中在
             # sources/base.normalize_record，抖音协议解析逻辑零改动。
-            record = normalize_record(
-                "douyin", record,
-                room_id=self._room_id or self.cfg.web_rid)
-            self.storage.write(record)
-            # 规则层旁路：落盘后推入队列供 analyzer 独立线程消费
-            if self.record_queue is not None:
-                try:
-                    self.record_queue.put_nowait(record)
-                except queue.Full:
-                    # 弹幕高峰丢旧保新，绝不阻塞采集
-                    pass
+            self._publish(record, self._room_id or self.cfg.web_rid)
             self.msg_count += 1
             if self.msg_count % 100 == 0:
                 logger.info("已接收并落盘消息 %s 条", self.msg_count)
@@ -380,10 +364,8 @@ class DanmuClient:
             logger.info("WebSocket 认证成功，开始接收 web_rid=%s 的消息", self.cfg.web_rid)
             # 监控层：首条消息时间（room/info 拿不到 start_time 时的开播近似）
             if self.monitor is not None:
-                try:
+                with suppress(Exception):
                     self.monitor.patch_room_meta(first_msg_ts=int(time.time()))
-                except Exception:
-                    pass
 
     # ================================================================ 连接与重连
     def run(self) -> None:
@@ -396,9 +378,12 @@ class DanmuClient:
 
             try:
                 room_id, ttwid = self._resolve_room()
+                if self._closed.is_set():
+                    break
                 self._room_id = room_id
                 wss_url = self._build_wss_url(room_id)
-                self._serve(wss_url, ttwid)
+                if not self._closed.is_set():
+                    self._serve(wss_url, ttwid)
             except Exception as e:
                 logger.error("连接/保活异常: %s", e)
 
@@ -421,6 +406,8 @@ class DanmuClient:
 
         connection = self._live_connection
         def on_open(ws: websocket.WebSocketApp) -> None:
+            if not self._accept_open(ws, self._closed):
+                return
             self._live_signal("set_live_connected", True, connection)
             logger.info("WebSocket 已建立，启动心跳线程")
             self._start_thread(lambda: self._heartbeat_loop(connection), "ws-heartbeat")
@@ -437,24 +424,13 @@ class DanmuClient:
             logger.warning("WebSocket 连接已关闭")
             self._stop_heartbeat.set()
 
-        cookie = self.cfg.cookie or ""
-        if ttwid:
-            cookie = f"{cookie}; ttwid={ttwid}" if cookie else f"ttwid={ttwid}"
-        headers = {
-            "cookie": cookie,
-            "user-agent": self.cfg.user_agent,
-        }
-        self._ws = websocket.WebSocketApp(
-            wss_url,
-            header=headers,
-            on_open=on_open,
-            on_message=on_message,
-            on_error=on_error,
-            on_close=on_close,
-        )
+        headers = {"cookie": self._room_cookie(ttwid), "user-agent": self.cfg.user_agent}
+        self._ws = websocket.WebSocketApp(wss_url, header=headers, on_open=on_open,
+                                          on_message=on_message, on_error=on_error, on_close=on_close)
         # ping 由我们自己按抖音 PushFrame 协议发，这里关掉 websocket-client 的协议层 ping
         try:
-            self._ws.run_forever(ping_interval=0)
+            if not self._closed.is_set():
+                self._ws.run_forever(ping_interval=0)
         finally:
             self._live_signal("set_live_connected", False, connection)
             self._stop_heartbeat.set()
@@ -463,11 +439,9 @@ class DanmuClient:
     def close(self) -> None:
         """优雅退出：停止重连循环 → 关闭长连 → 关闭落盘文件。"""
         logger.info("正在停止采集客户端...")
-        self._live_signal("set_live_connected", False, self._live_connection)
         self._closed.set()
         self._stop_heartbeat.set()
+        self._live_signal("set_live_connected", False, self._live_connection)
         if self._ws is not None:
-            try:
+            with suppress(Exception):
                 self._ws.close()
-            except Exception:
-                pass

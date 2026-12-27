@@ -14,6 +14,44 @@ import stream_recorder as sr  # noqa: E402
 FLV_HDR = b"FLV\x01\x05\x00\x00\x00\x09\x00\x00\x00\x00"
 
 
+def test_page_cleanup_uses_only_the_legacy_selection_rules(monkeypatch):
+    """Simulated responses only. No CDP service, browser or network."""
+    from io import BytesIO
+
+    targets = [
+        {"type": "worker", "id": "hidden", "url": "live.douyin.com/123"},
+        {"type": "page", "id": "old", "url": "www.douyin.com/other"},
+        {"type": "page", "id": "live", "url": "live.douyin.com/123"},
+        {"type": "page", "id": "other", "url": "live.douyin.com/456"},
+        {"type": "page", "id": "gone", "url": "www.douyin.com/home"},
+        {"type": "page", "id": "new", "url": "www.douyin.com/home"},
+        {"type": "page", "id": "foreign", "url": "example.invalid"},
+    ]
+    calls = []
+
+    def offline(request, timeout):
+        if isinstance(request, str):
+            calls.append(("list", request.rsplit("/", 1)[-1], timeout))
+            return BytesIO(json.dumps(targets).encode())
+        name = request.full_url.rsplit("/", 1)[-1]
+        calls.append((request.method, name, timeout))
+        if name == "gone":
+            raise OSError("already closed")
+        return BytesIO()
+
+    monkeypatch.setattr(sr.urllib.request, "urlopen", offline)
+    monkeypatch.setattr(sr, "CUSTOMER", {"test": True})
+    sr._close_tab_for("123")
+    assert sr._close_orphan_pages({"old"}) == 0 and calls == []
+    monkeypatch.setattr(sr, "CUSTOMER", None)
+    assert sr._close_orphan_pages(set()) == 0 and calls == []
+    assert sr._page_ids() == {"old", "live", "other", "gone", "new", "foreign"}
+    sr._close_tab_for("123")
+    assert sr._close_orphan_pages({"old"}) == 1
+    listed = ("list", "list", 3)
+    assert calls == [listed, listed, ("PUT", "live", 3), listed, ("PUT", "gone", 3), ("PUT", "new", 3)]
+
+
 def _tag(ttype: int, data: bytes, ts: int = 0) -> bytes:
     size = len(data)
     return (bytes([ttype]) + size.to_bytes(3, "big")
@@ -182,3 +220,30 @@ def test_url_expire_ts():
     assert sr.url_expire_ts("http://x/a.flv?expire=123") is None      # 明显不是时间戳
     assert sr.url_expire_ts("http://x/a.flv") is None
     assert sr.url_expire_ts("") is None
+
+
+def test_metadata_accepts_only_exact_amf_event_prefixes():
+    wrapper = b"\x02\x00\x0d@setDataFrame"
+    event = b"\x02\x00\x0aonMetaData"
+    valid = sr.FlvSegWriter._valid_metadata
+    for prefix in (b"", wrapper):
+        assert valid(prefix + event + b"\x08\x00\x00\x00\x00")
+        assert not valid(prefix + event[:-1])
+        assert not valid(prefix + b"\x02\x00\x09onMetaData")
+    assert not valid(wrapper + wrapper + event)
+    assert not valid(b"\x02\x00\x0c@setDataFrame" + event)
+
+
+def test_discarded_video_still_validates_trailer_before_quota(tmp_path):
+    import pytest
+
+    writer = _mk(tmp_path, quota_mb=0)
+    video = _video_tag(1)
+    writer.feed(FLV_HDR + video[:-1])
+    with pytest.raises(sr.FlvParseError, match="^invalid_previous_tag_size$"):
+        writer.feed(b"\x00")
+    writer.begin_connection()
+    with pytest.raises(sr.QuotaExceeded):
+        writer.feed(FLV_HDR + video)
+    writer.close()
+    assert writer.total_bytes == 0 and not writer.segments
