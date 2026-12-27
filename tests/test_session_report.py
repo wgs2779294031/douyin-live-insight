@@ -24,6 +24,18 @@ import session_report as sr  # noqa: E402
 T0 = 1790700000  # 基准时间戳（秒）
 
 
+def test_context_keeps_both_boundaries_and_excludes_unordered_timestamps():
+    highlight = {"ts": T0}
+    span = sr.CONTEXT_WINDOW_S
+    rows = [{"ts": T0 - span, "text": "开头"}, {"ts": float("nan"), "text": "无效"},
+            {"ts": T0 + span, "text": "结尾"}, {"ts": T0 + span + 1, "text": "窗外"}]
+    sr._attach_context([highlight], rows)
+    assert highlight["window_danmaku_count"] == 2
+    assert highlight["window_texts"] == ["开头", "结尾"]
+    with pytest.raises(TypeError):
+        sr._attach_context([{"ts": T0}], [{"ts": None}])
+
+
 def _write_stats(path, rows):
     with open(path, "w", encoding="utf-8") as f:
         for ts, online, pv in rows:

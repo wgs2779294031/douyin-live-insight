@@ -42,7 +42,7 @@ import re
 import statistics
 import threading
 import time
-from collections import Counter, defaultdict, deque
+from collections import Counter, defaultdict, deque, namedtuple
 from dataclasses import dataclass
 from itertools import islice
 from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
@@ -207,19 +207,19 @@ def load_stopwords(cfg: AnalyzerConfig) -> frozenset:
 
     文件不存在或读取失败时仅用内置停用词表并 warning，不抛异常。
     """
+    path = cfg.stopwords_file
+    if not path:
+        return _STOPWORDS_DEFAULT
+    if not os.path.exists(path):
+        logger.warning("停用词文件不存在，仅使用内置停用词表: %s", path)
+        return _STOPWORDS_DEFAULT
     words = set(_STOPWORDS_DEFAULT)
-    if cfg.stopwords_file:
-        if not os.path.exists(cfg.stopwords_file):
-            logger.warning("停用词文件不存在，仅使用内置停用词表: %s", cfg.stopwords_file)
-        else:
-            try:
-                with open(cfg.stopwords_file, "r", encoding="utf-8") as f:
-                    words.update(filter(None, map(str.strip, f)))
-                logger.info("加载停用词文件成功，合计 %s 个停用词: %s",
-                            len(words), cfg.stopwords_file)
-            except Exception as e:
-                logger.warning("读取停用词文件失败，仅使用内置停用词表: %s (%s)",
-                               cfg.stopwords_file, e)
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            words.update(filter(None, map(str.strip, f)))
+        logger.info("加载停用词文件成功，合计 %s 个停用词: %s", len(words), path)
+    except Exception as e:
+        logger.warning("读取停用词文件失败，仅使用内置停用词表: %s (%s)", path, e)
     return frozenset(words)
 
 
@@ -363,6 +363,9 @@ class RelativeBaselineDetector(ColdDetector):
 
 
 # ================================================================ 核心分析器
+_Activity = namedtuple("_Activity", "user_id uname recent_count gift_count score total_count")
+
+
 def _expire(timestamps, cutoff):
     while timestamps and timestamps[0] < cutoff:
         timestamps.popleft()
@@ -504,7 +507,8 @@ class DanmuAnalyzer:
         由 feed 周期触发（每 100 条），避免单个用户 deque 无限增长。
         """
         cutoff = now_ts - self.cfg.activity_window_minutes * 60
-        for uid, recent in list(self._user_recent.items()):
+        for uid in list(self._user_recent):
+            recent = self._user_recent[uid]
             _expire(recent, cutoff)
             if not recent:
                 # 已无活跃记录，清理避免 dict 无限增长
@@ -514,7 +518,8 @@ class DanmuAnalyzer:
                 gift = self._user_gift_recent.pop(uid, None)
                 if not self._user_total.get(uid) and not gift:
                     self._user_total.pop(uid, None)
-        for uid, gift in list(self._user_gift_recent.items()):
+        for uid in list(self._user_gift_recent):
+            gift = self._user_gift_recent[uid]
             _expire(gift, cutoff)
             if not gift and uid not in self._user_recent:
                 self._user_gift_recent.pop(uid, None)
@@ -713,7 +718,7 @@ class DanmuAnalyzer:
         其中 recent_* 为最近 activity_window_minutes 内的计数。
         """
         cutoff = now_ts - self.cfg.activity_window_minutes * 60
-        rows: List[Dict[str, Any]] = []
+        rows = []
         # 合并 danmaku 用户和 gift 用户的 uid 集合
         all_uids = set(self._user_recent.keys()) | set(self._user_gift_recent.keys())
         for uid in all_uids:
@@ -724,16 +729,10 @@ class DanmuAnalyzer:
                 continue
             total_count = self._user_total.get(uid, 0)
             score = recent_count * 1.0 + gift_count * self.cfg.gift_weight
-            rows.append({
-                "user_id": uid,
-                "uname": self._user_uname.get(uid, ""),
-                "recent_count": recent_count,
-                "gift_count": gift_count,
-                "score": round(score, 2),
-                "total_count": total_count,
-            })
-        rows.sort(key=lambda r: (r["score"], r["total_count"]), reverse=True)
-        return rows[: self.cfg.active_top_n]
+            rows.append(_Activity(uid, self._user_uname.get(uid, ""), recent_count,
+                                  gift_count, round(score, 2), total_count))
+        rows.sort(key=lambda row: (row.score, row.total_count), reverse=True)
+        return [row._asdict() for row in rows[: self.cfg.active_top_n]]
 
     def get_snapshot(self) -> Dict[str, Any]:
         """返回当前实时指标 dict（只读，供 LLM 层 / API 层取用，不落盘）。

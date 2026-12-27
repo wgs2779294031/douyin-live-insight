@@ -16,9 +16,11 @@
 """
 from __future__ import annotations
 
-import os
+import glob
 import math
-from collections import Counter, OrderedDict
+import os
+import re
+from collections import Counter, OrderedDict, deque
 
 import dashboard as dash
 from board_usage import metrics_fingerprint, read_usage
@@ -59,14 +61,8 @@ def _fingerprint(paths):
 
 def _permin_from_danmu(rows):
     """逐分钟弹幕量（只算 danmaku，和实时板的 rate_per_min 同口径）。"""
-    buckets = Counter()
-    for r in rows:
-        if r.get("type") != "danmaku":
-            continue
-        ts = dash._num(r.get("ts"))
-        if not ts:
-            continue
-        buckets[int(ts) // 60] += 1
+    times = (dash._num(r.get("ts")) for r in rows if r.get("type") == "danmaku")
+    buckets = Counter(int(ts) // 60 for ts in times if ts)
     return [{"ts": k * 60, "danmaku": v} for k, v in sorted(buckets.items())]
 
 
@@ -89,18 +85,14 @@ def _online_series(rows):
                 by_min[minute] = point
         if r.get("type") == "room_user_seq" and r.get("total_pv") is not None:
             pv = r["total_pv"]
-    series = [list(by_min[k]) for k in sorted(by_min)][-MAX_SERIES_POINTS:]
+    series = [list(by_min[k]) for k in sorted(by_min)[-MAX_SERIES_POINTS:]]
     return series, peak, pv
 
 
 def _room_id_of(danmu_rows, stats_rows, portrait_rows):
     """从数据里推断 room_id（用于把 coldline 事件归到本 tag）。"""
-    for rows in (portrait_rows, stats_rows, danmu_rows):
-        for r in reversed(rows):
-            rid = r.get("room_id")
-            if rid:
-                return str(rid)
-    return ""
+    return next((str(r["room_id"]) for rows in (portrait_rows, stats_rows, danmu_rows)
+                 for r in reversed(rows) if r.get("room_id")), "")
 
 
 def _watch_web_rid(data_dir: str, tag: str) -> str:
@@ -112,10 +104,7 @@ def _watch_web_rid(data_dir: str, tag: str) -> str:
     """
     # 未开播的行没有 web_rid。最多回看最近 256 KiB。
     path = os.path.join(data_dir, "watch_%s.jsonl" % tag)
-    for row in recent_rows(path, 262144):
-        if row.get("web_rid"):
-            return str(row["web_rid"])
-    return ""
+    return next((str(r["web_rid"]) for r in recent_rows(path, 262144) if r.get("web_rid")), "")
 
 
 def review_tag(data_dir: str, date: str, tag: str) -> dict:
@@ -141,12 +130,12 @@ def review_tag(data_dir: str, date: str, tag: str) -> dict:
     def latest(rows):
         return [{"ts": r.get("ts"), "type": r.get("type", ""),
                  "uname": r.get("uname", ""), "text": r.get("text", "")}
-                for r in rows[-LATEST_N:]]
+                for r in rows]
 
     # 互动流单独给一份（只 danmaku/gift）。为什么后端就要切：一场 4000+ 事件里
     # 95% 是「进入直播间/点赞」，直接对最后 N 条做前端筛选会筛出一条不剩
     # （2026-10-25 老大反馈"满屏进入了直播间"就是复盘页这个 feed）。
-    interactive = [r for r in danmu_rows if r.get("type") in ("danmaku", "gift")]
+    interactive = deque((r for r in danmu_rows if r.get("type") in ("danmaku", "gift")), maxlen=LATEST_N)
 
     # 在线
     online_series, peak_online, total_pv = _online_series(stats_rows)
@@ -180,13 +169,9 @@ def review_tag(data_dir: str, date: str, tag: str) -> dict:
         rid = str(r.get("room_id") or "")
         return bool(rid) and (rid == web_rid or rid == room_id)
 
-    if room_id or web_rid:
-        cold_events = [r for r in cold_all if _mine(r)]
-        cold_filter = "by_room_id"
-    else:
-        cold_events = cold_all
-        cold_filter = "all_rooms"
-    cold_events = cold_events[-COLD_N:]
+    cold_filter = "by_room_id" if room_id or web_rid else "all_rooms"
+    cold_events = (list(deque(filter(_mine, cold_all), maxlen=COLD_N))
+                   if room_id or web_rid else cold_all[-COLD_N:])
 
     # 规则层冷场场次（2026-10-26）：analyzer 的 cold_start/cold_end 直接落盘，
     # 与开不开 LLM 无关。以前只有 LLM 层写 coldline → 没开 LLM 的场次
@@ -231,7 +216,7 @@ def review_tag(data_dir: str, date: str, tag: str) -> dict:
             "danmaku_count": counts.get("danmaku", 0),
             "counts": counts,
             "permin": _permin_from_danmu(danmu_rows),
-            "latest": latest(danmu_rows),
+            "latest": latest(danmu_rows[-LATEST_N:]),
             "latest_interactive": latest(interactive),
         },
         "stats": {
@@ -262,27 +247,20 @@ def review_tag(data_dir: str, date: str, tag: str) -> dict:
     return data
 
 
+def _matches(data_dir, pattern, match):
+    for path in glob.iglob(os.path.join(data_dir, pattern)):
+        if found := match(os.path.basename(path)):
+            yield found
+
+
 def available_dates(data_dir: str, limit: int = 60) -> list:
     """data/ 下出现过的日期（倒序）。文件名里就带日期，不用读内容。"""
-    import re
-    import glob
-    pat = re.compile(r"_(\d{4}-\d{2}-\d{2})\.jsonl$")
-    days = set()
-    for p in glob.glob(os.path.join(data_dir, "*_*.jsonl")):
-        m = pat.search(os.path.basename(p))
-        if m:
-            days.add(m.group(1))
+    suffix = re.compile(r"_(\d{4}-\d{2}-\d{2})\.jsonl$")
+    days = {m[1] for m in _matches(data_dir, "*_*.jsonl", suffix.search)}
     return sorted(days, reverse=True)[:limit]
 
 
 def available_tags(data_dir: str, date: str = "") -> list:
     """有数据的主播 tag 列表。给了日期就只列当天有落盘的。"""
-    import re
-    import glob
     pattern = re.compile(r"^(?:danmu_douyin|stats_douyin|portrait)_(.+)_(\d{4}-\d{2}-\d{2})\.jsonl\Z")
-    tags = set()
-    for p in glob.glob(os.path.join(data_dir, "*.jsonl")):
-        match = pattern.match(os.path.basename(p))
-        if match and (not date or match.group(2) == date):
-            tags.add(match.group(1))
-    return sorted(tags)
+    return sorted({m[1] for m in _matches(data_dir, "*.jsonl", pattern.match) if not date or m[2] == date})

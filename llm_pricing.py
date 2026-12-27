@@ -9,13 +9,11 @@ from datetime import datetime, timezone
 from decimal import Decimal, localcontext
 import json
 import math
-import os
 from pathlib import Path
 import re
-import tempfile
 import uuid
 
-from file_lock import file_lock
+from file_lock import atomic_bytes, file_lock
 
 FIELD = "cost_estimates"
 _IDENTITY = re.compile(r"[A-Za-z][A-Za-z0-9_-]{0,63}\Z")
@@ -142,22 +140,6 @@ def price_snapshot(config_path, provider, model):
         return None
 
 
-def _replace_bytes(path, data):
-    fd, temporary = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=path.parent)
-    try:
-        with os.fdopen(fd, "wb") as stream:
-            stream.write(data)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, path)
-    except BaseException:
-        try:
-            os.unlink(temporary)
-        except OSError:
-            pass
-        raise
-
-
 def _write(path, value):
     try:
         raw = json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False).encode("utf-8") + b"\n"
@@ -168,8 +150,8 @@ def _write(path, value):
         backup = Path(str(path) + ".bak")
         if backup.is_symlink():
             raise ValueError
-        _replace_bytes(backup, before)
-        _replace_bytes(path, raw)
+        atomic_bytes(backup, before)
+        atomic_bytes(path, raw)
         if path.read_bytes() != raw:
             raise OSError
     except Exception:

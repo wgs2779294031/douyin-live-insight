@@ -25,6 +25,7 @@ ROSTER_PATH = ROOT / "anchors.json"
 SEC_UID_PREFIX = "MS4wLjABAAAA"
 _UID = re.compile(SEC_UID_PREFIX + r"[A-Za-z0-9_-]+={0,2}")
 _SCHEME = re.compile(r"[a-zA-Z][a-zA-Z0-9+.-]*://")
+_FLAG_DEFAULTS = {"watch": True, "record": False, "llm": False, "enabled": True}
 MAX_TAG_LEN = 40
 
 # The customer supplies its own accounts after installation.
@@ -40,12 +41,12 @@ def parse_anchor_uid(value: str) -> str:
     raw = value.strip()
     if not raw:
         raise ValueError("请粘贴主播的抖音个人主页长链接或 sec_uid")
-    schemes = list(_SCHEME.finditer(raw))
-    if len(schemes) > 1:
+    scheme = _SCHEME.search(raw)
+    if scheme and _SCHEME.search(raw, scheme.end()):
         raise ValueError("一次只能添加一个主播，请只保留一个主页链接")
-    if schemes:
+    if scheme:
         # 分享文案常用换行、中文标点、引号把 URL 与昵称或说明隔开。
-        text = raw[schemes[0].start():]
+        text = raw[scheme.start():]
         url = re.split(r"""[\s<>"'【】（）《》「」，。！？；、]""", text, maxsplit=1)[0]
         parsed = urlsplit(url.rstrip("),.;!"))
         host = parsed.netloc.lower()
@@ -56,7 +57,7 @@ def parse_anchor_uid(value: str) -> str:
             raise ValueError("请使用抖音个人主页长链接或 sec_uid")
         route = "/share/user/" if host.endswith("iesdouyin.com") else "/user/"
         path = parsed.path.removesuffix("/")
-        uid = path.removeprefix(route) if path.startswith(route) else ""
+        uid = path[len(route):] if path.startswith(route) else ""
     else:
         # 兼容从地址栏手工截取的「ID?跟踪参数」，正文中的裸标识不猜测。
         uid, _, tracking = raw.partition("?")
@@ -64,7 +65,7 @@ def parse_anchor_uid(value: str) -> str:
             raise ValueError("请只保留一个主播的 sec_uid 或完整个人主页链接")
     if not 40 <= len(uid) <= 256 or not _UID.fullmatch(uid):
         raise ValueError("请提供个人主页 /user/ 下的完整 sec_uid；视频或直播间链接无法用来添加主播")
-    if set(_UID.findall(raw)) != {uid}:
+    if {match[0] for match in _UID.finditer(raw)} != {uid}:
         raise ValueError("发现多个主播标识，请只保留要添加的一个")
     return uid
 
@@ -75,10 +76,7 @@ def _normalize(raw: dict) -> dict:
         "tag": tag,
         "name": str(raw.get("name") or tag).strip() or tag,
         "sec_uid": str(raw.get("sec_uid") or "").strip(),
-        "watch": bool(raw.get("watch", True)),
-        "record": bool(raw.get("record", False)),
-        "llm": bool(raw.get("llm", False)),
-        "enabled": bool(raw.get("enabled", True)),
+        **{key: bool(raw.get(key, default)) for key, default in _FLAG_DEFAULTS.items()},
         "note": str(raw.get("note") or ""),
         "added_at": str(raw.get("added_at") or _today()),
     }
@@ -116,9 +114,8 @@ def load(path=ROSTER_PATH) -> dict:
     if not isinstance(anchors, list):
         raise ValueError("名册 anchors 必须是列表")
     if os.environ.get("WB_REQUIRE_EXISTING_STATE") == "1" or not SEED:
-        if any(not isinstance(a, dict) or any(
-                key in a and not isinstance(a[key], bool)
-                for key in ("watch", "record", "enabled", "llm")) for a in anchors):
+        if any(not isinstance(a, dict) or any(key in a and not isinstance(a[key], bool)
+                                              for key in _FLAG_DEFAULTS) for a in anchors):
             raise ValueError("既有名册条目或开关类型错误，拒绝自动归一化")
     out = {"version": int(data.get("version") or 1),
            "updated_at": data.get("updated_at") or "",
@@ -183,9 +180,9 @@ def ensure(path=ROSTER_PATH) -> tuple:
         try:
             return load(path), False
         except (FileNotFoundError, ValueError, TypeError):
-            if not SEED and Path(str(path)).exists():
-                raise  # Never erase an existing customer roster by reseeding empty.
             p = Path(str(path))
+            if not SEED and p.exists():
+                raise  # Never erase an existing customer roster by reseeding empty.
             with suppress(OSError):
                 if p.exists():
                     os.replace(str(p), str(p) + ".broken-" + datetime.now().strftime("%Y%m%d%H%M%S"))
@@ -197,10 +194,7 @@ def ensure(path=ROSTER_PATH) -> tuple:
 
 
 def find(roster: dict, tag: str) -> dict | None:
-    for a in roster.get("anchors") or []:
-        if a["tag"] == tag:
-            return a
-    return None
+    return next((a for a in roster.get("anchors") or [] if a["tag"] == tag), None)
 
 
 def upsert(roster: dict, entry: dict) -> dict:

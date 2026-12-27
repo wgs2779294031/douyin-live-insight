@@ -84,7 +84,7 @@ def _diagnostic(record):
 def _filters(call_date, tag, task_id, purpose, data_date):
     call_date, data_date = _day(call_date), _day(data_date)
     for value in (tag, purpose):
-        if value is not None and (not isinstance(value, str) or not value or not _text(value)):
+        if value is not None and not _text(value):
             raise UsageError("用量筛选无效。")
     if task_id is not None and (not isinstance(task_id, str) or not _TASK_ID.fullmatch(task_id)):
         raise UsageError("任务标识无效。")
@@ -123,9 +123,8 @@ def _conflicting_metric_ids(records):
             # Non-JSON payloads cannot be accepted as evidence for this identity.
             conflicts.add(metric_id)
             continue
-        if metric_id in signatures and signatures[metric_id] != signature:
+        if signatures.setdefault(metric_id, signature) != signature:
             conflicts.add(metric_id)
-        signatures.setdefault(metric_id, signature)
     return conflicts
 
 
@@ -181,10 +180,18 @@ def aggregate_records(records, *, call_date=None, tag=None, task_id=None, purpos
     generate count or actual HTTP count. Known token components can be partial.
     """
     scope = _filters(call_date, tag, task_id, purpose, data_date)
+    return _aggregate(records, scope, include_probes, invalid_records, source_complete,
+                      data_date=data_date)
+
+
+def _aggregate(records, scope, include_probes, invalid_records, source_complete, data_dir=None,
+               *, data_date):
     if type(include_probes) is not bool:
         raise UsageError("用量筛选无效。")
     scope["include_probes"] = include_probes
-    records = list(records)
+    call_date = scope["call_date"]
+    if data_dir is None:  # read_usage already owns its list; snapshot caller-supplied iterables.
+        records = list(records)
     conflicting_ids = _conflicting_metric_ids(records)
     totals = {"metric_records": 0, "business_records": 0, "probe_records": 0,
               "test_records": 0, "not_sent_records": 0, "failed_records": 0,
@@ -204,8 +211,11 @@ def aggregate_records(records, *, call_date=None, tag=None, task_id=None, purpos
     unknown_price_components = 0
     known_components = 0
     seen_ids = set()
-    ownership = {key: scope[key] for key in ("room_tag", "task_id", "purpose", "data_date")
+    ownership = {key: scope[key] for key in ("room_tag", "task_id", "purpose")
                  if scope[key] is not None}
+    # An explicit empty date still requires material ownership, even though scope displays None.
+    if data_date is not None:
+        ownership["data_date"] = data_date
 
     for record in records:
         if not isinstance(record, dict):
@@ -316,7 +326,10 @@ def aggregate_records(records, *, call_date=None, tag=None, task_id=None, purpos
               "by_provider": list(providers.values()),
               "calls": 0, "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "cost_cny": None,
               "note": "仅汇总已记录指标；模型记录数不等于画像点或HTTP尝试数，缺失记录与usage不代表免费。"}
-    return _finish_usage(result, prices, partial=not coverage["price_complete"])
+    _finish_usage(result, prices, partial=not coverage["price_complete"])
+    if data_dir is not None:
+        _task_coverage(result, data_dir, scope["task_id"], records, conflicting_ids)
+    return result
 
 
 def usage_text(usage):
@@ -376,7 +389,7 @@ def metrics_fingerprint(data_dir):
     return tuple(result)
 
 
-def _task_coverage(result, data_dir, task_id, records):
+def _task_coverage(result, data_dir, task_id, records, conflicting_ids=None):
     if not task_id:
         return
     path = Path(data_dir) / "backfill_tasks" / (_TASK_ID.fullmatch(task_id).group(1) + ".json")
@@ -403,27 +416,23 @@ def _task_coverage(result, data_dir, task_id, records):
             raise ValueError
         # Only the same task's material ownership can cover its durable markers.
         # Call-date filtering is deliberately absent: a task can span midnight.
-        all_task_attempts, seen_ids = 0, set()
-        conflicting_ids = _conflicting_metric_ids(records)
+        all_task_attempts = 0
+        seen_ids = _conflicting_metric_ids(records) if conflicting_ids is None else set(conflicting_ids)
         for metric in records:
             if metric.get("task_id") != task_id:
                 continue
             if (metric.get("room_tag") != tag or metric.get("data_date") != data_date
                     or metric.get("purpose") != "review"):
                 raise ValueError
-            metric_id = metric.get("metric_id")
-            if isinstance(metric_id, str) and (metric_id in conflicting_ids or metric_id in seen_ids):
-                continue
-            if isinstance(metric_id, str):
-                seen_ids.add(metric_id)
             attempts = _attempts(metric)
-            if attempts is not None:
+            if attempts is not None and metric["metric_id"] not in seen_ids:
+                seen_ids.add(metric["metric_id"])
                 all_task_attempts += len(attempts)
         if all_task_attempts > markers:
             raise ValueError
         # Marker writes precede actual SDK sends, so this is a conservative gap,
         # explicitly not an additional HTTP count or token estimate.
-        uncovered = max(0, markers - all_task_attempts)
+        uncovered = markers - all_task_attempts
         pending = sent and not settled
     except (OSError, ValueError, KeyError, TypeError, AttributeError, StopIteration):
         result["coverage"]["task_state_unavailable"] = True
@@ -440,7 +449,7 @@ def _task_coverage(result, data_dir, task_id, records):
 def read_usage(data_dir, call_date=None, *, tag=None, task_id=None, purpose=None,
                data_date=None, include_probes=False):
     """Read existing metrics and (only for task lookup) conservative lease evidence."""
-    _filters(call_date, tag, task_id, purpose, data_date)
+    scope = _filters(call_date, tag, task_id, purpose, data_date)
     records, invalid, complete = [], 0, True
     try:
         for path in _metric_files(data_dir):
@@ -453,20 +462,16 @@ def read_usage(data_dir, call_date=None, *, tag=None, task_id=None, purpose=None
                         if not line.strip():
                             continue
                         try:
-                            if len(line) > 1024 * 1024:
-                                raise ValueError
-                            item = json.loads(line)
-                            if not isinstance(item, dict):
-                                raise ValueError
-                            records.append(item)
+                            item = json.loads(line) if len(line) <= 1024 * 1024 else None
                         except (ValueError, TypeError):
+                            item = None
+                        if isinstance(item, dict):
+                            records.append(item)
+                        else:
                             invalid += 1
             except (OSError, UnicodeError):
                 complete = False
     except OSError:
         complete = False
-    result = aggregate_records(records, call_date=call_date, tag=tag, task_id=task_id,
-        purpose=purpose, data_date=data_date, include_probes=include_probes,
-        invalid_records=invalid, source_complete=complete)
-    _task_coverage(result, data_dir, task_id, records)
-    return result
+    return _aggregate(records, scope, include_probes, invalid, complete, data_dir,
+                      data_date=data_date)

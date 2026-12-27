@@ -23,20 +23,21 @@ class CleanupError(RecordError):
     pass
 
 
+_require = CleanupError.require
+
+
 def operation_path(data, folder, name):
     folder = audio.safe_folder(data, folder)
     audio._number(name)
-    match = re.fullmatch(r"audio_(.+)_([0-9]{4}-[0-9]{2}-[0-9]{2})", folder.name)
-    if match is None:
-        raise CleanupError("invalid_folder")
+    match = audio.DAY_FOLDER.fullmatch(folder.name)
+    _require(match is not None, "invalid_folder")
     try:
         datetime.strptime(match[2], "%Y-%m-%d")
     except ValueError as error:
         raise CleanupError("invalid_folder") from error
     directory = folder / ".cleanup"
     audio._no_links(directory)
-    if directory.exists() and not directory.is_dir():
-        raise CleanupError("cleanup_record_invalid")
+    _require(not directory.exists() or directory.is_dir(), "cleanup_record_invalid")
     return directory / (Path(name).stem + ".json")
 
 
@@ -48,8 +49,7 @@ def read_operation(data, folder, name, closed, generation, result_sha256):
             or audio.verify_closed(data, folder, name, require_source=False) != closed):
         raise CleanupError("cleanup_binding_conflict")
     try:
-        if audio._regular(path).st_size > _MAX_OPERATION:
-            raise CleanupError("cleanup_record_invalid")
+        _require(audio._regular(path).st_size <= _MAX_OPERATION, "cleanup_record_invalid")
         value = audio.read_json(path)
     except FileNotFoundError:
         return None
@@ -68,8 +68,7 @@ def read_operation(data, folder, name, closed, generation, result_sha256):
 
 
 def _write_operation(path, value):
-    if len(_payload(value)) + 1 > _MAX_OPERATION:
-        raise CleanupError("cleanup_record_invalid")
+    _require(len(_payload(value)) + 1 <= _MAX_OPERATION, "cleanup_record_invalid")
     audio.atomic_json(path, value)
 
 
@@ -79,8 +78,7 @@ class _Disposition(ctypes.Structure):
 
 class _Windows:
     def __init__(self):
-        if os.name != "nt":
-            raise CleanupError("cleanup_platform_unsupported")
+        _require(os.name == "nt", "cleanup_platform_unsupported")
         self.api = ctypes.WinDLL("kernel32", use_last_error=True)
         self.api.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
                                         wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
@@ -95,8 +93,7 @@ class _Windows:
     def final_path(self, handle):
         buffer = ctypes.create_unicode_buffer(32768)
         size = self.api.GetFinalPathNameByHandleW(handle, buffer, len(buffer), 0)
-        if not 0 < size < len(buffer):
-            raise CleanupError("cleanup_handle_unconfirmed")
+        _require(0 < size < len(buffer), "cleanup_handle_unconfirmed")
         value = buffer.value
         if value.startswith("\\\\?\\UNC\\"):
             value = "\\\\" + value[8:]
@@ -171,8 +168,7 @@ class _Guard:
             valid = (current.st_dev, current.st_ino) == self.signature[:2]
         else:
             valid = audio._signature(current) == self.signature and current.st_nlink == 1
-        if not valid or self.native.final_path(self.handle) != self.expected_path:
-            raise CleanupError("cleanup_handle_unconfirmed")
+        _require(valid and self.native.final_path(self.handle) == self.expected_path, "cleanup_handle_unconfirmed")
 
     def __exit__(self, *_args):
         self.close()
@@ -183,15 +179,12 @@ def _fingerprint_handle(guard, *, marked=False):
     os.lseek(guard.fd, 0, os.SEEK_SET)
     digest = record_io.exact_digest(lambda n: os.read(guard.fd, n), before.st_size,
                                     CleanupError("source_changed"), 1024 * 1024)
-    if audio._signature(os.fstat(guard.fd)) != audio._signature(before):
-        raise CleanupError("source_changed")
+    _require(audio._signature(os.fstat(guard.fd)) == audio._signature(before), "source_changed")
     if marked:
-        if before.st_nlink != 0 or os.fstat(guard.fd).st_nlink != 0:
-            raise CleanupError("source_changed")
+        _require(before.st_nlink == 0 and os.fstat(guard.fd).st_nlink == 0, "source_changed")
     else:
         current = audio._regular(guard.path)
-        if audio._signature(current) != audio._signature(before):
-            raise CleanupError("source_changed")
+        _require(audio._signature(current) == audio._signature(before), "source_changed")
     return {"dev": before.st_dev, "ino": before.st_ino, "size": before.st_size,
             "mtime_ns": before.st_mtime_ns, "sha256": digest}
 
@@ -251,8 +244,7 @@ def _facts(results, data, folder, name, closed, generation, digest):
     result, current_digest, ready = results._current_text(data, folder, name)
     if result["source"] != closed or result["generation"] != generation or current_digest != digest:
         raise CleanupError("cleanup_binding_conflict")
-    if not ready:
-        raise CleanupError("projection_pending")
+    _require(ready, "projection_pending")
 
 
 def _settle(data, folder, name, closed, generation, digest, pending):
@@ -261,10 +253,8 @@ def _settle(data, folder, name, closed, generation, digest, pending):
         raise CleanupError("cleanup_binding_conflict")
     value = _seal(dict(record_io.payload(pending), state="deleted"))
     _write_operation(operation_path(data, folder, name), value)
-    if read_operation(data, folder, name, closed, generation, digest) != value:
-        raise CleanupError("cleanup_commit_unconfirmed")
-    if _present(source):
-        raise CleanupError("cleanup_binding_conflict")
+    _require(read_operation(data, folder, name, closed, generation, digest) == value, "cleanup_commit_unconfirmed")
+    _require(not _present(source), "cleanup_binding_conflict")
 
 
 def cleanup_segment(data, folder, name):
@@ -280,8 +270,7 @@ def cleanup_segment(data, folder, name):
             closed = audio.verify_closed(data, folder, name, require_source=False)
             result, digest, ready = results._current_text(data, folder, name)
             generation = result["generation"]
-            if result["source"] != closed or not ready:
-                raise CleanupError("projection_pending")
+            _require(result["source"] == closed and ready, "projection_pending")
             operation = read_operation(data, folder, name, closed, generation, digest)
             present = _present(source)
             if operation is None and not present:

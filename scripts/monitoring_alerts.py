@@ -14,6 +14,7 @@ from pathlib import Path
 import time
 
 from config import sanitize_label
+from scripts.watch_records import committed_rows
 
 STARTUP_GRACE_SECONDS = 300.0
 UNKNOWN_SECONDS = 600.0
@@ -43,11 +44,9 @@ def safe_tag(tag):
 
 
 def _unique_object(pairs):
-    result = {}
-    for key, value in pairs:
-        if key in result:
-            raise ValueError("duplicate_json_key")
-        result[key] = value
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate_json_key")
     return result
 
 
@@ -94,22 +93,7 @@ def target_watch_enabled(roster_path, tag, expected_sec_uid=None):
 
 
 def _tail_records(path):
-    try:
-        with path.open("rb") as handle:
-            size = handle.seek(0, 2)
-            offset = max(0, size - TAIL_BYTES)
-            handle.seek(offset)
-            data = handle.read(TAIL_BYTES)
-    except OSError:
-        return
-    # Ignore both a cut first record and an unfinished last record.
-    for line in reversed(data.split(b"\n")[1 if offset else 0:-1]):
-        try:
-            row = json.loads(line, object_pairs_hook=_unique_object)
-        except (ValueError, UnicodeError):
-            continue
-        if isinstance(row, dict):
-            yield row
+    yield from committed_rows(path, TAIL_BYTES, object_pairs_hook=_unique_object)
 
 
 def latest_business_timestamp(data_dir, tag, now, *, file_tag=None):

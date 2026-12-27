@@ -20,6 +20,7 @@ start 幂等（已在跑就返回 already_running，不报错）—— 前端连
 from __future__ import annotations
 
 import json
+from collections import Counter
 from contextlib import suppress
 import math
 import os
@@ -406,18 +407,15 @@ def recording_health(entry: dict, now: float | None = None,
                      instance: dict | None = None) -> dict:
     """只在可信且新鲜的在播状态下要求录音；配额暂停是正常状态。"""
     stamp = time.time() if now is None else now
-    result = {"state": "disabled", "age_sec": None}
     if not entry.get("enabled", True) or not entry.get("record"):
-        return result
+        return {"state": "disabled", "age_sec": None}
     tag = entry["tag"]
     instance = instance_status("record", tag) if instance is None else instance
     # 仅录音路没有独立 watch 可替它蹲守，配置要求 recorder 自身常驻。
     if not entry.get("watch") and not instance["running"]:
         return {"state": "stopped", "age_sec": None}
     watch = _last_watch_state(tag)
-    if not watch:
-        return {"state": "unknown", "age_sec": None}
-    if watch.get("error") or str(watch.get("api_msg") or "").lower() == "blocked":
+    if not watch or watch.get("error") or str(watch.get("api_msg") or "").lower() == "blocked":
         return {"state": "unknown", "age_sec": None}
     try:
         if stamp - float(watch.get("ts") or 0) > WATCH_STALE_SEC:
@@ -453,30 +451,22 @@ def recording_health(entry: dict, now: float | None = None,
         since = (_watch_session_start(tag, sid, stamp, str(watch.get("web_rid") or ""))
                  if sid and watch.get("web_rid") else None)
     progress = _record_audio_progress(tag, instance, watch, stamp)
-    if progress is not None:
-        latest = progress["last_audio"]
-        if latest is not None and since is not None and latest < since:
-            latest = None
-        if latest is not None:
-            age = stamp - latest
-            return {"state": "stalled" if age > RECORD_STALE_SEC else "ok",
-                    "age_sec": int(max(0, age)),
-                    "reason": "invalid_audio" if progress["invalid_audio"] else "audio_progress"}
-    if since is None:
+    latest = progress["last_audio"] if progress is not None else None
+    if latest is not None and since is not None and latest < since:
+        latest = None
+    if latest is None and since is None:
         return {"state": "unknown", "age_sec": None}
-    latest = None
-    fragments = ([] if progress and progress.get("scope_mismatch")
-                 else _recent_recording_fragments(tag, stamp, since))
     invalid_fragment = bool(progress and progress["invalid_audio"])
-    for modified, path in fragments:
-        # For a new worker without audio, allow only already-written same-session
-        # audio as a restart bridge. Current network/file growth is not a receipt.
-        if progress is not None and modified > progress["created"]:
-            continue
-        if _flv_has_recent_aac(path):
-            latest = modified
-            break
-        invalid_fragment = True
+    if latest is None and not (progress and progress.get("scope_mismatch")):
+        for modified, path in _recent_recording_fragments(tag, stamp, since):
+            # For a new worker without audio, allow only already-written same-session
+            # audio as a restart bridge. Current network/file growth is not a receipt.
+            if progress is not None and modified > progress["created"]:
+                continue
+            if _flv_has_recent_aac(path):
+                latest = modified
+                break
+            invalid_fragment = True
     if latest is not None:
         age = max(0, stamp - latest)
         return {"state": "stalled" if age > RECORD_STALE_SEC else "ok",
@@ -561,18 +551,19 @@ def status_all(roster: dict) -> dict:
 
 def _health_of(items: list) -> dict:
     enabled = [x for x in items if x["enabled"]]
-    bad = [x for x in enabled if x["state"] in ("stalled", "stopped", "silent")]
+    counts = Counter(x["state"] for x in enabled if isinstance(x["state"], str))
     return {
         "total": len(items),
         "enabled": len(enabled),
-        "ok": len([x for x in enabled if x["state"] in ("ok", "unknown")]),
-        "stalled": len([x for x in enabled if x["state"] == "stalled"]),
-        "stopped": len([x for x in enabled if x["state"] == "stopped"]),
-        "silent": len([x for x in enabled if x["state"] == "silent"]),
+        "ok": counts["ok"] + counts["unknown"],
+        "stalled": counts["stalled"],
+        "stopped": counts["stopped"],
+        "silent": counts["silent"],
         "problems": [{"tag": x["tag"], "state": x["state"],
                       "watch_age_sec": x["watch_age_sec"],
                       "record_state": x.get("record_state"),
-                      "record_age_sec": x.get("record_age_sec")} for x in bad],
+                      "record_age_sec": x.get("record_age_sec")}
+                     for x in enabled if x["state"] in ("stalled", "stopped", "silent")],
     }
 
 
@@ -713,21 +704,12 @@ def stop(kind: str, tag: str) -> dict:
 
 
 def start_anchor(entry: dict, kinds=("watch", "record")) -> dict:
-    out = {}
-    for k in kinds:
-        if k == "watch" and not entry.get("watch"):
-            continue
-        if k == "record" and not entry.get("record"):
-            continue
-        out[k] = start(k, entry)
-    return out
+    return {kind: start(kind, entry) for kind in kinds
+            if kind not in ("watch", "record") or entry.get(kind)}
 
 
 def stop_anchor(tag: str, entry: dict, kinds=("watch", "record")) -> dict:
-    out = {}
-    for k in kinds:
-        out[k] = stop(k, tag)
-    return out
+    return {kind: stop(kind, tag) for kind in kinds}
 
 
 def restart_anchor(tag: str, entry: dict, kinds=("watch", "record")) -> dict:

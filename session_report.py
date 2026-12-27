@@ -38,6 +38,7 @@ import statistics
 import time
 from bisect import bisect_left, bisect_right
 from collections import Counter, deque
+from itertools import chain
 from typing import Any, Dict, List, Optional, Tuple
 
 from report_utils import load_jsonl as _load_jsonl, time_buckets
@@ -81,10 +82,9 @@ def _load_stats(path: str) -> List[Tuple[int, int, Optional[int]]]:
             continue  # is_hidden / 0 值快照不进序列
         pv = rec.get("total_pv")
         pv = int(pv) if isinstance(pv, (int, float)) else None
-        prev = rows.get(ts)
         # 同秒取 online 更大者；total_pv 取有值者
-        rows[ts] = (max(online, prev[0]) if prev else online,
-                    pv if pv is not None else (prev[1] if prev else None))
+        prev_online, prev_pv = rows.get(ts, (0, None))
+        rows[ts] = (max(online, prev_online), pv if pv is not None else prev_pv)
     return sorted((ts, v[0], v[1]) for ts, v in rows.items())
 
 
@@ -199,47 +199,51 @@ def _merge_highlights(jumps: List[Dict[str, Any]],
     kind 命名：单类原样；{online_jump, danmaku_burst} 两类合并 → "both"（历史行为）；
     出现第三类（lottery_suspect）时用 "+" 连接全部类别名。
     """
-    groups: List[List[Dict[str, Any]]] = []
-    for p in sorted(jumps + bursts + (suspects or []), key=lambda point: point["ts"]):
-        if groups and p["ts"] - groups[-1][-1]["ts"] <= MERGE_WINDOW_S:
-            groups[-1].append(p)
-        else:
-            groups.append([p])
     merged = []
-    for g in groups:
-        kinds = sorted({p["kind"] for p in g})
-        if kinds == ["danmaku_burst", "online_jump"]:
-            kind_name = "both"
-        else:
-            kind_name = "+".join(kinds)
-        item: Dict[str, Any] = {
-            "ts": g[0]["ts"],
-            "kind": kind_name,
-        }
-        for p in g:
-            for k, v in p.items():
-                if k in ("ts", "kind"):
-                    continue
-                # 同名冲突（都含 ts 之外的数值）取更大峰值
-                if k not in item or (isinstance(v, (int, float))
-                                     and isinstance(item[k], (int, float))
-                                     and v > item[k]):
-                    item[k] = v
-        merged.append(item)
+    previous_ts = None
+    for p in sorted(jumps + bursts + (suspects or []), key=lambda point: point["ts"]):
+        # 按相邻点的间距续组，输出时间始终保留组内首点。
+        adjacent = previous_ts is not None and p["ts"] - previous_ts <= MERGE_WINDOW_S
+        if not adjacent:
+            merged.append({"ts": p["ts"], "kind": set()})
+        previous_ts = p["ts"]
+        item = merged[-1]
+        item["kind"].add(p["kind"])
+        for k, v in p.items():
+            if k in ("ts", "kind"):
+                continue
+            # 同名冲突（都含 ts 之外的数值）取更大峰值
+            if k not in item or (isinstance(v, (int, float))
+                                 and isinstance(item[k], (int, float))
+                                 and v > item[k]):
+                item[k] = v
+    for item in merged:
+        kinds = sorted(item["kind"])
+        item["kind"] = "both" if kinds == ["danmaku_burst", "online_jump"] else "+".join(kinds)
     return merged
 
 
 def _attach_context(highlights: List[Dict[str, Any]],
                     danmaku_records: List[Dict[str, Any]]) -> None:
     """给每个跳升点附前后文窗口（±CONTEXT_WINDOW_S 的弹幕原文）。"""
-    by_ts = sorted(danmaku_records, key=lambda r: r.get("ts", 0))
-    times = [r.get("ts", 0) for r in by_ts]
+    def timestamp(record):
+        return record.get("ts", 0)
+
+    by_ts = sorted(danmaku_records, key=timestamp)
+    # Malformed timestamps and NaN lack the total order required for bisection.
+    ordered = all(isinstance(ts, (int, float)) and ts == ts for ts in map(timestamp, by_ts))
     for h in highlights:
         lo, hi = h["ts"] - CONTEXT_WINDOW_S, h["ts"] + CONTEXT_WINDOW_S
-        first, end = bisect_left(times, lo), bisect_right(times, hi)
+        if ordered and lo <= hi:
+            first = bisect_left(by_ts, lo, key=timestamp)
+            end = bisect_right(by_ts, hi, key=timestamp)
+            count, sample = end - first, by_ts[first:min(end, first + CONTEXT_MAX_TEXTS)]
+        else:
+            window = [r for r in by_ts if lo <= timestamp(r) <= hi]
+            count, sample = len(window), window[:CONTEXT_MAX_TEXTS]
         h["window_seconds"] = CONTEXT_WINDOW_S
-        h["window_danmaku_count"] = end - first
-        h["window_texts"] = [r.get("text", "") for r in by_ts[first:min(end, first + CONTEXT_MAX_TEXTS)]]
+        h["window_danmaku_count"] = count
+        h["window_texts"] = [r.get("text", "") for r in sample]
 
 
 def compute_session(stats_path: str, danmu_path: str,
@@ -251,22 +255,26 @@ def compute_session(stats_path: str, danmu_path: str,
     danmaku_ts = [int(e["ts"]) for e in danmaku if e.get("ts")]
 
     # —— 场次统计（全部为落盘原值聚合，无推断）
-    all_ts = ([s[0] for s in series] + [int(e.get("ts") or 0) for e in events])
-    all_ts = [t for t in all_ts if t > 0]
+    start_ts = end_ts = 0
+    for ts in chain((s[0] for s in series), (int(e.get("ts") or 0) for e in events)):
+        if ts > end_ts:
+            end_ts = ts
+        if ts > 0 and (not start_ts or ts < start_ts):
+            start_ts = ts
     type_counts = dict(Counter(e.get("type") or "?" for e in events))
 
     pvs = [s[2] for s in series if s[2] is not None]
     session: Dict[str, Any] = {
         "session_id": None,  # 由调用方/元数据补
         "room_tag": room_tag,
-        "start_ts": min(all_ts) if all_ts else 0,
-        "end_ts": max(all_ts) if all_ts else 0,
+        "start_ts": start_ts,
+        "end_ts": end_ts,
         "event_total": len(events),
         "type_counts": type_counts,
         "danmaku_total": type_counts.get("danmaku", 0),
     }
-    if session["start_ts"] and session["end_ts"]:
-        session["duration_seconds"] = session["end_ts"] - session["start_ts"]
+    if start_ts:
+        session["duration_seconds"] = end_ts - start_ts
     if series:
         peak = max(series, key=lambda s: s[1])
         session["online_peak"] = peak[1]
@@ -378,21 +386,21 @@ def _run_one(args, stats_path: Optional[str], danmu_path: Optional[str],
     if not stats_path or not os.path.exists(stats_path):
         logger.error("找不到 stats 文件：%s", stats_path)
         return 1
+    directory = os.path.dirname(stats_path)
     if not danmu_path or not os.path.exists(danmu_path):
         # 从 stats 文件名推导同目录同名 danmu 文件
         base = os.path.basename(stats_path)
         if base.startswith("stats_"):
-            candidate = os.path.join(os.path.dirname(stats_path),
-                                     "danmu_" + base[len("stats_"):])
+            candidate = os.path.join(directory, "danmu_" + base[len("stats_"):])
             if os.path.exists(candidate):
                 danmu_path = candidate
     if not danmu_path or not os.path.exists(danmu_path):
         logger.error("找不到 danmu 文件：%s", danmu_path)
         return 1
     report = compute_session(stats_path, danmu_path, room_tag=tag)
+    session = report["session"]
     # 补房间元数据（若有）
-    meta_path = os.path.join(os.path.dirname(stats_path),
-                             f"room_meta_{args.platform}_{tag}.json")
+    meta_path = os.path.join(directory, f"room_meta_{args.platform}_{tag}.json")
     if os.path.exists(meta_path):
         try:
             with open(meta_path, "r", encoding="utf-8") as f:
@@ -403,24 +411,22 @@ def _run_one(args, stats_path: Optional[str], danmu_path: Optional[str],
                 # 开播真实时刻两个来源都不给 → 用本场首条消息时间近似
                 start = int(meta.get("first_msg_ts") or 0)
             if start:
-                report["session"]["start_ts"] = start
-                if report["session"].get("end_ts"):
-                    report["session"]["duration_seconds"] = (
-                        report["session"]["end_ts"] - start)
-            report["session"]["session_id"] = meta.get("session_id") or report["session"]["session_id"]
+                session["start_ts"] = start
+                if session.get("end_ts"):
+                    session["duration_seconds"] = session["end_ts"] - start
+            session["session_id"] = meta.get("session_id") or session["session_id"]
         except Exception as e:
             logger.warning("读取房间元数据失败: %s", e)
-    if not report["session"].get("session_id"):
-        report["session"]["session_id"] = f"{tag}_{args.date}"
+    if not session.get("session_id"):
+        session["session_id"] = f"{tag}_{args.date}"
 
-    out = args.out or os.path.join(
-        os.path.dirname(stats_path), f"session_{tag}_{args.date}.json")
+    out = args.out or os.path.join(directory, f"session_{tag}_{args.date}.json")
     with open(out, "w", encoding="utf-8") as f:
         json.dump(report, f, ensure_ascii=False, indent=2)
     logger.info("已生成 %s（高能时刻 %d 个，弹幕 %d 条，峰值在线 %s）",
                 out, len(report["highlights"]),
-                report["session"].get("danmaku_total", 0),
-                report["session"].get("online_peak", "—"))
+                session.get("danmaku_total", 0),
+                session.get("online_peak", "—"))
     return 0
 
 

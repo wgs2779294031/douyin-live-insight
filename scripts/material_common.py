@@ -31,6 +31,9 @@ class MaterialError(RecordError):
     pass
 
 
+_require = MaterialError.require
+
+
 def finite(value):
     try:
         return type(value) in (int, float) and math.isfinite(value)
@@ -66,8 +69,7 @@ def seal(value):
 
 
 def checked(value):
-    if not record_io.checksum_matches(value, encode):
-        raise MaterialError("material_record_invalid")
+    _require(record_io.checksum_matches(value, encode), "material_record_invalid")
     return value
 
 
@@ -87,8 +89,7 @@ def relative(name):
 
 def local_path(path):
     value = str(path)
-    if not Path(path).is_absolute() or value.startswith(("\\\\", "//")):
-        raise MaterialError("local_path_required")
+    _require(Path(path).is_absolute() and not value.startswith(("\\\\", "//")), "local_path_required")
     try:
         audio._no_links(Path(path))
     except (OSError, ValueError):
@@ -123,8 +124,7 @@ class _DirectoryGuard(audio_cleanup._Guard):
 @contextmanager
 def guard_directory(path):
     path = local_path(path)
-    if os.name != "nt":
-        raise MaterialError("material_platform_unsupported")
+    _require(os.name == "nt", "material_platform_unsupported")
     try:
         with _DirectoryGuard(path) as guard:
             yield guard
@@ -155,12 +155,10 @@ def open_file(base, name, expected=None):
     try:
         with directory_chain(base, path.parent), audio_cleanup._Guard(path) as guard:
             before = identity(guard.fd)
-            if expected is not None and before != expected:
-                raise MaterialError("material_changed")
+            _require(expected is None or before == expected, "material_changed")
             with os.fdopen(os.dup(guard.fd), "rb") as stream:
                 yield stream
-            if identity(guard.fd) != before:
-                raise MaterialError("material_changed")
+            _require(identity(guard.fd) == before, "material_changed")
             guard.verify()
     except MaterialError:
         raise
@@ -181,11 +179,9 @@ def read_json(path, limit=MAX_MANIFEST_BYTES, expected_sha=None):
         raw = stream.read(limit + 1)
     if len(raw) > limit:
         raise MaterialError("material_capacity")
-    if expected_sha is not None and hashlib.sha256(raw).hexdigest() != expected_sha:
-        raise MaterialError("material_checksum_mismatch")
+    _require(expected_sha is None or hashlib.sha256(raw).hexdigest() == expected_sha, "material_checksum_mismatch")
     value = decode(raw)
-    if not isinstance(value, dict):
-        raise MaterialError("material_record_invalid")
+    _require(isinstance(value, dict), "material_record_invalid")
     return value
 
 
@@ -203,20 +199,17 @@ def describe_file(base, name):
     tail = 0
     with open_file(base, name) as stream:
         before = identity(stream.fileno())
-        if before["size"] > MAX_FILE_BYTES:
-            raise MaterialError("material_capacity")
+        _require(before["size"] <= MAX_FILE_BYTES, "material_capacity")
         while raw := stream.read(CHUNK_BYTES):
             length += len(raw)
             digest.update(raw)
             chunks.append(hashlib.sha256(raw).hexdigest())
             for part in raw.splitlines(keepends=True):
                 tail += len(part)
-                if tail > MAX_LINE_BYTES:
-                    raise MaterialError("material_line_too_large")
+                _require(tail <= MAX_LINE_BYTES, "material_line_too_large")
                 if part.endswith(b"\n"):
                     tail = 0
-        if tail:
-            raise MaterialError("material_truncated_line")
+        _require(not tail, "material_truncated_line")
     return {"path": str(relative(name)), "bytes": length, "sha256": digest.hexdigest(),
             "identity": before, "chunks": chunks}
 
@@ -227,12 +220,10 @@ def delete_owned_file(base, name, expected_sha):
     may_mark = False
     with directory_chain(base, path.parent), audio_cleanup._Guard(path, delete=True) as guard:
         before = identity(guard.fd)
-        if before["size"] > 512 * 1024 * 1024:
-            raise MaterialError("material_capacity")
+        _require(before["size"] <= 512 * 1024 * 1024, "material_capacity")
         digest = record_io.exact_digest(lambda n: os.read(guard.fd, n), before["size"],
                                         MaterialError("material_changed"), CHUNK_BYTES)
-        if identity(guard.fd) != before or digest != expected_sha:
-            raise MaterialError("material_changed")
+        _require(identity(guard.fd) == before and digest == expected_sha, "material_changed")
         try:
             # TRUE may take effect and then raise before returning. Retain
             # cancellation responsibility until postmark identity is checked.
@@ -262,26 +253,22 @@ def delete_empty_directory(base, name, expected_scope, *, owner_sha=None):
     path = Path(base).joinpath(*relative(name).parts)
     with directory_chain(base, path):
         before = audio.data_scope(path)
-        if (before["dev"], before["ino"]) != (expected_scope["dev"], expected_scope["ino"]):
-            raise MaterialError("material_changed")
+        _require((before["dev"], before["ino"]) == (expected_scope["dev"], expected_scope["ino"]), "material_changed")
         with os.scandir(path) as entries:
             names = sorted(entry.name for entry in entries)
-        if names != ([".owner.json"] if owner_sha is not None else []):
-            raise MaterialError("material_unknown_artifact")
+        _require(names == ([".owner.json"] if owner_sha is not None else []), "material_unknown_artifact")
     # Listing while holding a share-zero directory DELETE handle conflicts
     # with Windows enumeration. Reopen the same identity exclusively only
     # after this guarded listing; SetDisposition still refuses nonempty dirs.
     with directory_chain(base, path.parent), audio_cleanup._Guard(path, directory=True, delete=True) as guard:
         info = os.fstat(guard.fd)
-        if (info.st_dev, info.st_ino) != (expected_scope["dev"], expected_scope["ino"]):
-            raise MaterialError("material_changed")
+        _require((info.st_dev, info.st_ino) == (expected_scope["dev"], expected_scope["ino"]), "material_changed")
         if owner_sha is not None:
             # The parent directory's DELETE handle is already pinned. Opening
             # another parent read guard would conflict with our own handle.
             with audio_cleanup._Guard(path / ".owner.json", delete=True) as owner:
                 before = identity(owner.fd)
-                if before["size"] > 65536:
-                    raise MaterialError("material_owner_unconfirmed")
+                _require(before["size"] <= 65536, "material_owner_unconfirmed")
                 raw = os.read(owner.fd, 65537)
                 if hashlib.sha256(raw).hexdigest() != owner_sha or identity(owner.fd) != before:
                     raise MaterialError("material_owner_unconfirmed")

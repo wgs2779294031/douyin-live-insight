@@ -24,10 +24,8 @@ board_watchdog 的看板看护）都依赖「自己还活着」。2026-10-22 16:
 """
 from __future__ import annotations
 
-import json
 from contextlib import suppress
 import math
-import os
 import subprocess
 import sys
 import time
@@ -39,7 +37,7 @@ import anchor_manager as mgr          # noqa: E402
 import anchor_roster as roster_mod    # noqa: E402
 import notify                          # noqa: E402
 from board_alert import read_alert_state, write_alert_json as _save_json, _fmt_age  # noqa: E402
-from watch_records import recent_rows  # noqa: E402
+from watch_records import committed_rows, recent_rows  # noqa: E402
 from watch_anchor_live import classify_env_failure, is_confirmed_offline  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -102,26 +100,7 @@ def _last_json_line(path: Path, tail_bytes: int = 8192):
 
 
 def _tail_records(path, limit):
-    """Yield committed records, newest first, including a barrier for unreadable records."""
-    try:
-        with path.open("rb") as f:
-            size = f.seek(0, os.SEEK_END)
-            offset = max(0, size - limit)
-            f.seek(offset)
-            data = f.read(size - offset)
-    except FileNotFoundError:
-        return
-    except OSError:
-        yield None
-        return
-    lines = data.split(b"\n")[1 if offset else 0:-1]
-    for line in reversed(lines):
-        if line.strip():
-            try:
-                row = json.loads(line)
-            except (ValueError, UnicodeError):
-                row = None
-            yield row if isinstance(row, dict) else None
+    yield from committed_rows(path, limit, barriers=True)
 
 
 def _usable_ts(value, now):

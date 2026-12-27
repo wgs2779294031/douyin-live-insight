@@ -14,6 +14,7 @@ from scripts import material_common as common
 from scripts.local_context import CONTEXT_PATHS, valid_instance
 
 MaterialError = common.MaterialError
+_require = MaterialError.require
 _VERSION = common.VERSION
 _HEX = re.compile(r"[0-9a-f]{64}\Z")
 MAX_TREE_ENTRIES = 16384
@@ -45,8 +46,7 @@ def _bounded_hash(base, name, limit):
 
 
 def is_ready(store, *, check_scope=False):
-    if store is None:
-        raise MaterialError("materials_unavailable")
+    _require(store is not None, "materials_unavailable")
     try:
         info = store.root.lstat()
     except FileNotFoundError:
@@ -74,8 +74,7 @@ def read_status(store, format_refresh, failure_code, *, check_scope=False):
             with store.snapshot() as snapshot:
                 manifest = snapshot.manifest
                 version = common.version(manifest.get("version"))
-                if version is None:
-                    raise MaterialError("material_record_invalid")
+                _require(version is not None, "material_record_invalid")
                 refresh = format_refresh(snapshot.status)
                 result = {"state": "ready", "code": None, "version": version,
                           "generated_at": common.timestamp(manifest.get("generated_at")),
@@ -98,21 +97,17 @@ class MaterialStore:
             raise MaterialError("customer_context_required")
         self.context, self.instance_id, self.wall = dict(context), context["instance_id"], wall_time
         self.data = common.local_path(context.get("data", ""))
-        if self.data.parent == self.data:
-            raise MaterialError("data_volume_root")
+        _require(self.data.parent != self.data, "data_volume_root")
         suffix = hashlib.sha256(self.instance_id.encode()).hexdigest()[:12]
         default = self.data.with_name(self.data.name[:80] + ".materials-" + suffix)
-        if derived_root is not None and not isinstance(derived_root, (str, os.PathLike)):
-            raise MaterialError("local_path_required")
+        _require(derived_root is None or isinstance(derived_root, (str, os.PathLike)), "local_path_required")
         self.root = common.local_path(default if derived_root is None else derived_root)
         if self.root == self.data or self.root in self.data.parents or self.data in self.root.parents:
             raise MaterialError("material_path_overlap")
-        if self.root.parent != self.data.parent:
-            raise MaterialError("material_sibling_required")
+        _require(self.root.parent == self.data.parent, "material_sibling_required")
         for key in ("profile", "config", "roster"):
             if context.get(key):
-                if not isinstance(context[key], (str, os.PathLike)):
-                    raise MaterialError("local_path_required")
+                _require(isinstance(context[key], (str, os.PathLike)), "local_path_required")
                 protected = common.local_path(context[key])
                 if protected == self.root or protected in self.root.parents or self.root in protected.parents:
                     raise MaterialError("material_path_overlap")
@@ -126,8 +121,7 @@ class MaterialStore:
     def _owner(self, *, create=False):
         self._scope()
         if not self.root.exists():
-            if not create:
-                raise MaterialError("materials_not_ready")
+            _require(create, "materials_not_ready")
             self.root.mkdir()
             owner = common.seal({"schema": 1, "kind": "local_materials_owner", "instance_id": self.instance_id,
                 "owner_id": secrets.token_hex(16), "cursor_key": secrets.token_hex(32),
@@ -164,8 +158,7 @@ class MaterialStore:
         return value
 
     def _version_owner(self, owner, version):
-        if not _VERSION.fullmatch(version):
-            raise MaterialError("material_version_invalid")
+        _require(_VERSION.fullmatch(version), "material_version_invalid")
         path = self.root / "versions" / version
         value = _read_checked(path / ".owner.json", 65536)
         self._check_version_owner(owner, version, value, audio.data_scope(path))
@@ -242,8 +235,7 @@ class MaterialStore:
                 with common.directory_chain(path, parent), os.scandir(parent) as entries:
                     for entry in entries:
                         inspected += 1
-                        if inspected > MAX_TREE_ENTRIES:
-                            raise MaterialError("material_capacity")
+                        _require(inspected <= MAX_TREE_ENTRIES, "material_capacity")
                         leaf = parent / entry.name
                         common.local_path(leaf)
                         info = leaf.lstat()
@@ -256,11 +248,9 @@ class MaterialStore:
                         if is_dir:
                             lease = leases.enter_context(common.guard_directory(leaf))
                             held = os.fstat(lease.fd)
-                            if (held.st_dev, held.st_ino) != (info.st_dev, info.st_ino):
-                                raise MaterialError("material_changed")
+                            _require((held.st_dev, held.st_ino) == (info.st_dev, info.st_ino), "material_changed")
                             physical = {"dev": info.st_dev, "ino": info.st_ino}
-                            if receipt is not None and receipt["directories"][name] != physical:
-                                raise MaterialError("material_changed")
+                            _require(receipt is None or receipt["directories"][name] == physical, "material_changed")
                             directories.append((leaf, physical))
                             pending.append(leaf)
                         else:
@@ -272,8 +262,7 @@ class MaterialStore:
             for name in files:
                 hashes[name], size = _bounded_hash(path, name, min(common.MAX_FILE_BYTES, MAX_GC_BYTES - hashed_bytes))
                 hashed_bytes += size
-                if expected is not None and hashes[name] != expected[name]:
-                    raise MaterialError("material_changed")
+                _require(expected is None or hashes[name] == expected[name], "material_changed")
             if receipt is None:
                 receipt = common.seal({"schema": 1, "kind": "material_gc", "version": version,
                     "owner_id": owner["owner_id"], "data_scope": self.scope, "version_scope": audio.data_scope(path),
@@ -293,14 +282,11 @@ class MaterialStore:
     def _gc_receipts(self, owner, kept):
         with common.guard_directory(self.root / "gc"), os.scandir(self.root / "gc") as entries:
             names = [entry.name for entry in entries]
-        if len(names) > 3:
-            raise MaterialError("material_capacity")
+        _require(len(names) <= 3, "material_capacity")
         for name in names:
-            if not re.fullmatch(r"v_[0-9a-f]{32}\.json", name):
-                raise MaterialError("material_unknown_artifact")
+            _require(re.fullmatch(r"v_[0-9a-f]{32}\.json", name), "material_unknown_artifact")
             version = name[:-5]
-            if version in kept:
-                raise MaterialError("material_owner_unconfirmed")
+            _require(version not in kept, "material_owner_unconfirmed")
             if not (self.root / "versions" / version).exists():
                 receipt = self._receipt(owner, version)
                 common.delete_owned_file(self.root / "gc", name, hashlib.sha256(common.encode(receipt)).hexdigest())
@@ -316,8 +302,7 @@ class MaterialStore:
         # Permanent lock sidecars and unknown user files are never removed.
         with os.scandir(self.root) as entries:
             for inspected, entry in enumerate(entries, 1):
-                if inspected > 128:
-                    raise MaterialError("material_capacity")
+                _require(inspected <= 128, "material_capacity")
                 if re.fullmatch(r"(?:owner|current|refresh)\.json\.[a-z0-9_]{8}\.tmp", entry.name):
                     digest, _ = _bounded_hash(self.root, entry.name, 65536)
                     common.delete_owned_file(self.root, entry.name, digest)
@@ -387,8 +372,7 @@ class MaterialStore:
             self._metadata_temps()
             self._gc_receipts(owner, kept)
             versions = sorted(item.name for item in (self.root / "versions").iterdir())
-            if len(versions) > 3:
-                raise MaterialError("material_capacity")
+            _require(len(versions) <= 3, "material_capacity")
             for version in versions:
                 if version not in kept:
                     self._prune(owner, version)
@@ -450,8 +434,7 @@ class MaterialStore:
                 observed = self._pointer(owner)
             except (OSError, ValueError):
                 return False
-            if observed != current:
-                raise MaterialError("material_publish_unconfirmed")
+            _require(observed == current, "material_publish_unconfirmed")
         return True
 
     @contextmanager
@@ -462,8 +445,7 @@ class MaterialStore:
             stack.enter_context(common.guard_directory(self.root))
             owner_identity = common.identity(self.root / "owner.json")
             owner = self._owner()
-            if common.identity(self.root / "owner.json") != owner_identity:
-                raise MaterialError("material_changed")
+            _require(common.identity(self.root / "owner.json") == owner_identity, "material_changed")
             pointer = self._pointer(owner)
             path = self.root / "versions" / pointer["version"]
             stack.enter_context(common.directory_chain(self.root, path))
@@ -486,8 +468,7 @@ class MaterialStore:
                     status["snapshot_stale"] = diagnostic["state"] != "success"
             def finish():
                 self._scope()
-                if common.identity(self.root / "owner.json") != owner_identity:
-                    raise MaterialError("material_changed")
+                _require(common.identity(self.root / "owner.json") == owner_identity, "material_changed")
                 latest = self._pointer(owner)
                 if latest["version"] != pointer["version"] or latest["manifest_sha256"] != pointer["manifest_sha256"]:
                     raise MaterialError("material_version_changed")
@@ -530,8 +511,7 @@ def main(argv=None):
     options = vars(parser.parse_args(argv))
     source, command = options.pop("context"), options.pop("command")
     try:
-        if not source:
-            raise MaterialError("customer_context_required")
+        _require(source, "customer_context_required")
         # Reject remote path strings before the general context loader resolves
         # them; this entry point is local and never probes NAS paths.
         raw = common.read_json(common.local_path(source), 65536)

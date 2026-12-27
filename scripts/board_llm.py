@@ -56,6 +56,10 @@ def _load_json(path):
         return None
 
 
+def _dict_or_empty(value):
+    return value if isinstance(value, dict) else {}
+
+
 def _num(v):
     try:
         return int(v)
@@ -72,6 +76,7 @@ def _key_tail(k):
 
 
 _PROVIDER_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_-]{0,63}\Z")
+_PROVIDER_PROTOCOLS = ("doubao", "openai_compatible")
 _PROVIDER_TEST_TIMEOUT = 8.0
 _TEST_LOCKS = {}
 _TEST_LOCKS_GUARD = threading.Lock()
@@ -100,7 +105,7 @@ def _provider_name(value):
 def _provider_protocol(name, value=None):
     if value is None:
         return "doubao" if name == "doubao" else "openai_compatible"
-    if value not in ("doubao", "openai_compatible"):
+    if value not in _PROVIDER_PROTOCOLS:
         raise ValueError("invalid_model_settings")
     return value
 
@@ -145,10 +150,10 @@ def _provider_key(value):
 def _provider_draft(body):
     required = {"provider", "protocol", "base_url", "model"}
     if (not isinstance(body, dict) or not required <= body.keys() <= required | {"api_key"}
-            or body.get("protocol") not in ("doubao", "openai_compatible")):
+            or body.get("protocol") not in _PROVIDER_PROTOCOLS):
         raise ValueError("invalid_model_settings")
     name = _provider_name(body.get("provider"))
-    return {"provider": name, "protocol": _provider_protocol(name, body.get("protocol")),
+    return {"provider": name, "protocol": body["protocol"],
             "base_url": _provider_url(body.get("base_url")),
             "model": _plain_field(body.get("model"), 256),
             "api_key": _provider_key(body.get("api_key", ""))}
@@ -163,8 +168,7 @@ def _safe_display(value, limit, secret=""):
 
 
 def _saved_provider_key(entry):
-    if not isinstance(entry, dict):
-        return ""
+    entry = _dict_or_empty(entry)
     return entry.get("api_key") or entry.get("key") or ""
 
 
@@ -177,7 +181,8 @@ def _secret_embedded(settings, secret):
 
 def _provider_secrets(config, extra=""):
     """All present/legacy credentials are confidential across provider names."""
-    secrets = {extra.strip()} if isinstance(extra, str) and extra.strip() else set()
+    extra = extra.strip() if isinstance(extra, str) else ""
+    secrets = {extra} if extra else set()
     if isinstance(config, dict):
         remember_llm_secrets(config.get("llm"), secrets)
     return secrets
@@ -310,7 +315,7 @@ def read_status(data_dir: str, config_path: str, date: str) -> dict:
     providers = llm.get("providers")
     if isinstance(providers, dict):
         for name, p in providers.items():
-            p = p if isinstance(p, dict) else {}
+            p = _dict_or_empty(p)
             key = _saved_provider_key(p)
             key = key if isinstance(key, str) else ""
             try:
@@ -359,10 +364,8 @@ def read_status(data_dir: str, config_path: str, date: str) -> dict:
     }
     # 用途维度开关（2026-10-25）：realtime=实时台词辅助，review=对外复盘建议。
     # 没配 = 都算开（旧行为）。
-    raw_gate = _load_json(gate_path(data_dir))
-    gate = raw_gate if isinstance(raw_gate, dict) else {}
-    pur = gate.get("purposes")
-    pur = pur if isinstance(pur, dict) else {}
+    gate = _dict_or_empty(_load_json(gate_path(data_dir)))
+    pur = _dict_or_empty(gate.get("purposes"))
     out["purposes"] = {key: bool(pur.get(key, True)) for key in ("realtime", "review")}
     # 单主播开关：这些 tag 的 LLM 调用会被 LLMRouter 直接跳过（秒生效）。
     for field in ("tags_off", "tags_on"):
@@ -429,7 +432,8 @@ def _write_gate_unlocked(path, enabled, active_provider, actor, purposes, tag_of
         if identity is None:
             cur[name] = old + 1
         else:
-            cur[name] = dict(old, **{identity: old.get(identity, 0) + 1})
+            old[identity] = old.get(identity, 0) + 1
+            cur[name] = old
     if enabled is not None:
         if type(enabled) is not bool:
             raise ValueError("enabled必须是布尔值")
@@ -439,24 +443,23 @@ def _write_gate_unlocked(path, enabled, active_provider, actor, purposes, tag_of
     if active_provider is not None:
         cur["active_provider"] = str(active_provider)
     if purposes:
-        p = cur.get("purposes")
-        p = p if isinstance(p, dict) else {}
-        p.update({str(k): bool(v) for k, v in purposes.items()})
-        cur["purposes"] = p
+        cur["purposes"] = _dict_or_empty(cur.get("purposes"))
         for name, allowed in purposes.items():
+            key = str(name)
+            cur["purposes"][key] = bool(allowed)
             if allowed is False:
-                advance("purpose_pause_generation", str(name))
+                advance("purpose_pause_generation", key)
     if tag_off:
         tag, off = str(tag_off[0]), bool(tag_off[1])
         for field, include in (("tags_off", off), ("tags_on", not off)):
-            tags = [str(x) for x in (cur.get(field) or []) if x]
+            existing = (str(x) for x in (cur.get(field) or []) if x)
+            tags = [x for x in existing if include or x != tag]
             if include and tag not in tags:
                 tags.append(tag)
-            elif not include:
-                tags = [x for x in tags if x != tag]
+            # Keep the original key order on the first per-room pause.
+            if field == "tags_on" and off:
+                advance("tag_pause_generation", tag)
             cur[field] = tags
-        if off:
-            advance("tag_pause_generation", tag)
     cur["updated_at"] = _now_iso()
     cur["updated_by"] = actor
     _atomic_write_json(path, cur)
@@ -465,9 +468,7 @@ def _write_gate_unlocked(path, enabled, active_provider, actor, purposes, tag_of
 
 def read_tags_off(data_dir):
     """单主播关闭名单（闸门 tags_off）。"""
-    g = _load_json(gate_path(data_dir))
-    if not isinstance(g, dict):
-        return []
+    g = _dict_or_empty(_load_json(gate_path(data_dir)))
     return [str(x) for x in (g.get("tags_off") or []) if x]
 
 
@@ -491,11 +492,9 @@ def automatic_status(data_dir, config_path, tag, *, is_live=None, identity_reade
         if (type(pid) is not int or pid <= 0 or record.get("room_tag") != tag
                 or any(type(n) not in (int, float) or not math.isfinite(n) for n in (created, observed))
                 or not created <= observed <= now + 1 or now - observed > 10
-                or type(record.get("worker_alive")) is not bool
-                or type(record.get("collector_alive")) is not bool
-                or type(record.get("generation")) is not int or record["generation"] < 0
-                or type(record.get("live_ready")) is not bool
-                or type(record.get("live_generation")) is not int or record["live_generation"] < 0):
+                or any(type(record.get(key)) is not bool for key in ("worker_alive", "collector_alive", "live_ready"))
+                or any(type(record.get(key)) is not int or record[key] < 0
+                       for key in ("generation", "live_generation"))):
             raise ValueError
         epoch = record.get("epoch")
         if not (epoch is None and not record["worker_alive"]):
@@ -511,10 +510,9 @@ def automatic_status(data_dir, config_path, tag, *, is_live=None, identity_reade
                   "waiting_collector", "waiting_live", "stopped", "error"}
         if record.get("state") not in states:
             raise ValueError
-        if (record["worker_alive"] and (type(record.get("thread_ident")) is not int
-                                        or type(record.get("thread_native_id")) is not int
-                                        or type(record.get("worker_live_generation")) is not int
-                                        or record["worker_live_generation"] < 0)):
+        if record["worker_alive"] and (any(type(record.get(key)) is not int
+                                          for key in ("thread_ident", "thread_native_id", "worker_live_generation"))
+                                       or record["worker_live_generation"] < 0):
             raise ValueError
         worker = {key: record.get(key) for key in ("state", "reason", "worker_alive", "collector_alive",
                   "pid", "process_created_at", "observed_at", "generation", "thread_ident", "thread_native_id", "epoch",
@@ -570,9 +568,7 @@ def _sync_llm_config_unlocked(config_path, data_dir, enabled, providers,
     cfg = _load_json(config_path)
     if not isinstance(cfg, dict):
         raise RuntimeError("config.json 读不出来：%s" % config_path)
-    llm = cfg.get("llm")
-    if not isinstance(llm, dict):
-        llm = {}
+    llm = _dict_or_empty(cfg.get("llm"))
     if enabled is not None:
         llm["enabled"] = bool(enabled)
     if providers is not None:
@@ -580,9 +576,8 @@ def _sync_llm_config_unlocked(config_path, data_dir, enabled, providers,
     if budget is not None:
         llm["daily_token_budget"] = max(0, int(budget))
     cfg["llm"] = llm
-    copies = []
     with ExitStack() as copy_locks:
-        paths = sorted(watch_config_paths(data_dir)) if sync_copies else []
+        paths = watch_config_paths(data_dir) if sync_copies else []
         for p in paths:
             copy_locks.enter_context(file_lock(p))
         prepared = []
@@ -599,11 +594,10 @@ def _sync_llm_config_unlocked(config_path, data_dir, enabled, providers,
         # Propagate it explicitly; never report a partial synchronization as OK.
         for p, sub in prepared:
             _atomic_write_json(p, sub)
-            copies.append(p)
 
-    return {"config": config_path, "copies": copies,
+    return {"config": config_path, "copies": paths,
             "enabled": bool(llm.get("enabled")),
-            "budget": _num(llm.get("daily_token_budget")), "count": len(copies)}
+            "budget": _num(llm.get("daily_token_budget")), "count": len(paths)}
 
 
 def _settings_result(code, saved=False, total=0, synced=0, *, deleting=False):
@@ -625,12 +619,8 @@ def _settings_result(code, saved=False, total=0, synced=0, *, deleting=False):
 
 
 def _provider_sections(config):
-    if not isinstance(config, dict):
-        raise ValueError("invalid_saved_config")
-    llm = config.get("llm", {})
-    if not isinstance(llm, dict):
-        raise ValueError("invalid_saved_config")
-    providers = llm.get("providers", {})
+    llm = config.get("llm", {}) if isinstance(config, dict) else None
+    providers = llm.get("providers", {}) if isinstance(llm, dict) else None
     if not isinstance(providers, dict):
         raise ValueError("invalid_saved_config")
     return llm, providers
@@ -702,7 +692,7 @@ def _persist_provider(config_path, data_dir, name, draft=None, *, deleting=False
             _update_provider(config, name, entry)
             if _metadata_has_secret(config, secrets):
                 return result("invalid")
-            paths = sorted(watch_config_paths(data_dir))
+            paths = watch_config_paths(data_dir)
             total = len(paths)
             if not _write_confirmed(config_path, config):
                 return result("storage_error")
@@ -905,7 +895,7 @@ def test_provider_connection(config_path, data_dir, body, *, application_guard=N
         except Exception:
             result = _test_result("network_error")
         finally:
-            state["result"] = locals().get("result", _test_result("network_error"))
+            state["result"] = result if "result" in locals() else _test_result("network_error")
             lock.release()
             finished.set()
 
@@ -935,11 +925,9 @@ def set_key(config_path, data_dir, provider, key):
         cfg = _load_json(config_path)
         if not isinstance(cfg, dict):
             raise RuntimeError("config.json 读不出来，保留原文件并拒绝换 key: %s" % config_path)
-        llm = cfg.get("llm") if isinstance(cfg.get("llm"), dict) else {}
-        providers = llm.get("providers") if isinstance(llm.get("providers"), dict) else {}
-        entry = providers.get(provider)
-        if not isinstance(entry, dict):
-            entry = {}
+        llm = _dict_or_empty(cfg.get("llm"))
+        providers = _dict_or_empty(llm.get("providers"))
+        entry = _dict_or_empty(providers.get(provider))
         entry["api_key"] = str(key).strip()
         providers[provider] = entry
         return sync_llm_config(config_path, data_dir, providers=providers)

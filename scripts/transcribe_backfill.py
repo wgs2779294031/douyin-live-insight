@@ -408,7 +408,7 @@ def transcribe_dir(model, d: Path, ffmpeg: Optional[str], force: bool, model_nam
             projection = durable.rebuild_projection(DATA, d)
             if not projection.get("projection_ready"):
                 failed.append("projection:" + projection.get("reason", "unconfirmed"))
-        except (OSError, ValueError, durable.ResultError) as error:
+        except (OSError, ValueError) as error:
             failed.append("projection:" + str(error))
         if failed:
             raise TranscriptionError(completed, failed)
@@ -435,7 +435,7 @@ def verify_speech(tag: Optional[str], date: Optional[str]) -> int:
             for item in _directory_status(folder):
                 if not _print_status(item):
                     ok = False
-        except (OSError, ValueError, durable.ResultError) as error:
+        except (OSError, ValueError) as error:
             print("来源/结果无法验证：%s" % error)
             ok = False
     for path in DATA.glob("speech_*.jsonl"):
@@ -473,7 +473,7 @@ def main() -> int:
         for d in dirs:
             try:
                 status = _directory_status(d)
-            except (OSError, ValueError, durable.ResultError) as exc:
+            except (OSError, ValueError) as exc:
                 log("无法列出来源/结果状态（材料保留）：%s" % exc)
                 return 1
             for item in status:
@@ -509,7 +509,7 @@ def main() -> int:
             except durable.WriterBusy:
                 log("busy: 未取得全局writer，无完成结论")
                 return 3
-            except (OSError, ValueError, durable.ResultError) as exc:
+            except (OSError, ValueError) as exc:
                 failed_dirs += 1
                 log("  ✗ 转写未完成，原进度保留：%s" % exc)
         if failed_dirs:

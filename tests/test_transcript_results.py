@@ -230,25 +230,61 @@ def test_projection_replace_failure_preserves_old_output_and_new_result(day, mon
     assert not list(data.glob("*.tmp"))
 
 
+def deny_replace(day, monkeypatch, blocked):
+    replace = results.os.replace
+    def fail(source, target):
+        if Path(target) == blocked:
+            raise PermissionError("generated replace failure")
+        return replace(source, target)
+    with monkeypatch.context() as patch:
+        patch.setattr(results.os, "replace", fail)
+        with pytest.raises(PermissionError, match="generated replace failure"):
+            results.rebuild_projection(*day)
+
+
 def test_projection_receipt_failure_keeps_recoverable_owned_output(day, monkeypatch):
     data, folder = day
     name = committed(day)
     speech, receipt, pending = results.projection_paths(data, folder)
-    replace = results.os.replace
-    def fail(source, target):
-        if Path(target) == receipt:
-            raise PermissionError("generated receipt failure")
-        return replace(source, target)
-    with monkeypatch.context() as patch:
-        patch.setattr(results.os, "replace", fail)
-        with pytest.raises(PermissionError):
-            results.rebuild_projection(data, folder)
+    deny_replace(day, monkeypatch, receipt)
     assert speech.exists() and pending.exists() and not receipt.exists()
     assert not results.validate_success(data, folder, name)["cleanup_eligible"]
     assert results.process_segment(data, folder, name, never, "model")["state"] == "reused"
     results.rebuild_projection(data, folder)
     assert results.validate_success(data, folder, name)["cleanup_eligible"]
     assert not pending.exists()
+
+
+def test_repeated_publication_failures_keep_first_text_recoverable(day, monkeypatch):
+    first = committed(day)
+    speech, receipt, pending = results.projection_paths(*day)
+    deny_replace(day, monkeypatch, receipt)
+    previous = speech.read_bytes()
+    second = committed(day)
+    # The sole evidence for the first output must survive an interrupted second publish.
+    deny_replace(day, monkeypatch, speech)
+    assert speech.read_bytes() == previous
+    assert not results.validate_success(*day, second)["cleanup_eligible"]
+    assert results.rebuild_projection(*day)["rows"] == 2
+    assert not pending.exists() and not list(day[0].rglob("*.tmp"))
+    assert [json.loads(line)["seg"] for line in speech.read_bytes().splitlines()] == [
+        Path(first).stem, Path(second).stem]
+    for name in (first, second):
+        assert results.process_segment(*day, name, never, "moved-model")["state"] == "reused"
+        assert results.validate_success(*day, name)["cleanup_eligible"]
+
+
+def test_unrecognized_first_output_cannot_be_promoted_to_receipt(day, monkeypatch):
+    name = committed(day)
+    speech, receipt, pending = results.projection_paths(*day)
+    deny_replace(day, monkeypatch, receipt)
+    proof = pending.read_bytes()
+    speech.write_bytes(b"unrecognized older text\n")
+    with pytest.raises(results.ResultError, match="legacy_conflict"):
+        results.rebuild_projection(*day)
+    assert not receipt.exists() and pending.read_bytes() == proof
+    assert not results.validate_success(*day, name)["cleanup_eligible"]
+    assert speech.read_bytes() == b"unrecognized older text\n"
 
 
 @pytest.mark.parametrize("damage", ["projection_truncated", "projection_missing", "result_truncated", "result_replaced", "source_replaced"])

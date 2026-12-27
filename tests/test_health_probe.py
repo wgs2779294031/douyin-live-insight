@@ -4,17 +4,92 @@
 健康探针的价值全在「判得准」：把没播误判成停写会天天半夜报警，把停了漏判
 就白做。所以这里只钉死 probe()。
 """
+import io
 import pathlib
 import sys
 import json
 import os
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "scripts"))
 
 import health_probe as hp  # noqa: E402
+
+
+class _GrowingWatchLog(io.BytesIO):
+    """Append one completed row after the reader has chosen its starting offset."""
+    def __init__(self, initial, appended):
+        super().__init__(initial)
+        self.appended = appended
+
+    def read(self, size=-1):
+        offset = self.tell()
+        self.seek(0, os.SEEK_END)
+        self.write(self.appended)
+        self.appended = b""
+        self.seek(offset)
+        return super().read(size)
+
+
+@pytest.mark.parametrize("reader", ["probe", "recorder", "manager", "review"])
+def test_watch_tail_includes_append_after_seek(tmp_path, monkeypatch, reader):
+    import anchor_manager
+    import board_review
+    import stream_recorder
+
+    for module in (hp, anchor_manager, stream_recorder):
+        monkeypatch.setattr(module, "DATA", tmp_path)
+    # Fill even the review reader's 256 KiB window. The old readers also stat the file.
+    initial = b'{"ts":99,"is_live":true,"web_rid":"123"}\n' * 7000
+    path = tmp_path / "watch_A.jsonl"
+    path.write_bytes(initial)
+    last = {"ts": 100, "is_live": False, "web_rid": "456"}
+    stream = _GrowingWatchLog(initial, json.dumps(last).encode() + b"\n")
+    with patch("builtins.open", return_value=stream):
+        if reader == "probe":
+            # Absent stats must not trigger a restart after the offline row arrives.
+            result = hp.probe_silent(_roster("A"), now=100)
+        elif reader == "recorder":
+            result = stream_recorder.read_watch_state("A")
+        elif reader == "manager":
+            result = anchor_manager._last_watch_state("A")
+        else:
+            result = board_review._watch_web_rid(tmp_path, "A")
+    assert result == {"probe": [], "recorder": last, "manager": last, "review": "456"}[reader]
+
+
+def test_committed_watch_readers_keep_their_eof_policies():
+    from scripts import monitoring_alerts
+
+    path = Mock()
+    path.open.side_effect = lambda mode: _GrowingWatchLog(b'{"n":1}\n', b'{"n":2}\n')
+    assert list(hp._tail_records(path, 1024)) == [{"n": 1}]
+    assert list(monitoring_alerts._tail_records(path)) == [{"n": 2}, {"n": 1}]
+    full = b"\n" * monitoring_alerts.TAIL_BYTES + b'{"n":1}\n'
+    path.open.side_effect = lambda mode: _GrowingWatchLog(full, b'{"n":2}\n')
+    assert list(monitoring_alerts._tail_records(path)) == [{"n": 1}]
+
+
+def test_probe_and_live_watcher_keep_distinct_evidence_rules(tmp_path):
+    from scripts import monitoring_alerts
+
+    path = tmp_path / "watch.jsonl"
+    path.write_bytes(b'{"n":1}\n\n{"n":2,"n":3}\n[]\n\xff\n{"n":4}\n{"n":5}')
+    assert list(hp._tail_records(path, 1024)) == [{"n": 4}, None, None, {"n": 3}, {"n": 1}]
+    assert list(monitoring_alerts._tail_records(path)) == [{"n": 4}, {"n": 1}]
+    assert list(hp._tail_records(path, len(b'4}\n{"n":5}'))) == []
+
+
+def test_history_gap_differs_from_absent_watch_log():
+    from scripts import monitoring_alerts
+
+    path = Mock()
+    for error, expected in ((FileNotFoundError, []), (PermissionError, [None])):
+        path.open.side_effect = error
+        assert list(hp._tail_records(path, 1024)) == expected
+        assert list(monitoring_alerts._tail_records(path)) == []
 
 
 def _roster(*tags, watch=True, enabled=True):

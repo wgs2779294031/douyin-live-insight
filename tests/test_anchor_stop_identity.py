@@ -40,17 +40,23 @@ def test_stop_never_kills_reused_pid_from_stale_pidfile(tmp_path, monkeypatch, k
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows process probe")
 def test_failed_process_probe_cannot_clear_live_pidfile(tmp_path, monkeypatch):
-    import process_info
+    import ctypes
+    from types import SimpleNamespace
+    import backfill_tasks
 
     path = _pidfile(tmp_path, monkeypatch)
+
     def unavailable(*_args, **_kwargs):
         raise OSError("synthetic probe unavailable")
-    monkeypatch.setattr(process_info, "_query", unavailable)
+
+    # Fail at both ctypes entry points before any real process can be opened.
+    monkeypatch.setattr(ctypes, "windll", SimpleNamespace(kernel32=SimpleNamespace(OpenProcess=unavailable)))
+    monkeypatch.setattr(ctypes, "WinDLL", unavailable)
     monkeypatch.setattr(am, "_run_hidden", lambda *_: pytest.fail("unexpected taskkill"))
     with pytest.raises(OSError, match="synthetic probe unavailable"):
         am.stop("watch", "synthetic")
     assert path.read_text(encoding="utf-8") == "12345"
-    assert process_info.windows_identity(12345)["state"] == "unknown"
+    assert backfill_tasks.process_identity(12345)["state"] == "unknown"
 
 
 def test_stop_refuses_unknown_creation_time_without_discarding_identity(tmp_path, monkeypatch):

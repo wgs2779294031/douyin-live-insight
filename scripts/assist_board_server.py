@@ -38,7 +38,7 @@ import subprocess
 import sys
 import threading
 import time
-from functools import wraps
+from functools import lru_cache, wraps
 from collections import deque
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -114,26 +114,23 @@ class TagState:
         t = ev.get("type")
         ts = ev.get("ts") or int(time.time())
         text = ev.get("text") or ""
-        if self.room_id is None or ev.get("room_id"):
-            self.room_id = ev.get("room_id") or self.room_id
+        self.room_id = ev.get("room_id") or self.room_id
         self.last_ts = max(self.last_ts, ts)
         self.last_activity_ts = max(self.last_activity_ts, ts)
-        if t == "danmaku":
-            self.totals["danmaku"] += 1
-            k = int(ts) // 60
-            self.permin[k] = self.permin.get(k, 0) + 1
-            self.recent_danmaku.append({"seq": seq, "ts": ts, "type": "danmaku",
-                                        "uname": ev.get("uname") or "匿名", "text": text})
-        elif t == "enter":
-            self.totals["enter"] += 1
-        elif t == "like":
+        if t == "like":
             m = _LIKE_RE.search(text)
             self.totals["like"] += int(m.group(1)) if m else 1
-        elif t == "gift":
-            self.totals["gift"] += 1
-            self.recent_danmaku.append({"seq": seq, "ts": ts, "type": "gift",
-                                        "uname": ev.get("uname") or "匿名",
-                                        "text": text, "gift": True})
+        elif t == "enter":
+            self.totals["enter"] += 1
+        elif t in ("danmaku", "gift"):
+            self.totals[t] += 1
+            item = {"seq": seq, "ts": ts, "type": t, "uname": ev.get("uname") or "匿名", "text": text}
+            if t == "gift":
+                item["gift"] = True
+            else:
+                k = int(ts) // 60
+                self.permin[k] = self.permin.get(k, 0) + 1
+            self.recent_danmaku.append(item)
 
     # ---- stats ----
     def add_stats(self, ev):
@@ -204,9 +201,8 @@ class TagState:
         if not self.cold or not self.cold.get("ts"):
             return {"state": "normal", "ts": None, "lines": []}
         dt = now_ts - self.cold["ts"]
-        if 0 <= dt <= COLD_ACTIVE_WINDOW:
-            return {"state": "cold", "ts": self.cold["ts"], "lines": self.cold["lines"]}
-        return {"state": "normal", "ts": self.cold["ts"], "lines": self.cold["lines"]}
+        return {"state": "cold" if 0 <= dt <= COLD_ACTIVE_WINDOW else "normal",
+                "ts": self.cold["ts"], "lines": self.cold["lines"]}
 
     def snapshot(self, now_ts):
         permin = sorted(self.permin)[-60:]
@@ -298,6 +294,9 @@ class Store:
         return {p for p in dated + watch if _classify(os.path.basename(p))[0]}
 
     # ---- 行分发 ----
+    def _tag_state(self, tag):
+        return self.tags.get(tag) or self.tags.setdefault(tag, TagState(tag))
+
     def _feed(self, path, raw):
         try:
             ev = json.loads(raw.decode("utf-8", errors="replace"))
@@ -310,7 +309,7 @@ class Store:
         kind, tag = _classify(os.path.basename(path))
         if kind == "watch":
             with self.lock:
-                self.tags.setdefault(tag, TagState(tag)).set_watch(ev)
+                self._tag_state(tag).set_watch(ev)
             return
         if kind not in ("danmu", "stats", "portrait", "coldline"):
             return
@@ -321,7 +320,7 @@ class Store:
                 # coldline 的 web_rid 可能与 stats 平台 room_id 不同。
                 # 写入者已有明确 tag 时直接归属，不必等待画像/弹幕映射。
                 with self.lock:
-                    self.tags.setdefault(explicit_tag, TagState(explicit_tag)).set_cold(ev)
+                    self._tag_state(explicit_tag).set_cold(ev)
                     if rid:
                         self.room2tag.setdefault(rid, explicit_tag)
                         self.pending_cold.pop(rid, None)
@@ -337,7 +336,7 @@ class Store:
         if rid and tag:
             with self.lock:
                 self.room2tag.setdefault(rid, tag)
-        st = self.tags.setdefault(tag, TagState(tag))
+        st = self._tag_state(tag)
         if kind == "danmu":
             with self.lock:
                 self._seq += 1
@@ -400,11 +399,8 @@ class Store:
         with self.lock:
             for rid, ev in list(self.pending_cold.items()):
                 t = self.room2tag.get(rid)
-                if t:
-                    self.tags.setdefault(t, TagState(t)).set_cold(ev)
-                    del self.pending_cold[rid]
-                elif ev.get("ts") and time.time() - ev["ts"] > 3600:
-                    self.tags.setdefault(f"room_{rid}", TagState(f"room_{rid}")).set_cold(ev)
+                if t or (ev.get("ts") and time.time() - ev["ts"] > 3600):
+                    self._tag_state(t or f"room_{rid}").set_cold(ev)
                     del self.pending_cold[rid]
 
     def poll_loop(self):
@@ -470,6 +466,7 @@ class Store:
         return result
 
 
+@lru_cache(maxsize=256)
 def _classify(filename):
     """返回 (kind, tag或None)。kind ∈ danmu/stats/portrait/coldline/watch/None。"""
     if filename.startswith("coldline_compare_"):
@@ -1085,10 +1082,8 @@ class Handler(BaseHTTPRequestHandler):
     def _backfill_start(self):
         body = self._read_json()
         if (not isinstance(body, dict) or set(body) - {"tag", "date", "force", "request_id"}
-                or not isinstance(body.get("tag"), str)
-                or not isinstance(body.get("date"), str)
-                or type(body.get("force", False)) is not bool
-                or not isinstance(body.get("request_id"), str)):
+                or not all(isinstance(body.get(k), str) for k in ("tag", "date", "request_id"))
+                or type(body.get("force", False)) is not bool):
             return self._json(400, {"ok": False, "code": "invalid_request",
                                     "error": "任务参数无效。"})
         try:
@@ -1169,26 +1164,20 @@ class Handler(BaseHTTPRequestHandler):
         return board_llm._public_status(value, secrets)
 
     def _llm_usage(self):
-        from datetime import date as CalendarDate
         import board_usage
         q = self._query()
         try:
             if set(q) - {"call_date", "data_date", "tag", "task_id", "purpose"}:
                 raise ValueError
-            for key in ("call_date", "data_date"):
-                if q.get(key) and CalendarDate.fromisoformat(q[key]).isoformat() != q[key]:
-                    raise ValueError
-            if q.get("task_id") and not re.fullmatch(r"bf_[0-9a-f]{64}_[0-9a-f]{32}", q["task_id"]):
-                raise ValueError
-            if q.get("tag") and (len(q["tag"]) > 100 or any(ord(c) < 32 for c in q["tag"])):
+            # read_usage validates both dates, task IDs and control characters before any file access.
+            if q.get("tag") and len(q["tag"]) > 100:
                 raise ValueError
             if q.get("purpose") and not re.fullmatch(r"[a-z_]{1,64}", q["purpose"]):
                 raise ValueError
-            call_date = q.get("call_date") or (None if any(q.get(k) for k in ("tag", "task_id", "data_date"))
-                                               else self.store.today())
-            value = board_usage.read_usage(self.store.data_dir, call_date,
-                tag=q.get("tag") or None, task_id=q.get("task_id") or None,
-                purpose=q.get("purpose") or None, data_date=q.get("data_date") or None)
+            filters = {key: value for key, value in q.items() if value}
+            if not filters.keys() & {"call_date", "tag", "task_id", "data_date"}:
+                filters["call_date"] = self.store.today()
+            value = board_usage.read_usage(self.store.data_dir, **filters)
             return self._json(200, self._public_llm_usage(value))
         except ValueError:
             return self._json(400, {"ok": False, "error": "用量查询参数无效。"})

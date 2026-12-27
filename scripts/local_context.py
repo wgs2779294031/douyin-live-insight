@@ -7,7 +7,6 @@ import math
 import os
 from pathlib import Path
 import re
-import tempfile
 import time
 
 _ROOT = Path(__file__).resolve().parents[1]
@@ -90,6 +89,7 @@ def validate_role_tag(tag):
 def publish_role_ready(context, kind, tag):
     if not context:
         return None
+    from file_lock import atomic_text
     from scripts.backfill_tasks import process_identity
     identity = process_identity(os.getpid())
     nonce = os.environ.get("DY_CUSTOMER_ROLE_NONCE", "")
@@ -99,16 +99,8 @@ def publish_role_ready(context, kind, tag):
     path.parent.mkdir(parents=True, exist_ok=True)
     value = {"schema": 1, "instance_id": context["instance_id"], "role": kind + ":" + tag,
         "nonce": nonce, "pid": identity["pid"], "created": identity["created"], "updated_at": time.time()}
-    fd, temporary = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=path.parent)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(value, handle, ensure_ascii=False)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temporary, path)
-    finally:
-        if os.path.exists(temporary):
-            os.unlink(temporary)
+    with atomic_text(path) as handle:
+        json.dump(value, handle, ensure_ascii=False)
     return identity
 
 

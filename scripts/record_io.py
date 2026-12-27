@@ -7,14 +7,18 @@ from contextlib import contextmanager
 import hashlib
 import json
 import os
-from pathlib import Path
-import tempfile
 
 
 class RecordError(ValueError):
     def __init__(self, reason):
         self.reason = reason
         super().__init__(reason)
+
+    @classmethod
+    def require(cls, condition, reason):
+        """Check an invariant without losing the caller's record type or failure reason."""
+        if not condition:
+            raise cls(reason)
 
 
 _ANY_KIND = object()
@@ -105,14 +109,5 @@ def file_digest(path, regular, changed, chunk_size):
 
 
 def publish(path, raw, check_target):
-    fd, name = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=path.parent)
-    temporary = Path(name)
-    try:
-        with os.fdopen(fd, "wb") as stream:
-            stream.write(raw)
-            stream.flush()
-            os.fsync(stream.fileno())
-        check_target(path)
-        os.replace(temporary, path)
-    finally:
-        temporary.unlink(missing_ok=True)
+    from file_lock import atomic_bytes
+    atomic_bytes(path, raw, check_target=check_target, cleanup_error=FileNotFoundError)

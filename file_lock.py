@@ -19,24 +19,47 @@ from pathlib import Path
 from typing import Iterator
 
 
-def atomic_json(path, value, *, indent=None, newline=False, backup=False):
-    """Publish a complete UTF-8 document. Callers keep their existing transaction locks."""
-    path = Path(path)
-    fd, tmp = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=path.parent)
+@contextmanager
+def _replacement(path, directory, mode, *, backup=False, cleanup_error=FileNotFoundError,
+                 check_target=None, **options):
+    fd, tmp = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=directory)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as stream:
-            json.dump(value, stream, ensure_ascii=False, indent=indent)
-            if newline:
-                stream.write("\n")
+        with os.fdopen(fd, mode, **options) as stream:
+            yield stream
             stream.flush()
             os.fsync(stream.fileno())
         # A failed recovery copy must leave the private configuration intact.
         if backup and os.path.isfile(path):
             shutil.copy2(str(path), str(path) + ".bak")
+        if check_target is not None:
+            check_target(path)
         os.replace(tmp, path)
-    finally:
-        with suppress(FileNotFoundError):
+    except BaseException:
+        with suppress(cleanup_error):
             os.unlink(tmp)
+        raise
+
+
+def atomic_bytes(path, data, *, directory=None, check_target=None, cleanup_error=OSError):
+    """Keep the caller's cleanup policy. Recheck a guarded target immediately before replacement."""
+    directory = path.parent if directory is None else directory
+    with _replacement(path, directory, "wb", cleanup_error=cleanup_error, check_target=check_target) as stream:
+        if stream.write(data) != len(data):
+            raise OSError("Incomplete write")
+
+
+def atomic_text(path, *, newline=None, backup=False):
+    """Publish UTF-8 only after a successful flush. Callers own locks and formatting."""
+    path = Path(path)
+    return _replacement(path, path.parent, "w", encoding="utf-8", newline=newline, backup=backup)
+
+
+def atomic_json(path, value, *, indent=None, newline=False, backup=False):
+    """Publish a complete UTF-8 document. Callers keep their existing transaction locks."""
+    with atomic_text(path, backup=backup) as stream:
+        json.dump(value, stream, ensure_ascii=False, indent=indent)
+        if newline:
+            stream.write("\n")
 
 
 class _State:
@@ -55,10 +78,8 @@ def _after_fork() -> None:
     # A child must not keep an inherited descriptor holding its parent's flock.
     for state in _states.values():
         if state.handle is not None:
-            try:
+            with suppress(OSError):
                 state.handle.close()
-            except OSError:
-                pass
     _states = {}
     _states_guard = threading.Lock()
 

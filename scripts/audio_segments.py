@@ -19,6 +19,8 @@ from scripts.record_io import signature as _signature
 
 INDEX = ".segment-index.json"
 CLOSED = ".segments"
+DAY_FOLDER = re.compile(r"audio_(.+)_([0-9]{4}-[0-9]{2}-[0-9]{2})\Z")
+SEGMENT_FILE = re.compile(r"seg_([0-9]{4,})\.flv\Z")
 _NAME = re.compile(r"seg_([0-9]+)\.flv\Z")
 _HEX = re.compile(r"[0-9a-f]{64}\Z")
 _MAX_NUMBER = 2 ** 53 - 1
@@ -29,21 +31,22 @@ class SegmentError(record_io.RecordError):
     pass
 
 
+_require = SegmentError.require
+
+
 def _linked(path):
     return path.is_symlink() or getattr(path, "is_junction", lambda: False)()
 
 
 def _no_links(path):
     for current in (path, *path.parents):
-        if _linked(current):
-            raise SegmentError("linked_path")
+        _require(not _linked(current), "linked_path")
 
 
 def _regular(path):
     _no_links(path)
     current = path.stat(follow_symlinks=False)
-    if not stat.S_ISREG(current.st_mode) or current.st_nlink != 1:
-        raise SegmentError("invalid_file")
+    _require(stat.S_ISREG(current.st_mode) and current.st_nlink == 1, "invalid_file")
     return current
 
 
@@ -51,10 +54,8 @@ def data_scope(data):
     root = Path(data).absolute()
     _no_links(root)
     current = root.stat(follow_symlinks=False)
-    if not stat.S_ISDIR(current.st_mode):
-        raise SegmentError("invalid_data")
-    if current.st_dev < 0 or current.st_ino <= 0:
-        raise SegmentError("data_identity_unavailable")
+    _require(stat.S_ISDIR(current.st_mode), "invalid_data")
+    _require(current.st_dev >= 0 and current.st_ino > 0, "data_identity_unavailable")
     return {"path": os.path.normcase(str(root.resolve(strict=True))),
             "dev": current.st_dev, "ino": current.st_ino}
 
@@ -64,10 +65,8 @@ def safe_folder(data, folder):
     data_scope(root)
     candidate = Path(folder).absolute()
     _no_links(candidate)
-    if candidate.parent.resolve(strict=True) != root.resolve(strict=True):
-        raise SegmentError("outside_data")
-    if not candidate.is_dir():
-        raise SegmentError("invalid_folder")
+    _require(candidate.parent.resolve(strict=True) == root.resolve(strict=True), "outside_data")
+    _require(candidate.is_dir(), "invalid_folder")
     return candidate
 
 
@@ -84,8 +83,7 @@ def read_json(path):
         value = record_io.decode(raw.decode("utf-8"), SegmentError("invalid_json"))
     except (UnicodeError, json.JSONDecodeError) as error:
         raise SegmentError("invalid_json") from error
-    if not isinstance(value, dict):
-        raise SegmentError("invalid_state")
+    _require(isinstance(value, dict), "invalid_state")
     return value
 
 
@@ -99,19 +97,16 @@ def atomic_json(path, value):
     _no_links(path.parent)
     _check_target(path)
     raw = record_io.json_bytes(value) + b"\n"
-    if len(raw) > _MAX_JSON:
-        raise SegmentError("state_too_large")
+    _require(len(raw) <= _MAX_JSON, "state_too_large")
     record_io.publish(path, raw, _check_target)
-    if read_json(path) != value:
-        raise SegmentError("commit_unverified")
+    _require(read_json(path) == value, "commit_unverified")
 
 
 def _number(name):
     match = _NAME.fullmatch(name)
-    if (match is None or not 1 <= int(match[1]) <= _MAX_NUMBER
-            or name != "seg_%04d.flv" % int(match[1])):
-        raise SegmentError("invalid_segment_name")
-    return int(match[1])
+    number = int(match[1]) if match else 0
+    _require(1 <= number <= _MAX_NUMBER and name == "seg_%04d.flv" % number, "invalid_segment_name")
+    return number
 
 
 def _source_id(scope, relative, number):
@@ -155,8 +150,7 @@ def verify_closed(data, folder, name, require_source=True):
             or not isinstance(record.get("details"), dict)):
         raise SegmentError("invalid_closure")
     for key in ("start_ts", "end_ts"):
-        if type(record.get(key)) not in (int, float) or not math.isfinite(record[key]):
-            raise SegmentError("invalid_closure")
+        _require(type(record.get(key)) in (int, float) and math.isfinite(record[key]), "invalid_closure")
     if require_source:
         current = fingerprint(folder / name)
         if any(current[key] != record[key] for key in current):
@@ -177,6 +171,15 @@ def _last_reserved(data, folder):
     return state["last"]
 
 
+def _closed_names(folder):
+    closed = folder / CLOSED
+    if closed.exists() or closed.is_symlink():
+        _no_links(closed)
+        _require(closed.is_dir(), "invalid_closure_directory")
+        for path in closed.glob("*.json"):
+            yield path.stem + ".flv"
+
+
 def reserve_segment(data, folder):
     folder = safe_folder(data, folder)
     index_path = folder / INDEX
@@ -186,15 +189,9 @@ def reserve_segment(data, folder):
         for path in folder.glob("seg_*.flv"):
             _regular(path)
             maximum = max(maximum, _number(path.name))
-        closed = folder / CLOSED
-        if closed.exists() or closed.is_symlink():
-            _no_links(closed)
-            if not closed.is_dir():
-                raise SegmentError("invalid_closure_directory")
-            for path in closed.glob("*.json"):
-                name = path.stem + ".flv"
-                record = verify_closed(data, folder, name, require_source=False)
-                maximum = max(maximum, record["number"])
+        for name in _closed_names(folder):
+            record = verify_closed(data, folder, name, require_source=False)
+            maximum = max(maximum, record["number"])
         for filename in ("meta.json", ".transcribed.json"):
             try:
                 old = read_json(folder / filename)
@@ -209,15 +206,12 @@ def reserve_segment(data, folder):
                     raise SegmentError("invalid_legacy_meta")
                 names = [row["file"] for row in segments]
             else:
-                if any(not isinstance(row, dict) for row in old.values()):
-                    raise SegmentError("invalid_legacy_progress")
+                _require(all(isinstance(row, dict) for row in old.values()), "invalid_legacy_progress")
                 names = old
             for name in names:
-                if not isinstance(name, str):
-                    raise SegmentError("invalid_segment_name")
+                _require(isinstance(name, str), "invalid_segment_name")
                 maximum = max(maximum, _number(name))
-        if maximum >= _MAX_NUMBER:
-            raise SegmentError("counter_exhausted")
+        _require(maximum < _MAX_NUMBER, "counter_exhausted")
         number = maximum + 1
         atomic_json(index_path, {"schema": 1, "kind": "segment_counter", "scope": data_scope(data),
                                  "folder": folder.name, "last": number})
@@ -227,15 +221,12 @@ def reserve_segment(data, folder):
 def publish_closed(data, folder, path, index, start_ts, end_ts, **details):
     folder = safe_folder(data, folder)
     path = Path(path).absolute()
-    if type(index) is not int or not 1 <= index <= _MAX_NUMBER:
-        raise SegmentError("invalid_segment_path")
+    _require(type(index) is int and 1 <= index <= _MAX_NUMBER, "invalid_segment_path")
     if path.parent != folder or path.name != "seg_%04d.flv" % index or _number(path.name) != index:
         raise SegmentError("invalid_segment_path")
-    if index > _last_reserved(data, folder):
-        raise SegmentError("unreserved_segment")
+    _require(index <= _last_reserved(data, folder), "unreserved_segment")
     for value in (start_ts, end_ts):
-        if type(value) not in (int, float) or not math.isfinite(value):
-            raise SegmentError("invalid_source_time")
+        _require(type(value) in (int, float) and math.isfinite(value), "invalid_source_time")
     scope = data_scope(data)
     relative = folder.name + "/" + path.name
     record = {"schema": 1, "kind": "closed", "scope": scope,
@@ -250,24 +241,17 @@ def publish_closed(data, folder, path, index, start_ts, end_ts, **details):
     _safe_lock(destination.with_name(destination.name + ".lock"))
     with file_lock(destination):
         if destination.exists():
-            if verify_closed(data, folder, path.name) != record:
-                raise SegmentError("closure_conflict")
+            _require(verify_closed(data, folder, path.name) == record, "closure_conflict")
         else:
             atomic_json(destination, record)
-        if verify_closed(data, folder, path.name) != record:
-            raise SegmentError("commit_unverified")
+        _require(verify_closed(data, folder, path.name) == record, "commit_unverified")
     return record
 
 
 def discover(data, folder):
     folder = safe_folder(data, folder)
     names = {path.name for path in folder.glob("seg_*.flv")}
-    closed = folder / CLOSED
-    if closed.exists() or closed.is_symlink():
-        _no_links(closed)
-        if not closed.is_dir():
-            raise SegmentError("invalid_closure_directory")
-        names |= {path.stem + ".flv" for path in closed.glob("*.json")}
+    names.update(_closed_names(folder))
     results = []
     for name in sorted(names):
         try:

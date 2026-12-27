@@ -189,6 +189,13 @@ def _limit(value):
 
 
 def _manifest(snapshot):
+    """Validate and return the original manifest for local storage callers."""
+    manifest, _, _ = _checked_views(snapshot)
+    return manifest
+
+
+def _checked_views(snapshot):
+    """Keep the source unchanged and build separately filtered groups and files."""
     value = snapshot.manifest
     try:
         size = len(common.json_bytes(value))
@@ -248,7 +255,7 @@ def _manifest(snapshot):
             _redaction(entry["view"], entry["redaction"])
         files.append(entry)
         seen.add(entry["path"].casefold())
-    return dict(value, groups=list(groups.values()), files=files)
+    return value, groups, files
 
 
 def _filter_digest(filters):
@@ -382,10 +389,8 @@ def query(snapshot, *, view="canonical", room=None, date=None, platform=None,
     """Return one bounded page; an empty limited page may have next_cursor."""
     filters = _filters(view, room, date, platform, stream, time_from, time_until)
     limit = _limit(limit)
-    manifest = _manifest(snapshot)
+    manifest, groups, files = _checked_views(snapshot)
     position = _cursor(snapshot, cursor, "query", filters)
-    files = manifest["files"]
-    groups = {group["id"]: group for group in manifest["groups"]}
     index, offset = position["file"], position["offset"]
     _require(index < len(files) or index == len(files) and not offset, "invalid_cursor")
     items, budget = [], _Budget()
@@ -446,10 +451,10 @@ def list_groups(snapshot, *, view="canonical", room=None, date=None, platform=No
     """List bounded manifest groups without opening any payload file."""
     filters = _filters(view, room, date, platform)
     limit = _limit(limit)
-    manifest = _manifest(snapshot)
+    _, by_id, _ = _checked_views(snapshot)
     position = _cursor(snapshot, cursor, "groups", filters)
     index = position["index"]
-    groups = manifest["groups"]
+    groups = list(by_id.values())
     _require(index <= len(groups), "invalid_cursor")
     items, budget = [], _Budget()
     while index < len(groups) and budget.lines < MAX_SCAN_LINES and len(items) < limit:

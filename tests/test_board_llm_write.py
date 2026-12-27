@@ -45,6 +45,15 @@ def test_write_gate_creates_file_with_meta(tmp_path):
     assert not (data / "llm_runtime.json.tmp").exists()   # 原子写不留 tmp
 
 
+def test_first_room_pause_preserves_record_order(tmp_path):
+    data = _tree(tmp_path)
+    result = board_llm.write_gate(str(data), tag_off=("甲", True), actor="test")
+    saved = json.loads((data / "llm_runtime.json").read_text(encoding="utf-8"))
+    assert list(result) == list(saved) == ["tags_off", "tag_pause_generation", "tags_on", "updated_at", "updated_by"]
+    assert saved["tags_off"] == ["甲"] and not saved["tags_on"]
+    assert saved["tag_pause_generation"] == {"甲": 1}
+
+
 def test_write_gate_keeps_previous_keys(tmp_path):
     data = _tree(tmp_path)
     board_llm.write_gate(str(data), enabled=True)

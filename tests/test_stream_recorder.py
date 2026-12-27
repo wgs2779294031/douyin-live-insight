@@ -220,3 +220,30 @@ def test_url_expire_ts():
     assert sr.url_expire_ts("http://x/a.flv?expire=123") is None      # 明显不是时间戳
     assert sr.url_expire_ts("http://x/a.flv") is None
     assert sr.url_expire_ts("") is None
+
+
+def test_metadata_accepts_only_exact_amf_event_prefixes():
+    wrapper = b"\x02\x00\x0d@setDataFrame"
+    event = b"\x02\x00\x0aonMetaData"
+    valid = sr.FlvSegWriter._valid_metadata
+    for prefix in (b"", wrapper):
+        assert valid(prefix + event + b"\x08\x00\x00\x00\x00")
+        assert not valid(prefix + event[:-1])
+        assert not valid(prefix + b"\x02\x00\x09onMetaData")
+    assert not valid(wrapper + wrapper + event)
+    assert not valid(b"\x02\x00\x0c@setDataFrame" + event)
+
+
+def test_discarded_video_still_validates_trailer_before_quota(tmp_path):
+    import pytest
+
+    writer = _mk(tmp_path, quota_mb=0)
+    video = _video_tag(1)
+    writer.feed(FLV_HDR + video[:-1])
+    with pytest.raises(sr.FlvParseError, match="^invalid_previous_tag_size$"):
+        writer.feed(b"\x00")
+    writer.begin_connection()
+    with pytest.raises(sr.QuotaExceeded):
+        writer.feed(FLV_HDR + video)
+    writer.close()
+    assert writer.total_bytes == 0 and not writer.segments

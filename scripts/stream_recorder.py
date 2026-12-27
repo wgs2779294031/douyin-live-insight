@@ -617,18 +617,11 @@ class FlvSegWriter:
     def _valid_metadata(data: bytes) -> bool:
         # Only the bounded metadata event is initialization, not arbitrary script
         # payloads accidentally found inside a damaged byte stream.
-        def amf_string(offset):
-            if len(data) < offset + 3 or data[offset] != 2:
-                return None, offset
-            length = int.from_bytes(data[offset + 1:offset + 3], "big")
-            end = offset + 3 + length
-            if not 1 <= length <= 128 or end > len(data):
-                return None, offset
-            return data[offset + 3:end], end
-        name, end = amf_string(0)
-        if name == b"@setDataFrame":
-            name, end = amf_string(end)
-        return name == b"onMetaData"
+        # Include each AMF0 string marker and its exact big-endian length.
+        wrapper = b"\x02\x00\x0d@setDataFrame"
+        event = b"\x02\x00\x0aonMetaData"
+        offset = len(wrapper) if data[:len(wrapper)] == wrapper else 0
+        return data[offset:offset + len(event)] == event
 
     @staticmethod
     def _valid_aac_config(config: bytes) -> bool:
@@ -675,10 +668,7 @@ class FlvSegWriter:
                 self._invalid("invalid_first_previous_size")
             del self.buf[:hdr_len + 4]
             self.header_seen = True
-        while True:
-            if len(self.buf) < 11:
-                self._publish()
-                return
+        while len(self.buf) >= 11:
             ttype = self.buf[0]
             if ttype not in (TAG_AUDIO, TAG_VIDEO, TAG_SCRIPT):
                 self._invalid("invalid_tag_type")
@@ -690,25 +680,26 @@ class FlvSegWriter:
             tagms = int.from_bytes(self.buf[4:7], "big") | (self.buf[7] << 24)
             total = 11 + size + 4
             if len(self.buf) < total:
-                self._publish()
-                return
+                break
             if int.from_bytes(self.buf[total - 4:total], "big") != 11 + size:
                 self._invalid("invalid_previous_tag_size")
-            raw = bytes(self.buf[:total])
-            data = raw[11:11 + size]
+            # Drop video only after validation, without copying its payload.
+            raw = bytes(self.buf[:total]) if ttype != TAG_VIDEO or self.keep_video else b""
+            data = raw[11:-4]
             del self.buf[:total]
             is_audio = False
             if ttype == TAG_AUDIO:
                 if len(data) < 3 or data[0] >> 4 != 10 or data[1] not in (0, 1):
                     self._invalid("invalid_aac_tag")
                 if data[1] == 0:
-                    if not self._valid_aac_config(data[2:]):
+                    config = data[2:]
+                    if not self._valid_aac_config(config):
                         self._invalid("invalid_aac_config")
-                    if data[2:] == self._aac_config:
+                    if config == self._aac_config:
                         # No need to append identical initialization, even when
                         # timestamps differ. Rotation replays the cached one once.
                         continue
-                    if self._aac_config is not None and data[2:] != self._aac_config:
+                    if self._aac_config is not None:
                         # A configuration change starts a new independently decodable
                         # segment; never replay the obsolete sequence header into it.
                         self._close_seg()
@@ -718,7 +709,7 @@ class FlvSegWriter:
                     if self._aac_config is None:
                         self._invalid("aac_config_missing")
                     is_audio = True
-            if ttype != TAG_VIDEO or self.keep_video:
+            if raw:
                 # 先决定是否换片（换片会重放 init_tags），再登记 init tag —— 顺序不能反，
                 # 否则首片会把本条 tag 既当 init 重放一遍、又被写一遍（重复 28 字节）。
                 if self._need_rotate():
@@ -737,6 +728,7 @@ class FlvSegWriter:
                     self._publish(phase="recording")
             if self.total_bytes >= self.quota_bytes:
                 raise QuotaExceeded()
+        self._publish()
 
     def close(self) -> None:
         self.end_connection("stopped")
@@ -807,18 +799,12 @@ def spawn_transcribe(tag: str, day: str, log: Log) -> None:
         env = os.environ.copy()
         env["PYTHONIOENCODING"] = "utf-8"
         env["PYTHONUTF8"] = "1"
-        if CUSTOMER:
-            env.pop("DY_CUSTOMER_STOP", None)
-            env.pop("DY_CUSTOMER_ROLE_NONCE", None)
         proc = subprocess.Popen(
-            [CUSTOMER["python"] if CUSTOMER else sys.executable, str(script), "--tag", tag, "--date", day],
+            [sys.executable, str(script), "--tag", tag, "--date", day],
             cwd=str(ROOT), stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
             creationflags=NO_WINDOW, env=env,
         )
         out.close()  # Popen owns its copied handle; the recorder need not retain it.
-        if CUSTOMER:
-            _TRANSCRIBE_CHILDREN[:] = [child for child in _TRANSCRIBE_CHILDREN if child.poll() is None]
-            _TRANSCRIBE_CHILDREN.append(proc)
         lock.write_text(str(proc.pid), encoding="utf-8")
         log("📝 已触发转写 pid=%d → data/speech_%s_%s.jsonl（日志 data/transcribe_%s.log）"
             % (proc.pid, tag, day, tag))

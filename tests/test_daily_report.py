@@ -94,6 +94,15 @@ def test_questions_clustering():
     assert "今天天气不错" not in [e for c in res["clusters"] for e in c["examples"]]
 
 
+@pytest.mark.parametrize("limit, size", [(2.0, 2), (1.5, 2), (1, 1), (0, 1), (-1, 1)])
+def test_question_examples_keep_count_cutoff_and_stable_ties(limit, size):
+    texts = ["面试甲？", "面试乙？", "面试丙？", "面试乙？"]
+    result = dr.analyze_questions(texts, max_examples=limit)
+    assert result["total_questions"] == 4
+    assert result["clusters"] == [{"category": "面试技巧", "count": 4,
+                                   "examples": ["面试乙？", "面试甲？"][:size]}]
+
+
 def test_questions_theme_split_no_catchall():
     """主题细分：简历/面试/实习/校招/转行/年龄学历焦虑各自成类，且不落「其他」。"""
     texts = ["简历怎么写", "面试要注意什么", "怎么找实习", "校招什么时候开始",

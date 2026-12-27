@@ -5,7 +5,7 @@ an explicit new force request is accepted. Locks cover only local state I/O.
 """
 from __future__ import annotations
 
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager
 from copy import deepcopy as _clone
 from datetime import date as Date
 import ctypes
@@ -18,12 +18,11 @@ import re
 import secrets
 import subprocess
 import sys
-import tempfile
 import time
 import unicodedata
 import uuid
 
-from file_lock import file_lock
+from file_lock import atomic_bytes, file_lock
 from llm_client import application_control, canonical_llm_source
 from scripts.process_info import windows_identity
 
@@ -273,7 +272,6 @@ class TaskStore:
             raise TaskError() from None
 
     def _write(self, path, value):
-        temporary = None
         try:
             self.directory.mkdir(parents=True, exist_ok=True)
             if self.directory.resolve() != self.directory or path.is_symlink():
@@ -281,13 +279,7 @@ class TaskStore:
             content = json.dumps(value, ensure_ascii=False, sort_keys=True, allow_nan=False).encode("utf-8")
             if len(content) > 8 * 1024 * 1024:
                 raise ValueError
-            fd, temporary = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=self.directory)
-            with os.fdopen(fd, "wb") as handle:
-                handle.write(content)
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.replace(temporary, path)
-            temporary = None
+            atomic_bytes(path, content, directory=self.directory)
             if path.read_bytes() != content:
                 raise OSError
             if os.name != "nt":
@@ -298,10 +290,6 @@ class TaskStore:
                     os.close(directory_fd)
         except Exception:
             raise StateWriteError() from None
-        finally:
-            if temporary is not None:
-                with suppress(OSError):
-                    os.unlink(temporary)
 
     @contextmanager
     def _locked(self, path):

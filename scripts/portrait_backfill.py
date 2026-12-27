@@ -32,6 +32,7 @@ import os
 import sys
 import time
 import uuid
+from collections import deque
 from datetime import date as CalendarDate
 from pathlib import Path
 from typing import Any, Dict, List
@@ -338,11 +339,13 @@ def execute_task(run, data_dir: Path, config_path: str) -> Dict[str, Any]:
         cfg = load_llm_config(config_path)
         context["signature"] = _credentials(cfg)
         records, captured = _snapshot_input(Path(data_dir), tag, date)
-        windows = list(_replay_windows(records, every))
+        # Freeze the full scope before dispatch, but release processed windows as we go.
+        windows = deque(_replay_windows(records, every))
         counts["windows_total"] = len(windows)
         progress()
         if not records:
             raise _TaskAbort("failed", "no_data")
+        del records
         metrics_writer = DailyJsonlWriter(str(data_dir), "llm_metrics")
         router = cfg.build_router(on_metrics=metrics, budget_dir=str(data_dir), tag=tag,
                                   automatic=False, control_epoch=record["control_epoch"],
@@ -351,7 +354,8 @@ def execute_task(run, data_dir: Path, config_path: str) -> Dict[str, Any]:
         if router is None or not router.is_available:
             raise _TaskAbort("blocked", "client_unavailable")
         svc = PortraitService(router, purpose="review")
-        for ts, snapshot in windows:
+        while windows:
+            ts, snapshot = windows.popleft()
             if not guarded():
                 raise _TaskAbort("unknown" if stop_reason() == "task_state_unavailable" else "blocked", stop_reason())
             if counts["calls"] >= maximum:
@@ -416,14 +420,14 @@ def execute_task(run, data_dir: Path, config_path: str) -> Dict[str, Any]:
                     close()
                 except Exception:
                     state, reason = "unknown", "cleanup_failed"
-        try:
-            run.finish(state, reason=reason, dispatch_settled=not context["pending"], **fields())
-        except Exception:
-            state, reason = "unknown", "task_state_unavailable"
+        for settled in (not context["pending"], False):
             try:
-                run.finish(state, reason=reason, dispatch_settled=False, **fields())
+                run.finish(state, reason=reason, dispatch_settled=settled, **fields())
+                break
             except Exception:
-                return {"task_id": task_id, "state": state, "status": state, "reason": reason}
+                state, reason = "unknown", "task_state_unavailable"
+        else:
+            return {"task_id": task_id, "state": state, "status": state, "reason": reason}
     try:
         return run.public()
     except Exception:

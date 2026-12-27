@@ -45,6 +45,8 @@ import re
 import time
 from bisect import bisect_left
 from datetime import datetime
+from itertools import chain
+from statistics import median_high
 from typing import Any, Dict, List, Optional, Tuple
 
 # 复用既有规则层口径（场次统计 + 高能时刻），避免两套算法漂移
@@ -409,26 +411,20 @@ def analyze_topics(danmaku_texts: List[str], portrait: Optional[Dict[str, Any]] 
 
     两个来源都过滤问候语/口头禅（老师好 / 上午好 / 对对对 …），去重保序。
     """
-    topics: List[str] = []
-    seen = set()
+    def candidates():
+        if isinstance(portrait, dict):
+            yield from map(str, portrait.get("interest_topics") or ())
+        for word, _ in _tokens(danmaku_texts).most_common(n * 2):
+            yield word
 
-    def _push(x: str) -> None:
-        x = (x or "").strip()
-        if not x or x in seen or _is_greeting(x):
-            return
-        seen.add(x)
-        topics.append(x)
-
-    if isinstance(portrait, dict):
-        for t in (portrait.get("interest_topics") or []):
-            _push(str(t))
-            if len(topics) >= n:
-                return topics[:n]
-    for w, _ in _tokens(danmaku_texts).most_common(n * 2):
-        _push(w)
+    topics = {}
+    for candidate in candidates():
+        topic = (candidate or "").strip()
+        if topic and topic not in topics and not _is_greeting(topic):
+            topics[topic] = None
         if len(topics) >= n:
             break
-    return topics[:n]
+    return list(topics)[:n]
 
 
 def _classify_question(text: str) -> Optional[str]:
@@ -470,26 +466,27 @@ def analyze_questions(danmaku_texts: List[str],
                     "clusters": clusters, "unmatched": 0}
 
     # —— 路径 2：规则兜底
-    buckets: Dict[str, List[str]] = collections.defaultdict(list)
-    total_q = 0
+    counts = collections.Counter()
+    buckets = collections.defaultdict(collections.Counter)
     for t in danmaku_texts:
-        if not _is_question(t):
-            continue
-        total_q += 1
-        text = (t or "").strip()
-        cat = _classify_question(text) or "其他"
-        buckets[cat].append(text)
+        if _is_question(t):
+            text = t.strip()
+            cat = _classify_question(text) or "其他"
+            counts[cat] += 1
+            buckets[cat][text] += 1
 
     clusters = []
-    for name, items in sorted(buckets.items(), key=lambda kv: len(kv[1]), reverse=True):
-        # 例证取「出现次数最多」再取「最短」——最高频的那句最能代表这一类，
-        # 按长度升序会让「？」之类的碎片句子抢到例证位。
-        examples = [text for text, _ in collections.Counter(items).most_common(max(1, max_examples))]
-        clusters.append({"category": name, "count": len(items), "examples": examples})
-    unmatched = buckets.get("其他", [])
-    return {"source": "规则推断（无画像）", "total_questions": total_q,
-            "clusters": clusters, "unmatched": len(unmatched),
-            "unmatched_unique": len(set(unmatched))}
+    for name, count in counts.most_common():
+        # 主题和例句都按频次降序，同频保留首次出现顺序，避免按长度让碎片句子抢占例证位。
+        examples = []
+        for text, _ in buckets[name].most_common():
+            examples.append(text)
+            if len(examples) >= max_examples:
+                break
+        clusters.append({"category": name, "count": count, "examples": examples})
+    return {"source": "规则推断（无画像）", "total_questions": sum(counts.values()),
+            "clusters": clusters, "unmatched": counts["其他"],
+            "unmatched_unique": len(buckets.get("其他", ()))}
 
 
 def analyze_sentiment(danmaku_texts: List[str],
@@ -592,16 +589,13 @@ def _detect_cold_windows(danmaku: List[Dict[str, Any]], bucket_s: int = 60,
     buckets = report_utils.time_buckets(ts_list, bucket_s)
     if not buckets:
         return []
-    counts = sorted(buckets.values())
-    baseline = counts[len(counts) // 2]  # 中位数
-    threshold = max(1.0, baseline * ratio)
+    threshold = max(1.0, median_high(buckets.values()) * ratio)
 
     # 只考察场次覆盖的连续桶（无弹幕的桶 = 0 条，也要算进冷场）
     # 非冷场桶把整场切成若干段，跳过长空档时仍保留全部空桶时长。
-    boundaries = [ts for ts, count in buckets.items() if count > threshold]
-    boundaries.append(max(buckets) + bucket_s)
+    boundaries = (ts for ts, count in buckets.items() if count > threshold)
     out, start = [], min(buckets)
-    for we in boundaries:
+    for we in chain(boundaries, (max(buckets) + bucket_s,)):
         ws, start = start, we + bucket_s
         if we <= ws or we - ws < min_len_s:
             continue

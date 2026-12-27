@@ -18,8 +18,10 @@ from scripts import asr_capacity
 from scripts.record_io import has_schema
 from scripts import audio_segments as audio
 from scripts import asr_protocol as lifecycle_protocol
+from scripts.asr_protocol import identity_valid
+from scripts.audio_storage import (LOW_SPACE_BYTES as _LOW_SPACE_BYTES, STATUS_COUNTS as _COUNTS,
+                                   STORAGE_COUNTS as _STORAGE_COUNTS, disk_sizes, segment_label, unsigned as _unsigned)
 
-_COUNTS = ("pending", "projection_pending", "retryable", "blocked", "complete")
 _WORKER_STATES = {"starting", "identity_unknown", "idle", "scanning", "busy", "processing", "backoff", "dependency_error", "stopping", "storage_error"}
 _PHASES = {"idle", "scan", "scanning", "checking", "waiting", "writer_busy", "loading_model", "model_loading",
            "recognizing", "transcribing", "processing", "committing", "projecting", "projection", "backoff", "stopping", "cleaning"}
@@ -35,19 +37,17 @@ _ERRORS = {"", "busy", "writer_busy", "worker_error", "dependency_error", "depen
     "status_unavailable", "scan_unavailable", "asr_failed", "evidence_blocked", "budget_exhausted"}
 _CONDITIONS = {"periodic_scan", "writer_release", "after_backoff", "explicit_retry_or_dependency_change",
                "repair_evidence", "waiting_admission", "stop_after_current", "none"}
-_STORAGE_COUNTS = ("audio_files", "transcription_pending", "cleanup_pending", "cleanup_failed", "cleanup_blocked")
 _CLEANUP_REASONS = _ERRORS | {"audio_deleted", "cleanup_platform_unsupported", "cleanup_record_invalid",
     "cleanup_binding_conflict", "cleanup_handle_unconfirmed", "cleanup_accept_unconfirmed", "cleanup_commit_unconfirmed",
     "cleanup_cancel_unconfirmed", "cleanup_delete_unconfirmed", "cleanup_delete_failed", "cleanup_unconfirmed",
     "cleanup_retry_exhausted", "cleanup_capacity"}
 _DISK_ERRORS = {"", "disk_unconfirmed", "disk_unavailable", "disk_sample_invalid", "disk_scope_changed"}
-_LOW_SPACE_BYTES = 1073741824
 _PARALLEL_REASONS = {"normal", "cpu_pressure", "memory_pressure", "unknown", "warming_up", "single", "idle"}
 _CURRENT_STATES = {"idle", "scanning", "busy", "processing", "backoff", "dependency_error"}
 
 
-def _unsigned(value, maximum=2 ** 53 - 1):
-    return value if type(value) is int and 0 <= value <= maximum else None
+def _worker_claim(key, value):
+    return dict(value, state="alive") if key == "ready" else value["worker"]
 
 
 def _enum(value, allowed, fallback):
@@ -83,31 +83,31 @@ def _storage_summary(raw, wall):
     scan = raw.get("scan") if isinstance(raw.get("scan"), dict) else {}
     disk = raw.get("disk") if isinstance(raw.get("disk"), dict) else {}
     counts = {key: _unsigned(raw.get(key), 1000000000) for key in _STORAGE_COUNTS}
+    audio_bytes = _unsigned(raw.get("audio_bytes"))
+    checked = _unsigned(scan.get("checked"), 1000000000)
     snapshot_at, updated = _stamp(raw.get("snapshot_at"), wall, future=0), _stamp(scan.get("updated_at"), wall, future=0)
     started, complete = _stamp(scan.get("started_at"), wall, future=0), _stamp(scan.get("last_complete_at"), wall, future=0)
     if started is not None and updated is not None and started > updated:
         started = None
     if complete is not None and updated is not None and complete > updated:
         complete = None
-    free, total = _unsigned(disk.get("free_bytes")), _unsigned(disk.get("total_bytes"))
+    free, total = disk_sizes(disk.get("free_bytes"), disk.get("total_bytes"))
     error = _enum(disk.get("error"), _DISK_ERRORS, "disk_unavailable")
     sampled = _stamp(disk.get("sampled_at"), wall, future=0)
-    if free is None or total is None or total == 0 or free > total:
-        free = total = None
+    if free is None:
         error = error or "disk_sample_invalid"
     last = raw.get("last_cleanup")
     safe_last = None
     if (isinstance(last, dict) and _enum(last.get("state"), {"deleted", "pending", "kept", "busy"}, None) is not None
             and _stamp(last.get("at"), wall, future=0) is not None):
-        current = _summary_current(last)
-        safe_last = {"at": last["at"], **{key: current[key] for key in ("tag", "date", "segment")},
+        safe_last = {"at": last["at"], **segment_label(last, truncate=True),
             "state": last["state"], "reason": _enum(last.get("reason"), _CLEANUP_REASONS, "cleanup_unconfirmed")}
     return {"schema": 1, "verified": False, "stale": True, "snapshot_at": snapshot_at,
-        "audio_bytes": _unsigned(raw.get("audio_bytes")), **counts,
+        "audio_bytes": audio_bytes, **counts,
         "scan": {"partial": scan.get("partial") is not False or snapshot_at is None or updated != snapshot_at
-                            or started is None or scan.get("limited") is True or _unsigned(scan.get("checked"), 1000000000) is None
-                            or any(value is None for value in counts.values()) or _unsigned(raw.get("audio_bytes")) is None,
-                 "limited": scan.get("limited") is True, "checked": _unsigned(scan.get("checked"), 1000000000),
+                            or started is None or scan.get("limited") is True or checked is None
+                            or any(value is None for value in counts.values()) or audio_bytes is None,
+                 "limited": scan.get("limited") is True, "checked": checked,
                  "started_at": started, "updated_at": updated, "last_complete_at": complete,
                  "approximate": True, "counts_scope": "scan_round"},
         "disk": {"free_bytes": free, "total_bytes": total, "threshold_bytes": _LOW_SPACE_BYTES,
@@ -116,38 +116,31 @@ def _storage_summary(raw, wall):
 
 
 def _summary_current(current):
-    safe = {"tag": "", "date": "", "segment": "", "phase": "", "attempt": None}
-    tag = current.get("tag")
-    if isinstance(tag, str) and len(tag) <= 40 and not any(c in '/\\:*?"<>|' or ord(c) < 32 for c in tag):
-        safe["tag"] = tag
-    if isinstance(current.get("date"), str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", current["date"]):
-        safe["date"] = current["date"]
-    if isinstance(current.get("segment"), str) and re.fullmatch(r"seg_[0-9]{4,}(?:\.flv)?", current["segment"]):
-        safe["segment"] = current["segment"][:64]
-    if isinstance(current.get("phase"), str) and current["phase"] in _PHASES:
-        safe["phase"] = current["phase"]
-    if type(current.get("attempt")) is int and 0 <= current["attempt"] <= 1000000:
-        safe["attempt"] = current["attempt"]
+    safe = segment_label(current, truncate=True)
+    safe["phase"] = _enum(current.get("phase"), _PHASES, "")
+    safe["attempt"] = _unsigned(current.get("attempt"), 1000000)
     return safe
 
 
-def _summary(raw, wall):
+def _summary(raw, wall, *, include_storage=True):
     raw = raw if isinstance(raw, dict) else {}
     counts = raw.get("counts") if isinstance(raw.get("counts"), dict) else {}
     scan = raw.get("scan") if isinstance(raw.get("scan"), dict) else {}
     current = raw.get("current") if isinstance(raw.get("current"), dict) else {}
-    safe_current = _summary_current(current)
-    return {"state": _enum(raw.get("state"), _WORKER_STATES, "snapshot_unconfirmed"),
-        "counts": {key: counts.get(key) if type(counts.get(key)) is int and 0 <= counts[key] <= 1000000000 else None for key in _COUNTS},
+    result = {"state": _enum(raw.get("state"), _WORKER_STATES, "snapshot_unconfirmed"),
+        "counts": {key: _unsigned(counts.get(key), 1000000000) for key in _COUNTS},
         "scan": {"partial": scan.get("partial") is not False, "limited": scan.get("limited") is True,
-                 "checked": scan.get("checked") if type(scan.get("checked")) is int and 0 <= scan["checked"] <= 1000000000 else 0,
+                 "checked": _unsigned(scan.get("checked"), 1000000000) or 0,
                  "last_complete_at": _stamp(scan.get("last_complete_at"), wall),
                  "counts_scope": "recent_window", "sample_limit": 256},
-        "current": safe_current, "error": _enum(raw.get("error"), _ERRORS, "worker_error"),
+        "current": _summary_current(current), "error": _enum(raw.get("error"), _ERRORS, "worker_error"),
         "parallel": _parallel_summary(raw.get("parallel")),
         "next_condition": _enum(raw.get("next_condition"), _CONDITIONS, "periodic_scan"),
         "next_retry_at": _stamp(raw.get("next_retry_at"), wall, future=3600), "last_progress_at": _stamp(raw.get("last_progress_at"), wall),
-        "last_completed_at": _stamp(raw.get("last_completed_at"), wall), "storage": _storage_summary(raw.get("storage"), wall)}
+        "last_completed_at": _stamp(raw.get("last_completed_at"), wall)}
+    if include_storage:
+        result["storage"] = _storage_summary(raw.get("storage"), wall)
+    return result
 
 
 class AsrLane:
@@ -157,7 +150,7 @@ class AsrLane:
 
     def __init__(self, manager, *, identity=process_identity, wall_time=time.time, protocol_api=None, boot_identity=None):
         if protocol_api is None:
-            from scripts import asr_protocol as protocol_api
+            protocol_api = lifecycle_protocol
         self.manager, self.context = manager, manager.context
         self.protocol, self.identity, self.wall_time = protocol_api, identity, wall_time
         try:
@@ -223,10 +216,13 @@ class AsrLane:
                 self._storage_invalid_through[kind] = max(self._storage_invalid_through[kind], sequence)
             return dict(self._storage_invalid_through)
 
-    def _receive_storage(self, raw, wall, envelope_at):
+    def _receive_storage(self, raw, wall, envelope_at, *, status=None):
         generation = self._storage_generation
         raw = raw if has_schema(raw) else {}
         safe = _storage_summary(raw, wall)
+        # Finish parsing before advancing the receipt, then use its sequence for both watermarks.
+        if status is not None:
+            self.status_sequence, self._last_status = status["sequence"], status
         scan = raw.get("scan") if isinstance(raw.get("scan"), dict) else {}
         disk = raw.get("disk") if isinstance(raw.get("disk"), dict) else {}
         last = raw.get("last_cleanup") if isinstance(raw.get("last_cleanup"), dict) else {}
@@ -337,22 +333,22 @@ class AsrLane:
             if self._release_record is None:
                 records = self._records()
                 fingerprints = self._fingerprints(records)
+                claims = []
                 for key, value in records.items():
-                    if (value is not None and value["nonce"] != self.nonce
-                            and fingerprints[key] != (self._prior_records or {}).get(key)):
-                        raise ValueError("changed boot evidence")
-                    if value is not None and value["nonce"] == self.nonce:
-                        claim = dict(value, state="alive") if key == "ready" else value["worker"]
-                        if (self.worker is not None and not same_identity(claim, self.worker)
-                                or key != "ready" and not same_identity(value["parent"], self.parent)):
-                            raise ValueError("wrong boot binding")
+                    if value is None:
+                        continue
+                    claim = _worker_claim(key, value)
+                    claims.append(claim)
+                    if value["nonce"] != self.nonce:
+                        if fingerprints[key] != (self._prior_records or {}).get(key):
+                            raise ValueError("changed boot evidence")
+                    elif (self.worker is not None and not same_identity(claim, self.worker)
+                            or key != "ready" and not same_identity(value["parent"], self.parent)):
+                        raise ValueError("wrong boot binding")
                 root = self.owned.identity
-                if not same_identity(root, root):
+                if not identity_valid(root):
                     raise ValueError("root identity unavailable")
-                identities = [root] + ([self.worker] if self.worker is not None else [])
-                for key, value in records.items():
-                    if value is not None:
-                        identities.append(dict(value, state="alive") if key == "ready" else value["worker"])
+                identities = [root] + ([self.worker] if self.worker is not None else []) + claims
                 if not all(self._identity_ended(identity) for identity in identities):
                     raise ValueError("old identity unresolved")
                 self._release_record = {"schema": 2, "kind": "asr_release", "role": "asr:global",
@@ -379,14 +375,12 @@ class AsrLane:
                     or not isinstance(value.get("nonce"), str) or not 0 < len(value["nonce"]) <= 128):
                 raise ValueError("invalid boot evidence")
             if key == "ready":
-                identity = dict(value, state="alive")
-                if not same_identity(identity, identity) or _stamp(value.get("updated_at"), self.wall_time(), future=math.inf) is None:
+                if not identity_valid(_worker_claim(key, value)) or _stamp(value.get("updated_at"), self.wall_time(), future=math.inf) is None:
                     raise ValueError("invalid ready identity")
             elif (value.get("kind") != "asr_" + key or value.get("scope") != self.scope
-                    or not same_identity(value.get("parent"), value.get("parent"))
-                    or not same_identity(value.get("worker"), value.get("worker"))):
+                    or not identity_valid(value.get("parent")) or not identity_valid(value.get("worker"))):
                 raise ValueError("invalid boot envelope")
-            if key == "status" and (type(value.get("sequence")) is not int or not 1 <= value["sequence"] <= 2 ** 53 - 1
+            if key == "status" and (not _unsigned(value.get("sequence"))
                     or _stamp(value.get("updated_at"), self.wall_time(), future=math.inf) is None or not isinstance(value.get("summary"), dict)):
                 raise ValueError("invalid boot status")
         return records
@@ -400,7 +394,7 @@ class AsrLane:
     def _identity_ended(self, identity):
         actual = self.identity(identity["pid"])
         return (isinstance(actual, dict) and (actual.get("state") == "dead"
-            or same_identity(actual, actual) and not same_identity(identity, actual)))
+            or identity_valid(actual) and not same_identity(identity, actual)))
 
     def _resource_write(self, record):
         if not self.scope_current() or not self._fresh_parent():
@@ -471,7 +465,7 @@ class AsrLane:
                 continue
             if value is None or value["nonce"] != release["nonce"]:
                 return False
-            claim = dict(value, state="alive") if key == "ready" else value["worker"]
+            claim = _worker_claim(key, value)
             if (key != "ready" and not same_identity(value["parent"], release["parent"])
                     or release.get("worker") is not None and not same_identity(claim, release["worker"])
                     or key == "admission" and release.get("phase") != "admission"):
@@ -495,9 +489,9 @@ class AsrLane:
                     or release.get("role") != "asr:global"
                     or release.get("instance_id") != self.context["instance_id"] or release.get("scope") != self.scope
                     or not isinstance(release.get("nonce"), str) or not 0 < len(release["nonce"]) <= 128
-                    or not same_identity(release.get("parent"), release.get("parent"))
-                    or release.get("root") is not None and not same_identity(release["root"], release["root"])
-                    or release.get("worker") is not None and not same_identity(release["worker"], release["worker"])
+                    or not identity_valid(release["parent"])
+                    or release["root"] is not None and not identity_valid(release["root"])
+                    or release["worker"] is not None and not identity_valid(release["worker"])
                     or not isinstance(release.get("records"), dict) or set(release["records"]) != {"ready", "status", "admission"}
                     or any(value is not None and (not isinstance(value, str) or re.fullmatch(r"[0-9a-f]{64}", value) is None)
                            for value in release["records"].values())
@@ -510,11 +504,10 @@ class AsrLane:
                         or release["boot"] is not None and not lifecycle_protocol.valid_boot_identity(release["boot"])
                         or not isinstance(proof, str)
                         or not isinstance(phase, str) or phase not in {"reserved", "creating", "owned", "admission", "released"}
-                        or phase == "released" and release.get("empty") is not True
-                        or phase != "released" and release.get("empty") is not False
+                        or release["empty"] is not (phase == "released")
                         or phase in {"reserved", "creating"} and (release.get("root") is not None or release.get("worker") is not None)
-                        or phase in {"owned", "admission"} and not same_identity(release.get("root"), release.get("root"))
-                        or phase == "admission" and not same_identity(release.get("worker"), release.get("worker"))):
+                        or phase in {"owned", "admission"} and release["root"] is None
+                        or phase == "admission" and release["worker"] is None):
                     raise ValueError("invalid resource phase")
                 if phase != "released":
                     no_spawn = (phase == "reserved" and self._identity_ended(release["parent"])
@@ -522,7 +515,7 @@ class AsrLane:
                     if not no_spawn and not (advanced and self._lifecycle_records_match(release, records, fingerprints)):
                         raise ValueError("unreleased resource")
                     parent = self.identity(os.getpid())
-                    if not same_identity(parent, parent):
+                    if not identity_valid(parent):
                         raise ValueError("recovery owner unavailable")
                     self.parent = {key: parent[key] for key in ("state", "pid", "created")}
                     release = dict(release, phase="released", empty=True, proof="no_spawn" if no_spawn else "boot_advanced",
@@ -538,9 +531,9 @@ class AsrLane:
                             or self.boot["installation"] != release["released_boot"]["installation"]
                             or self.boot["counter"] < release["released_boot"]["counter"]):
                         raise ValueError("invalid new-boot proof")
-                elif proof != "job_empty" or not same_identity(release.get("root"), release.get("root")):
+                elif proof != "job_empty" or release["root"] is None:
                     raise ValueError("invalid empty proof")
-            elif release.get("empty") is not True or not same_identity(release.get("root"), release.get("root")):
+            elif release.get("empty") is not True or release["root"] is None:
                 raise ValueError("legacy release unconfirmed")
             if release.get("records") != fingerprints:
                 raise ValueError("changed released records")
@@ -549,7 +542,7 @@ class AsrLane:
                 identities.append(release["worker"])
             for key, value in records.items():
                 if value is not None:
-                    claim = dict(value, state="alive") if key == "ready" else value["worker"]
+                    claim = _worker_claim(key, value)
                     if same_identity(claim, release["worker"]) and (value["nonce"] != release["nonce"]
                             or key != "ready" and not same_identity(value["parent"], release["parent"])):
                         raise ValueError("release boot mismatch")
@@ -579,7 +572,7 @@ class AsrLane:
         if not self._old_resources_clear():
             return
         parent = self.identity(os.getpid())
-        if not same_identity(parent, parent):
+        if not identity_valid(parent):
             self.state, self.error = "identity_unknown", "parent_identity_unavailable"
             return
         self.parent = {key: parent[key] for key in ("state", "pid", "created")}
@@ -633,16 +626,16 @@ class AsrLane:
         if not self.protocol.matches(value, self.context, self.nonce, self.parent, self.worker, "asr_status", scope=self.scope):
             raise ValueError("wrong status binding")
         sequence, updated = value.get("sequence"), value.get("updated_at")
-        if type(sequence) is not int or not 1 <= sequence <= 2 ** 53 - 1 or _stamp(updated, self.wall_time()) is None:
+        if not _unsigned(sequence) or _stamp(updated, self.wall_time()) is None:
             raise ValueError("invalid status")
         if sequence < self.status_sequence or sequence == self.status_sequence and value != self._last_status:
             raise ValueError("old status")
         if sequence == self.status_sequence:
             return
-        summary = _summary(value.get("summary"), self.wall_time())
-        self.status_sequence, self._last_status = sequence, value
-        summary["storage"] = self._receive_storage(value.get("summary", {}).get("storage")
-            if isinstance(value.get("summary"), dict) else None, self.wall_time(), updated)
+        raw = value.get("summary")
+        summary = _summary(raw, self.wall_time(), include_storage=False)
+        storage = raw.get("storage") if isinstance(raw, dict) else None
+        summary["storage"] = self._receive_storage(storage, self.wall_time(), updated, status=value)
         self._seen_at = self.manager.now()
         self._initial_age = max(0.0, self.wall_time() - updated)
         marker = summary["last_progress_at"]

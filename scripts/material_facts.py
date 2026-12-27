@@ -9,17 +9,18 @@ from pathlib import Path
 import re
 
 from scripts import audio_segments as audio
+from scripts.audio_segments import DAY_FOLDER as _DAY
 from scripts import material_common as common
 from scripts import transcript_results as results
 from scripts.local_context import validate_role_tag
 from scripts.local_data import build_index, export_records
 
+_require = common.MaterialError.require
 MAX_INPUT_FILES = 4096
 MAX_DISCOVERY_ENTRIES = 16384
 MAX_INPUT_BYTES = 256 * 1024 * 1024
 MAX_INPUT_RECORDS = 500000
 MAX_GROUPS = 1024
-_DAY = re.compile(r"audio_(.+)_([0-9]{4}-[0-9]{2}-[0-9]{2})\Z")
 _SEGMENT = re.compile(r"(seg_[0-9]{4,})(?:\.attempt)?\.json\Z")
 _DATED = re.compile(r"(stats|danmu|events)_(douyin|bilibili)_(.+)_([0-9]{4}-[0-9]{2}-[0-9]{2})\.jsonl\Z")
 _SPEECH = re.compile(r"speech_(.+)_([0-9]{4}-[0-9]{2}-[0-9]{2})\.jsonl\Z")
@@ -31,8 +32,7 @@ def _safe_reason(value, fallback="evidence_unconfirmed"):
 
 
 def _day(stamp):
-    if not common.finite(stamp):
-        raise common.MaterialError("source_time_unconfirmed")
+    _require(common.finite(stamp), "source_time_unconfirmed")
     try:
         return datetime.fromtimestamp(stamp, export_records.BEIJING).date().isoformat()
     except (ValueError, OverflowError, OSError) as error:
@@ -52,8 +52,7 @@ class _Inputs:
             info = common.identity(path)
         except FileNotFoundError:
             return None
-        if len(self.files) >= MAX_INPUT_FILES:
-            raise common.MaterialError("discovery_capacity")
+        _require(len(self.files) < MAX_INPUT_FILES, "discovery_capacity")
         self.files[path] = (info, raw, sound)
         if not sound:
             self.charge(info["size"])
@@ -61,13 +60,11 @@ class _Inputs:
 
     def charge(self, amount):
         self.bytes += amount
-        if self.bytes > MAX_INPUT_BYTES:
-            raise common.MaterialError("discovery_capacity")
+        _require(self.bytes <= MAX_INPUT_BYTES, "discovery_capacity")
 
     def record(self, amount=1):
         self.records += amount
-        if self.records > MAX_INPUT_RECORDS:
-            raise common.MaterialError("discovery_capacity")
+        _require(self.records <= MAX_INPUT_RECORDS, "discovery_capacity")
 
     def finish(self):
         for path, (before, raw, sound) in self.files.items():
@@ -91,8 +88,7 @@ def _entries(path, inputs):
     with os.scandir(path) as entries:
         for entry in entries:
             inputs.entries += 1
-            if inputs.entries > MAX_DISCOVERY_ENTRIES:
-                raise common.MaterialError("discovery_capacity")
+            _require(inputs.entries <= MAX_DISCOVERY_ENTRIES, "discovery_capacity")
             found.append(Path(entry.path))
     return sorted(found, key=lambda item: item.name)
 
@@ -115,20 +111,16 @@ def _raw_rows(path, is_json, inputs):
         read = stream.read if is_json else stream.readline
         while remaining:
             raw = read(min(remaining, common.MAX_LINE_BYTES + 1))
-            if not raw:
-                raise common.MaterialError("source_changed_during_build")
+            _require(raw, "source_changed_during_build")
             remaining -= len(raw)
-            if len(raw) > common.MAX_LINE_BYTES or is_json and remaining:
-                raise common.MaterialError("source_line_too_large")
+            _require(len(raw) <= common.MAX_LINE_BYTES and (not is_json or not remaining), "source_line_too_large")
             if not is_json and not raw.endswith(b"\n"):
-                if remaining:
-                    raise common.MaterialError("source_line_too_large")
+                _require(not remaining, "source_line_too_large")
                 break  # The existing publisher also excludes an unfinished tail.
             if not raw.strip():
                 continue
             value = common.decode(raw)
-            if not isinstance(value, dict):
-                raise common.MaterialError("source_record_invalid")
+            _require(isinstance(value, dict), "source_record_invalid")
             inputs.record()
             yield value
 
@@ -138,8 +130,7 @@ def _output_identity(stream, path, expected=None):
     current = common.identity(stream if isinstance(stream, int) else stream.fileno())
     if (expected is not None and (current["dev"], current["ino"]) != (expected["dev"], expected["ino"])):
         raise common.MaterialError("material_changed")
-    if common.identity(path) != current:
-        raise common.MaterialError("material_changed")
+    _require(common.identity(path) == current, "material_changed")
     return current
 
 
@@ -194,8 +185,7 @@ class _Canonical:
             descriptor = os.open(path, os.O_WRONLY | os.O_APPEND | getattr(os, "O_BINARY", 0))
             try:
                 current = _output_identity(descriptor, path, self.identities[name])
-                if current["size"] != self.sizes[name]:
-                    raise common.MaterialError("material_changed")
+                _require(current["size"] == self.sizes[name], "material_changed")
                 self.handles[name] = os.fdopen(descriptor, "ab")
                 descriptor = None
             finally:
@@ -224,9 +214,7 @@ class _Canonical:
 
 def _add_ref(target, data, path):
     ref = path.relative_to(data).as_posix()
-    refs = target["source"]["data_refs"]
-    if ref not in refs:
-        refs.append(ref)
+    target["source"]["data_refs"].append(ref)
     return ref
 
 
@@ -238,19 +226,19 @@ def _shared_projection(data, root, target, inputs, directories):
         return {"status": "unsupported_tag"}
     beginning = datetime.combine(day, time.min, export_records.BEIJING)
     finish = beginning + timedelta(days=1)
+    lower, upper = beginning.timestamp(), finish.timestamp()
     counts = dict.fromkeys(export_records.NUMERIC, 0)
     present = dict.fromkeys(export_records.NUMERIC, False)
     output, length, created = None, 0, None
-    relative = "exports/数据/" + day.isoformat() + "/" + platform + "_" + tag + ".jsonl"
+    relative = f"exports/数据/{day}/{platform}_{tag}.jsonl"
 
     def emit(value):
         nonlocal output, length, created
         # Keep legacy field insertion order/encoding; common.encode sorts keys.
         raw = (json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":")) + "\n").encode("utf-8")
-        if len(raw) > common.MAX_LINE_BYTES or length + len(raw) > common.MAX_FILE_BYTES:
-            raise common.MaterialError("material_capacity")
+        _require(len(raw) <= common.MAX_LINE_BYTES and length + len(raw) <= common.MAX_FILE_BYTES, "material_capacity")
         if output is None:
-            directory = root / "exports/数据" / day.isoformat()
+            directory = (root / relative).parent
             directory.mkdir(exist_ok=True)
             directories.enter_context(common.guard_directory(directory))
             output = (root / relative).open("xb")
@@ -268,9 +256,8 @@ def _shared_projection(data, root, target, inputs, directories):
                 present[kind] = True
             for row in _raw_rows(path, kind == "room_meta", inputs):
                 stamp = row.get("fetched_at" if kind == "room_meta" else "ts")
-                if not common.finite(stamp):
-                    raise common.MaterialError("source_time_unconfirmed")
-                if not beginning.timestamp() <= stamp < finish.timestamp():
+                _require(common.finite(stamp), "source_time_unconfirmed")
+                if not lower <= stamp < upper:
                     continue
                 if row.get("platform", platform) != platform or row.get("tag", tag) != tag:
                     raise common.MaterialError("source_identity_mismatch")
@@ -332,28 +319,24 @@ def build_materials(data, version_root, *, material_version, generated_at, expec
     """Build into one new, caller-owned version directory; return manifest parts."""
     data, root = common.local_path(data), common.local_path(version_root)
     scope = audio.data_scope(data)
-    if expected_scope is not None and scope != expected_scope:
-        raise common.MaterialError("data_scope_changed")
+    _require(expected_scope is None or scope == expected_scope, "data_scope_changed")
     if (data == root or data in root.parents or root in data.parents
             or not isinstance(material_version, str) or not material_version or len(material_version) > 128
             or common.timestamp(generated_at) is None):
         raise common.MaterialError("material_build_invalid")
-    if not root.is_dir():
-        raise common.MaterialError("material_path_unconfirmed")
+    _require(root.is_dir(), "material_path_unconfirmed")
     directories = ExitStack()
     groups, inputs, canonical = {}, _Inputs(data), _Canonical(root)
     unplaced, audio_days, segment_total = [], [], 0
 
     def check_scope():
-        if audio.data_scope(data) != scope:
-            raise common.MaterialError("data_scope_changed")
+        _require(audio.data_scope(data) == scope, "data_scope_changed")
 
     def group(platform, tag, day):
-        validate_role_tag(tag)
         key = (platform, tag, day)
         if key not in groups:
-            if len(groups) >= MAX_GROUPS:
-                raise common.MaterialError("discovery_capacity")
+            validate_role_tag(tag)
+            _require(len(groups) < MAX_GROUPS, "discovery_capacity")
             midnight = datetime.combine(date.fromisoformat(day), time.min, export_records.BEIJING)
             groups[key] = {"id": common.group_id(*key), "platform": platform, "tag": tag, "date": day,
                 "from": midnight.isoformat(), "until_exclusive": (midnight + timedelta(days=1)).isoformat(),
@@ -402,16 +385,19 @@ def build_materials(data, version_root, *, material_version, generated_at, expec
             if kind is None:
                 continue
             validate_role_tag(tag)
-            found = False
+            seen_days = set()
             for row in _raw_rows(entry, is_json, inputs):
                 if row.get("tag", tag) != tag or row.get("platform", platform) != platform:
                     raise common.MaterialError("source_identity_mismatch")
-                target = group(platform, tag, _day(row.get("fetched_at" if is_json else "ts")))
+                day = _day(row.get("fetched_at" if is_json else "ts"))
+                if day in seen_days:
+                    continue
+                seen_days.add(day)
+                target = group(platform, tag, day)
                 _add_ref(target, data, entry)
                 if kind == "speech":
                     target["completeness"]["legacy_speech_unverified"] = True
-                found = True
-            if not found:
+            if not seen_days:
                 unplaced.append({"source_ref": entry.relative_to(data).as_posix(), "tag": tag,
                                  "reason": "no_committed_timestamped_rows"})
 
@@ -419,7 +405,7 @@ def build_materials(data, version_root, *, material_version, generated_at, expec
             with common.guard_directory(folder):
                 names = set()
                 for path in _entries(folder, inputs):
-                    if re.fullmatch(r"seg_[0-9]{4,}\.flv", path.name):
+                    if audio.SEGMENT_FILE.fullmatch(path.name):
                         inputs.add(path, sound=True)
                         names.add(path.name)
                 for dirname in (".segments", ".results", ".cleanup"):
@@ -468,8 +454,7 @@ def build_materials(data, version_root, *, material_version, generated_at, expec
                             status = dict(status, reason=_safe_reason(getattr(error, "reason", None)), material_intent_bad=True)
                     eligible = bool(status.get("current_result") and status.get("history_usable"))
                     if eligible:
-                        if result is None:
-                            raise common.MaterialError("source_changed_during_build")
+                        _require(result is not None, "source_changed_during_build")
                         expected = (closed["source_id"], result["generation"], digest)
                         _verify_result(status, expected)
                         status = results.validate_success(data, folder, name)
@@ -550,7 +535,9 @@ def build_materials(data, version_root, *, material_version, generated_at, expec
                 counts["audio_cleaned"] += fact["audio_state"] == "cleaned"
             partial = counts["current_success"] != len(facts)
             target["completeness"]["state"] = "partial" if partial else "current_at_build" if facts else "unknown"
-            target["source"]["data_refs"].sort()
+            # Both view descriptors already reference this list. Deduplicate once, in place.
+            refs = target["source"]["data_refs"]
+            refs[:] = sorted(set(refs))
             for item in files[first_file:]:
                 item["completeness"] = dict(target["completeness"], segments=[])
         catalog = None
@@ -567,8 +554,7 @@ def build_materials(data, version_root, *, material_version, generated_at, expec
             finally:
                 os.close(descriptor)
             catalog = common.describe_file(root, "catalog.jsonl")
-            if catalog["identity"] != catalog_identity:
-                raise common.MaterialError("material_changed")
+            _require(catalog["identity"] == catalog_identity, "material_changed")
             catalog["records"] = sum(item["view"] == "shared" for item in files)
         inputs.finish()
         check_scope()

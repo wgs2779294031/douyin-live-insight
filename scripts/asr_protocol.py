@@ -21,6 +21,9 @@ class ProtocolError(record_io.RecordError):
     pass
 
 
+_require = ProtocolError.require
+
+
 def valid_boot_identity(value):
     return (record_io.has_schema(value, "windows_boot") and set(value) == {"schema", "kind", "installation", "counter"}
             and isinstance(value.get("installation"), str) and len(value["installation"]) == 64
@@ -75,16 +78,13 @@ def paths(context):
 
 def ensure(context, expected_scope=None):
     scope = audio.data_scope(context["data"])
-    if expected_scope is not None and scope != expected_scope:
-        raise ProtocolError("data_scope_changed")
+    _require(expected_scope is None or scope == expected_scope, "data_scope_changed")
     for path in (Path(context["data"]) / ".local_app", paths(context)["directory"], paths(context)["ready"].parent):
-        if audio.data_scope(context["data"]) != scope:
-            raise ProtocolError("data_scope_changed")
+        _require(audio.data_scope(context["data"]) == scope, "data_scope_changed")
         audio._no_links(path.parent)
         path.mkdir(exist_ok=True)
         audio._no_links(path)
-        if not stat.S_ISDIR(path.lstat().st_mode):
-            raise ProtocolError("runtime_path_unavailable")
+        _require(stat.S_ISDIR(path.lstat().st_mode), "runtime_path_unavailable")
     return scope
 
 
@@ -93,8 +93,7 @@ def read_record(path, limit=MAX_RECORD):
         raw = record_io.read_bytes(Path(path), audio._regular, limit, ProtocolError("record_unavailable"),
                                    oversized=ProtocolError("record_too_large"))
         value = record_io.decode(raw, ProtocolError("record_unavailable"))
-        if not isinstance(value, dict):
-            raise ProtocolError("record_unavailable")
+        _require(isinstance(value, dict), "record_unavailable")
         return value
     except FileNotFoundError:
         return None
@@ -106,8 +105,7 @@ def read_record(path, limit=MAX_RECORD):
 
 def write_record(path, value):
     # audio.atomic_json includes one trailing newline.
-    if len(record_io.json_bytes(value)) + 1 > MAX_RECORD:
-        raise ProtocolError("record_too_large")
+    _require(len(record_io.json_bytes(value)) + 1 <= MAX_RECORD, "record_too_large")
     audio.atomic_json(path, value)
 
 
