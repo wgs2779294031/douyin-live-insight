@@ -51,18 +51,138 @@ def ts2date(ts):
     return report_utils.format_timestamp(ts, "%Y-%m-%d", "")
 
 
+_WORD = re.compile(r"[\u4e00-\u9fa5]{2,}|[A-Za-z0-9]{2,}")
+
+
+def _words(text):
+    return (w for w in _WORD.findall(text or "") if w.lower() not in STOPWORDS)
+
+
+def _top(counter, n):
+    return "/".join(w for w, _ in counter.most_common(n))
+
+
 def top_words(texts, n=5):
     """轻量高频词：中文连续段 + 英文数字token，去停用词"""
-    counter = collections.Counter()
-    pat = re.compile(r"[\u4e00-\u9fa5]{2,}|[A-Za-z0-9]{2,}")
-    for t in texts:
-        if not t:
-            continue
-        for w in pat.findall(t):
-            if w.lower() in STOPWORDS or len(w) < 2:
+    return _top(collections.Counter(w for text in texts for w in _words(text)), n)
+
+
+def _sessions():
+    """一次读完弹幕，每个文件一行总览，跨天只保留观众计数和词频。"""
+    sessions = []
+    user_map = collections.defaultdict(lambda: {
+        "发言": 0, "事件": 0, "days": set(), "first": None, "last": None,
+        "uname": "", "words": collections.Counter(),
+    })
+    for fp in sorted(glob_("danmu_*.jsonl")):
+        name = os.path.basename(fp)
+        day = re.search(r"\d{4}-\d{2}-\d{2}", name)
+        plat = "抖音" if "douyin" in name else ("B站" if "web" in name else "其他")
+        events = messages = 0
+        for r in report_utils.iter_jsonl(fp, skip_errors=Exception):
+            events += 1
+            spoken = r.get("type") == "danmaku"
+            messages += spoken
+            uid = r.get("user_id") or r.get("user_hash")
+            if not uid:
                 continue
-            counter[w] += 1
-    return "/".join(w for w, _ in counter.most_common(n))
+            u = user_map[uid]
+            u["事件"] += 1
+            if spoken:
+                u["发言"] += 1
+                u["words"].update(_words(r.get("text")))
+            u["uname"] = r.get("uname") or u["uname"]
+            ts = r.get("ts")
+            if d := ts2date(ts):
+                u["days"].add(d)
+            if ts:
+                u["first"] = min(u["first"] or ts, ts)
+                u["last"] = max(u["last"] or ts, ts)
+        sessions.append((day.group(0) if day else name, plat, name, events, messages))
+    return sessions, user_map
+
+
+# ---------- 1. 场次总览 ----------
+def _overview(sessions, daily):
+    for session in sessions:
+        counts = daily[session[0]]
+        prompt, completion = counts["prompt_tokens"], counts["completion_tokens"]
+        cost = None if counts["unknown"] else round(prompt * PRICE_IN / 1e6 + completion * PRICE_OUT / 1e6, 3)
+        yield (*session, counts["portrait"], counts["coldline"], counts["llm_metrics"],
+               prompt, completion, prompt + completion, cost)
+
+
+# ---------- 2. 长期观众画像 ----------
+def _audience(user_map):
+    for uid, u in user_map.items():
+        first, last = u["first"], u["last"]
+        span = 1
+        if first and last and last > first:
+            span += int((last - first) / 86400)
+        masked = mask_uid(uid)
+        # 昵称可能包含自身 uid（如抖音默认"手机用户{uid}"），输出层一并脱敏
+        yield (masked, u["uname"].replace(str(uid), masked), u["发言"], u["事件"],
+               len(u["days"]), ts2str(first), ts2str(last), round(u["发言"] / span, 1),
+               _top(u["words"], 5))
+
+
+def _details(prefix, daily):
+    """明细和总览共用一次读取。保留原来的文件名日期匹配，不按记录时间重分组。"""
+    for path in sorted(glob_(prefix + "_*.jsonl")):
+        counts = collections.Counter()
+        for row in report_utils.iter_jsonl(path, skip_errors=Exception):
+            counts[prefix] += 1
+            yield row, counts
+        name = os.path.basename(path)
+        for day, totals in daily.items():
+            if day in name:
+                totals.update(counts)
+
+
+# ---------- 3. 画像时间线 ----------
+def _timeline(daily):
+    for r, _ in _details("portrait", daily):
+        p = r.get("portrait", r)
+        sentiment = p.get("sentiment") or {}
+        yield (ts2str(r.get("ts")), r.get("room_id", ""), "/".join(p.get("interest_topics", [])),
+               (p.get("consumption_intent") or {}).get("level", ""),
+               sentiment.get("positive", 0), sentiment.get("neutral", 0), sentiment.get("negative", 0),
+               len(p.get("suggestions", [])), len((p.get("activity_layers") or {}).get("high", [])))
+
+
+# ---------- 4. 情感趋势 ----------
+def _trend(timeline):
+    totals = collections.defaultdict(lambda: [0, 0.0, 0.0, 0.0])
+    for when, room, _, _, pos, neu, neg, _, _ in timeline.itertuples(index=False, name=None):
+        group = totals[when[:10], room or "未知"]
+        for i, value in enumerate((1, pos, neu, neg)):
+            group[i] += value
+    for key, (n, *sums) in sorted(totals.items()):
+        yield (*key, n, *(round(value / n, 3) for value in sums))
+
+
+# ---------- 5. 冷场台词 ----------
+def _coldlines(daily):
+    for r, _ in _details("coldline", daily):
+        lines = r.get("lines", [])
+        yield (ts2str(r.get("ts")), r.get("event", ""), r.get("room_id", ""),
+               len(lines), "\n".join(lines))
+
+
+# ---------- 6. LLM 调用 ----------
+def _calls(daily):
+    for r, counts in _details("llm_metrics", daily):
+        # 失败或部分返回时仍累计已知 token，不能把缺失用量当成免费。
+        incomplete = r.get("usage_coverage") in ("unknown", "partial")
+        for field in ("prompt_tokens", "completion_tokens"):
+            value = r.get(field)
+            if value is not None:
+                counts[field] += value
+            incomplete |= value is None or r.get(field + "_known") is False
+        counts["unknown"] += incomplete
+        yield (ts2str(r.get("ts")), r.get("provider", ""), r.get("model", ""),
+               r.get("latency_ms", 0), r.get("success", False), r.get("prompt_tokens"),
+               r.get("completion_tokens"), r.get("probe", False), r.get("error_type", ""))
 
 
 def main():
@@ -70,157 +190,36 @@ def main():
     ap.add_argument("--out", default=DEFAULT_OUT)
     args = ap.parse_args()
 
-    danmu_files = sorted(glob_("danmu_*.jsonl"))
-    portrait_files = sorted(glob_("portrait_*.jsonl"))
-    coldline_files = sorted(glob_("coldline_*.jsonl"))
-    metrics_files = sorted(glob_("llm_metrics_*.jsonl"))
+    sessions, users = _sessions()
+    audience = pd.DataFrame(_audience(users), columns=[
+        "用户ID(脱敏)", "最新昵称", "累计发言", "累计事件", "活跃天数",
+        "首次出现", "最后出现", "日均发言", "高频词Top5"
+    ]).sort_values("累计发言", ascending=False)
+    del users  # 其余明细不需要保留每位观众的词频和活跃日期。
 
-    # ---------- 1. 场次总览 ----------
-    overview = []
-    for fp in danmu_files:
-        rows = load_jsonl(fp)
-        name = os.path.basename(fp)
-        day = re.search(r"\d{4}-\d{2}-\d{2}", name)
-        day = day.group(0) if day else name
-        plat = "抖音" if "douyin" in name else ("B站" if "web" in name else "其他")
-        danmaku = sum(1 for r in rows if r.get("type") == "danmaku")
-        overview.append({
-            "日期": day, "平台": plat, "文件": name,
-            "弹幕事件": len(rows), "发言(danmaku)": danmaku,
-        })
-    pf = {os.path.basename(p): load_jsonl(p) for p in portrait_files}
-    cf = {os.path.basename(p): load_jsonl(p) for p in coldline_files}
-    mf = {os.path.basename(p): load_jsonl(p) for p in metrics_files}
-    for row in overview:
-        day = row["日期"]
-        row["画像数"] = sum(len(v) for k, v in pf.items() if day in k)
-        row["冷场台词批次数"] = sum(len(v) for k, v in cf.items() if day in k)
-        calls = [r for k, v in mf.items() if day in k for r in v]
-        row["LLM调用数"] = len(calls)
-        row["prompt_tokens"] = sum(r.get("prompt_tokens", 0) for r in calls)
-        row["completion_tokens"] = sum(r.get("completion_tokens", 0) for r in calls)
-        row["总tokens"] = row["prompt_tokens"] + row["completion_tokens"]
-        row["费用估算(元)"] = round(
-            row["prompt_tokens"] * PRICE_IN / 1e6 + row["completion_tokens"] * PRICE_OUT / 1e6, 3)
-    df_overview = pd.DataFrame(overview)
-
-    # ---------- 2. 长期观众画像 ----------
-    user_map = collections.defaultdict(lambda: {
-        "发言": 0, "事件": 0, "days": set(), "first": None, "last": None,
-        "uname": "", "texts": [],
-    })
-    for fp in danmu_files:
-        for r in load_jsonl(fp):
-            uid = r.get("user_id") or r.get("user_hash")
-            if not uid:
-                continue
-            u = user_map[uid]
-            u["事件"] += 1
-            if r.get("type") == "danmaku":
-                u["发言"] += 1
-                t = r.get("text", "")
-                if t:
-                    u["texts"].append(t)
-            name = r.get("uname") or ""
-            if name:
-                u["uname"] = name
-            d = ts2date(r.get("ts"))
-            if d:
-                u["days"].add(d)
-            ts = r.get("ts")
-            if ts:
-                if u["first"] is None or ts < u["first"]:
-                    u["first"] = ts
-                if u["last"] is None or ts > u["last"]:
-                    u["last"] = ts
-    audience = []
-    for uid, u in user_map.items():
-        days = len(u["days"])
-        span = 1
-        if u["first"] and u["last"] and u["last"] > u["first"]:
-            span = max(1, int((u["last"] - u["first"]) / 86400) + 1)
-        masked = mask_uid(uid)
-        audience.append({
-            "用户ID(脱敏)": masked,
-            # 昵称可能包含自身 uid（如抖音默认"手机用户{uid}"），输出层一并脱敏
-            "最新昵称": u["uname"].replace(uid, masked) if uid else u["uname"],
-            "累计发言": u["发言"],
-            "累计事件": u["事件"],
-            "活跃天数": days,
-            "首次出现": ts2str(u["first"]),
-            "最后出现": ts2str(u["last"]),
-            "日均发言": round(u["发言"] / span, 1),
-            "高频词Top5": top_words(u["texts"]),
-        })
-    df_audience = pd.DataFrame(audience).sort_values("累计发言", ascending=False)
-
-    # ---------- 3. 画像时间线 ----------
-    tl = []
-    for fp in portrait_files:
-        for r in load_jsonl(fp):
-            p = r.get("portrait", r)
-            tl.append({
-                "时间": ts2str(r.get("ts")),
-                "房间ID": r.get("room_id", ""),
-                "兴趣话题": "/".join(p.get("interest_topics", [])),
-                "消费意向": (p.get("consumption_intent") or {}).get("level", ""),
-                "情感-积极": (p.get("sentiment") or {}).get("positive", 0),
-                "情感-中性": (p.get("sentiment") or {}).get("neutral", 0),
-                "情感-消极": (p.get("sentiment") or {}).get("negative", 0),
-                "建议条数": len(p.get("suggestions", [])),
-                "高活跃层人数": len((p.get("activity_layers") or {}).get("high", [])),
-            })
-    df_tl = pd.DataFrame(tl).sort_values("时间")
-
-    # ---------- 4. 情感趋势 ----------
-    trend = collections.defaultdict(lambda: {"n": 0, "pos": 0.0, "neu": 0.0, "neg": 0.0})
-    for r in df_tl.to_dict("records"):
-        key = (str(r["时间"])[:10], r["房间ID"] or "未知")
-        trend[key]["n"] += 1
-        trend[key]["pos"] += r["情感-积极"]
-        trend[key]["neu"] += r["情感-中性"]
-        trend[key]["neg"] += r["情感-消极"]
-    df_trend = pd.DataFrame([
-        {"日期": k[0], "房间ID": k[1], "画像数": v["n"],
-         "积极均值": round(v["pos"] / v["n"], 3),
-         "中性均值": round(v["neu"] / v["n"], 3),
-         "消极均值": round(v["neg"] / v["n"], 3)}
-        for k, v in sorted(trend.items())
-    ])
-
-    # ---------- 5. 冷场台词 ----------
-    cold = []
-    for fp in coldline_files:
-        for r in load_jsonl(fp):
-            lines = r.get("lines", [])
-            cold.append({
-                "时间": ts2str(r.get("ts")),
-                "事件": r.get("event", ""),
-                "房间ID": r.get("room_id", ""),
-                "台词条数": len(lines),
-                "台词内容": "\n".join(lines),
-            })
-    df_cold = pd.DataFrame(cold).sort_values("时间")
-
-    # ---------- 6. LLM 调用 ----------
-    calls = []
-    for fp in metrics_files:
-        for r in load_jsonl(fp):
-            calls.append({
-                "时间": ts2str(r.get("ts")),
-                "provider": r.get("provider", ""),
-                "model": r.get("model", ""),
-                "延迟ms": r.get("latency_ms", 0),
-                "成功": r.get("success", False),
-                "prompt_tokens": r.get("prompt_tokens", 0),
-                "completion_tokens": r.get("completion_tokens", 0),
-                "probe探测": r.get("probe", False),
-                "错误": r.get("error_type", ""),
-            })
-    df_calls = pd.DataFrame(calls).sort_values("时间")
-
-    sheets = {"场次总览": df_overview, "长期观众画像": df_audience, "画像时间线": df_tl,
-              "情感趋势": df_trend, "冷场台词": df_cold, "LLM调用": df_calls}
+    daily = {row[0]: collections.Counter() for row in sessions}
+    timeline = pd.DataFrame(_timeline(daily), columns=[
+        "时间", "房间ID", "兴趣话题", "消费意向", "情感-积极", "情感-中性", "情感-消极", "建议条数", "高活跃层人数"
+    ]).sort_values("时间")
+    cold = pd.DataFrame(_coldlines(daily), columns=[
+        "时间", "事件", "房间ID", "台词条数", "台词内容"
+    ]).sort_values("时间")
+    calls = pd.DataFrame(_calls(daily), columns=[
+        "时间", "provider", "model", "延迟ms", "成功", "prompt_tokens", "completion_tokens", "probe探测", "错误"
+    ]).sort_values("时间")
+    sheets = {
+        "场次总览": pd.DataFrame(_overview(sessions, daily), columns=[
+            "日期", "平台", "文件", "弹幕事件", "发言(danmaku)", "画像数", "冷场台词批次数",
+            "LLM调用数", "prompt_tokens", "completion_tokens", "总tokens", "费用估算(元)"
+        ]),
+        "长期观众画像": audience,
+        "画像时间线": timeline,
+        "情感趋势": pd.DataFrame(_trend(timeline), columns=[
+            "日期", "房间ID", "画像数", "积极均值", "中性均值", "消极均值"
+        ]),
+        "冷场台词": cold,
+        "LLM调用": calls,
+    }
     # 长数字ID以文本写入，避免Excel科学计数法
     for _df in sheets.values():
         for _col in _df.columns:

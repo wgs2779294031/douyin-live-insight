@@ -11,7 +11,6 @@ from datetime import datetime
 from functools import wraps
 import hashlib
 import json
-import math
 import os
 from pathlib import Path
 import re
@@ -185,8 +184,7 @@ def projection_paths(data, folder):
 
 
 def _finite(value, *, positive=False):
-    return (type(value) in (int, float) and math.isfinite(value)
-            and (value > 0 if positive else value >= 0))
+    return record_io.finite(value) and (value > 0 if positive else value >= 0)
 
 
 def _make_rows(folder, name, closed, raw_rows):
@@ -231,9 +229,12 @@ def _load_result(data, folder, name):
                 or row["tag"] != tag or row["seg"] != segment or row["off"] < last_offset):
             raise ResultError("result_invalid")
         absolute = float(closed["start_ts"]) + row["off"]
-        if (row["ts"] != round(absolute, 3)
-                or row["time"] != datetime.fromtimestamp(absolute).strftime("%Y-%m-%d %H:%M:%S")):
-            raise ResultError("result_invalid")
+        _require(row["ts"] == round(absolute, 3), "result_invalid")
+        try:
+            expected = datetime.fromtimestamp(absolute).strftime("%Y-%m-%d %H:%M:%S")
+        except OverflowError as error:
+            raise ResultError("result_invalid") from error
+        _require(row["time"] == expected, "result_invalid")
         last_offset = row["off"]
     _supersedes(result)
     return result, hashlib.sha256(raw).hexdigest()

@@ -3,11 +3,15 @@ from __future__ import annotations
 
 import hashlib
 import json
-import math
 import os
 from pathlib import Path
 import re
 import time
+
+if __package__:
+    from .record_io import finite, has_schema
+else:
+    from record_io import finite, has_schema
 
 _ROOT = Path(__file__).resolve().parents[1]
 CONTEXT_PATHS = ("root", "data", "config", "roster", "dist", "python", "profile")
@@ -43,8 +47,7 @@ def load_customer_context(path=None):
     if not source.is_absolute():
         raise ValueError("customer context path must be absolute")
     raw = _read_json(source, 65536)
-    if (not isinstance(raw, dict) or set(raw) != CONTEXT_FIELDS
-            or type(raw.get("schema")) is not int or raw["schema"] != 1):
+    if not has_schema(raw) or set(raw) != CONTEXT_FIELDS:
         raise ValueError("invalid customer context fields")
     for name in CONTEXT_PATHS:
         value = raw[name]
@@ -115,12 +118,10 @@ def customer_stop_requested(context, identity=None, *, allow_parent=False, stric
             from scripts.backfill_tasks import process_identity
             identity = process_identity(os.getpid())
         value = _read_json(path, 4096)
-        valid = (identity.get("state") == "alive" and type(value.get("schema")) is int
-            and value["schema"] == 1 and value.get("action") == "stop"
+        valid = (identity.get("state") == "alive" and has_schema(value) and value.get("action") == "stop"
             and value.get("instance_id") == context["instance_id"]
             and type(value.get("pid")) is int and value["pid"] > 0
-            and type(value.get("created")) in (int, float)
-            and math.isfinite(value["created"]))
+            and finite(value.get("created")))
         if not valid:
             if strict and (not isinstance(value.get("instance_id"), str)
                            or value.get("instance_id") == context["instance_id"]):
@@ -171,10 +172,10 @@ def browser_owner_valid(context, identity_reader=None, listener_reader=None):
             from scripts.local_process import listener_pid
             listener_reader = listener_pid
         value = _read_json(Path(context["data"]) / ".local_app" / "browser-owner.json", 16384)
-        if (type(value.get("schema")) is not int or value["schema"] != 1
+        if (not has_schema(value)
                 or value.get("instance_id") != context["instance_id"]
                 or type(value.get("pid")) is not int or value["pid"] <= 0
-                or type(value.get("created")) not in (int, float) or not math.isfinite(value["created"])
+                or not finite(value.get("created"))
                 or type(value.get("port")) is not int or value["port"] != context["cdp_port"]
                 or not isinstance(value.get("profile"), str)
                 or not Path(value["profile"]).is_absolute()

@@ -11,7 +11,6 @@ from datetime import date as Date
 import ctypes
 import hashlib
 import json
-import math
 import os
 from pathlib import Path
 import re
@@ -25,6 +24,7 @@ import uuid
 from file_lock import atomic_bytes, file_lock
 from llm_client import application_control, canonical_llm_source
 from scripts.process_info import windows_identity
+from scripts.record_io import finite, identity_valid
 
 SCHEMA = 1
 LAUNCH_ENV = "DOUYIN_BACKFILL_LAUNCH_TOKEN"
@@ -114,10 +114,7 @@ def _same_identity(left, right):
 
 
 def _valid_identity(value):
-    return (value is None or isinstance(value, dict) and value.get("state") == "alive"
-            and type(value.get("pid")) is int and value["pid"] > 0
-            and type(value.get("created")) in (int, float) and math.isfinite(value["created"])
-            and value["created"] > 0)
+    return value is None or identity_valid(value)
 
 
 def _valid_epoch(value):
@@ -153,8 +150,7 @@ class TaskStore:
         try:
             value = self._identity_reader(pid)
             if (isinstance(value, dict) and value.get("state") in ("alive", "dead", "unknown")
-                    and (value.get("state") != "alive" or type(value.get("created")) in (int, float)
-                         and math.isfinite(value["created"]))):
+                    and (value["state"] != "alive" or finite(value.get("created")))):
                 return dict(value, pid=pid)
         except Exception:
             pass
@@ -255,7 +251,7 @@ class TaskStore:
                         or not _valid_identity(run.get("owner"))
                         or any(type(lease.get(flag)) is not bool for flag in ("ack", "revoked", "released"))
                         or not isinstance(lease.get("token"), str) or not 32 <= len(lease["token"]) <= 128
-                        or type(lease.get("deadline")) not in (int, float) or not math.isfinite(lease["deadline"])
+                        or not finite(lease.get("deadline"))
                         or any(not _valid_identity(lease.get(key)) for key in ("launcher", "candidate", "expected"))
                         or not isinstance(run.get("tag"), str)
                         or self._resource(run["tag"], run.get("data_date"))[2] != path.stem

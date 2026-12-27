@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import hashlib
-import math
 import os
 from pathlib import Path
 import stat
@@ -12,6 +11,7 @@ from scripts import audio_segments as audio, record_io
 from scripts.backfill_tasks import process_identity, process_parent_pid
 from scripts.local_context import role_receipt_path
 from scripts.local_process import same_identity
+from scripts.record_io import identity_valid
 
 ROLE = "asr:global"
 MAX_RECORD = 65536
@@ -107,13 +107,6 @@ def write_record(path, value):
     # audio.atomic_json includes one trailing newline.
     _require(len(record_io.json_bytes(value)) + 1 <= MAX_RECORD, "record_too_large")
     audio.atomic_json(path, value)
-
-
-def identity_valid(value):
-    return (isinstance(value, dict) and value.get("state") == "alive"
-            and type(value.get("pid")) is int and value["pid"] > 0
-            and type(value.get("created")) in (int, float)
-            and math.isfinite(value["created"]) and value["created"] > 0)
 
 
 def envelope(context, nonce, parent, worker, kind, scope=None):

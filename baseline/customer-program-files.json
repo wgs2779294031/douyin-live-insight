@@ -98,8 +98,8 @@
     },
     {
       "path": "client.py",
-      "bytes": 22897,
-      "sha256": "b2b0f0b91954ad12e0b6c20a32243f05030a258895a10ffabb8350a2173b3aee"
+      "bytes": 23227,
+      "sha256": "db720f06e8f3f05a23d216ba0876e7380844a01bfbc4ff65f27efd6fc121f023"
     },
     {
       "path": "config.example.json",
@@ -433,8 +433,8 @@
     },
     {
       "path": "room_runtime.py",
-      "bytes": 35722,
-      "sha256": "b43b21ebffc7a9c9d4092b4aa84f93fea9dd2ab052b4d808e3b2bfbca09a9b8e"
+      "bytes": 35367,
+      "sha256": "32ec411015e5498b425810134f692a1951df986cfeb440ba1359ee2d7c4086fd"
     },
     {
       "path": "runtime-bootstrap/sitecustomize.py",
@@ -458,13 +458,13 @@
     },
     {
       "path": "scripts/asr_protocol.py",
-      "bytes": 10554,
-      "sha256": "f940c74a8334285df2f71a8bff67b157bc38689088777587fdbd18db441f0a9a"
+      "bytes": 10288,
+      "sha256": "a09b52d61f7a5b3f2d977ec1d6edf470da41878434ceaec9f7a8fa32c4d7f8f3"
     },
     {
       "path": "scripts/asr_sweep.py",
-      "bytes": 55398,
-      "sha256": "561658d562572bc2372c06ed502820d4a90a7db5473502c2ee14b33d4ffe8e0f"
+      "bytes": 55355,
+      "sha256": "fa07d8faa3479ef0729601260868ce76677f744774d7b065f90451dbb9bb65c2"
     },
     {
       "path": "scripts/asr_worker.py",
@@ -488,8 +488,8 @@
     },
     {
       "path": "scripts/audio_segments.py",
-      "bytes": 10546,
-      "sha256": "f877b6619415a1d19f00cf51c388773baf2254f5a806ebee7c0f9c6c0b5da5ab"
+      "bytes": 10470,
+      "sha256": "58aa63fb97be678e8b3e4f52732ea72fd53743f559a10cea03e2cdb362ee5b43"
     },
     {
       "path": "scripts/audio_storage.py",
@@ -498,8 +498,8 @@
     },
     {
       "path": "scripts/backfill_tasks.py",
-      "bytes": 38746,
-      "sha256": "b696b270952ae6333495ea3a85167cf5d849edc32a03eb08693d8728dab596ee"
+      "bytes": 38417,
+      "sha256": "9c5035384d7669edc366bf8edf1c2e9d7a30e1e3c571bd137e6a7d54c612b43f"
     },
     {
       "path": "scripts/board_alert.py",
@@ -568,8 +568,8 @@
     },
     {
       "path": "scripts/local_asr.py",
-      "bytes": 46250,
-      "sha256": "fdb639eda0c8f3ec17950cee44e64093ddb4f1fdf77ff55a7b0a25f15d744b18"
+      "bytes": 46183,
+      "sha256": "49e4c5c384526de3041c88c18eb856a2deadfb826395b952aa1ae62416a572ab"
     },
     {
       "path": "scripts/local_autostart.py",
@@ -578,8 +578,8 @@
     },
     {
       "path": "scripts/local_context.py",
-      "bytes": 8518,
-      "sha256": "e02350c3c0aec01c047c8c449378e2b0fc98774c026e704bea93d96f0381fc69"
+      "bytes": 8334,
+      "sha256": "cc4416c055c8361245c83bf43e6f88d7bf279480b63afb56ae6632a2d5c66b10"
     },
     {
       "path": "scripts/local_data/__init__.py",
@@ -638,8 +638,8 @@
     },
     {
       "path": "scripts/local_process.py",
-      "bytes": 7879,
-      "sha256": "5cfd3d2cc28928acdb0995cf0a0e40e7e7c89f2bdb53f9a54dbe9e1fd0aa5d1c"
+      "bytes": 7420,
+      "sha256": "f0aa9cf4ca67feb27ccb2d07e9f4823edf099c756f87f3ffd696e75e686927c3"
     },
     {
       "path": "scripts/login_browser.py",
@@ -648,8 +648,8 @@
     },
     {
       "path": "scripts/material_common.py",
-      "bytes": 11135,
-      "sha256": "958ebb9f66f553112e4e8b6541ef49924288dfd977b42b2110c7d2557bdfc42e"
+      "bytes": 10986,
+      "sha256": "c25434ab49529a3edc03337a6d19164b61114c514cd8371589b16d79e4b110e2"
     },
     {
       "path": "scripts/material_facts.py",
@@ -688,8 +688,8 @@
     },
     {
       "path": "scripts/record_io.py",
-      "bytes": 3507,
-      "sha256": "7c8bdff62b8579f764894674f9f9a67b2473ee7aa3f544c2984a710d7fc12dae"
+      "bytes": 3988,
+      "sha256": "c8898ddf4b12278e6e4d2a7a7f6b23c2c2f76653cd4ea5c01663c55e980205e8"
     },
     {
       "path": "scripts/run_watchdog.py",
@@ -728,8 +728,8 @@
     },
     {
       "path": "scripts/transcript_results.py",
-      "bytes": 26444,
-      "sha256": "d8061fbe5420c7b35b4fac2b8f48a707dd2d151f600f09476b8ca36c837ce196"
+      "bytes": 26523,
+      "sha256": "22b430b6af4789dd3b82e2dbfd825b666d38ce0fc2ad0d2e08791d28adeb81f2"
     },
     {
       "path": "scripts/watch_anchor_live.py",
@@ -773,8 +773,8 @@
     },
     {
       "path": "sources/bilibili_web.py",
-      "bytes": 23289,
-      "sha256": "b4c261502b9e8d98dcc9ceb5e8b6f586b10d5d4d3de68b65ac5d96ec77f6e7d7"
+      "bytes": 23364,
+      "sha256": "346fdca41b5f4162e2694b9e38de02a498701d8628e34b8c4abfd5d82776f7e2"
     },
     {
       "path": "sources/douyin_reverse.py",

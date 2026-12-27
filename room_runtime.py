@@ -661,36 +661,36 @@ class RoomRuntime:
             self._stop_llm_locked("collection_stopped")
             llm_thread = self._llm_thread
 
-        # 1) 先停采集，避免边收边停
+        # 客户端的限时停止和后续等待共用进度。上游退出后才给下游投结束标记。
         self._close_resource(self._adapter, "采集适配器")
-        if self._adapter_thread is not None:
-            self._adapter_thread.join(timeout=join_timeout)
-
-        # 2) 规则层
-        self._drain(self.record_queue, self._analyzer_thread, "analyzer", join_timeout)
-
-        # 3) 下游（LLM / 飞书）；每条落盘均已 flush，join 超时也由 daemon 兜底
-        if llm_thread is not None:
-            llm_thread.join(timeout=max(0.0, join_timeout))
+        self._draining = [(self._adapter_thread, None), (self._analyzer_thread, self.record_queue),
+                          (llm_thread, None), (self._feishu_thread, self._feishu_queue)]
+        self._drain(join_timeout, owned=bool(os.environ.get("DY_CUSTOMER_CONTEXT")))
         self.reconcile_llm()
-        self._drain(self._feishu_queue, self._feishu_thread, "feishu", join_timeout)
+        if not self._draining:
+            self._finish_storage()
 
-        if os.environ.get("DY_CUSTOMER_CONTEXT"):
-            pending = [thread for thread in (self._adapter_thread, self._analyzer_thread,
-                llm_thread, self._feishu_thread) if thread is not None and thread.is_alive()]
-            if pending:
-                self._customer_cleanup_threads = pending
-                return  # The application stays stopping and keeps writer resources.
-        self._finish_storage()
+    def _drain(self, timeout, *, owned):
+        while self._draining:
+            thread, inbox = self._draining[0]
+            if thread is not None and thread.is_alive():
+                if inbox is not None:
+                    # 队列满则保留投递任务，下一轮重试。成功后只需等待消费者退出。
+                    with suppress(queue.Full):
+                        inbox.put_nowait(None)
+                        self._draining[0] = (thread, None)
+                thread.join(timeout=timeout)
+                if owned and thread.is_alive():
+                    return
+            self._draining.pop(0)
 
     def wait_customer_cleanup(self):
         """Wait in the owned process; the controlling CLI remains bounded."""
-        for thread in getattr(self, "_customer_cleanup_threads", []):
-            while thread.is_alive():
-                thread.join(timeout=.2)
-        if hasattr(self, "_customer_cleanup_threads"):
+        if getattr(self, "_draining", None):
+            while self._draining:
+                self._drain(.2, owned=True)
+            self.reconcile_llm()
             self._finish_storage()
-            self._customer_cleanup_threads = []
 
     def _close_resource(self, resource, label):
         if resource is not None:
@@ -716,15 +716,6 @@ class RoomRuntime:
                         self.tag, msg_count, mon_stats, mon_events)
         else:
             logger.info("[房间 %s] 已停止，本次共落盘消息 %s 条", self.tag, msg_count)
-
-    @staticmethod
-    def _drain(q: Optional["queue.Queue"], th: Optional[threading.Thread],
-               name: str, timeout: float) -> None:
-        if q is None or th is None:
-            return
-        # 队列满说明下游已积压，直接等它把现有条目处理完并超时退出
-        offer_record(q, None)  # 哨兵
-        th.join(timeout=timeout)
 
     def is_alive(self) -> bool:
         """该房间的采集线程是否还在跑（供监控/看板判断）。"""

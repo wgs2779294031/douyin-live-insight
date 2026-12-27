@@ -15,7 +15,7 @@ import time
 from backfill_tasks import process_identity
 from local_process import same_identity
 from scripts import asr_capacity
-from scripts.record_io import has_schema
+from scripts.record_io import finite as _number, has_schema
 from scripts import audio_segments as audio
 from scripts import asr_protocol as lifecycle_protocol
 from scripts.asr_protocol import identity_valid
@@ -52,10 +52,6 @@ def _worker_claim(key, value):
 
 def _enum(value, allowed, fallback):
     return value if isinstance(value, str) and value in allowed else fallback
-
-
-def _number(value):
-    return type(value) in (int, float) and math.isfinite(value)
 
 
 def _stamp(value, wall, *, future=2):

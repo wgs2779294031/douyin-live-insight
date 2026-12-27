@@ -1,7 +1,6 @@
 """Local material bounds and guarded files; no jobs, network or audio processing."""
 from contextlib import contextmanager, ExitStack
 import hashlib
-import math
 import os
 from pathlib import Path, PurePosixPath
 import re
@@ -9,7 +8,7 @@ import stat
 import uuid
 
 from scripts import audio_cleanup, audio_segments as audio, record_io
-from scripts.record_io import RecordError, has_schema, json_bytes
+from scripts.record_io import RecordError, finite, has_schema, json_bytes
 
 CHUNK_BYTES = 65536
 MAX_LINE_BYTES = 131072
@@ -32,13 +31,6 @@ class MaterialError(RecordError):
 
 
 _require = MaterialError.require
-
-
-def finite(value):
-    try:
-        return type(value) in (int, float) and math.isfinite(value)
-    except OverflowError:
-        return False
 
 
 def timestamp(value):

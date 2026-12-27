@@ -434,6 +434,8 @@ class BilibiliWebAdapter(SourceAdapter):
 
     def fetch_danmu_info(self):
         self.resolve_room_id()
+        if self._stop.is_set():
+            return
         url = "https://api.live.bilibili.com/xlive/web-room/v1/index/getDanmuInfo"
         resp = requests.get(
             url,
@@ -502,6 +504,9 @@ class BilibiliWebAdapter(SourceAdapter):
         logger.warning("连接关闭 code=%s（累计断线 %s 次）", code, self.disconnect_count)
 
     def _on_open(self, ws):
+        if self._stop.is_set():
+            ws.close()
+            return
         # 连接成功：退避重置为 1，避免历史抖动推高的退避影响后续断线重连
         self._backoff = 1
         self.last_reconnect_success = time.strftime("%Y-%m-%d %H:%M:%S")
@@ -510,9 +515,7 @@ class BilibiliWebAdapter(SourceAdapter):
                 opcode=websocket.ABNF.OPCODE_BINARY)
 
     def _heartbeat_loop(self, ws):
-        while not self._stop.is_set():
-            if self._stop.wait(self.heartbeat_interval):
-                break
+        while not self._stop.wait(self.heartbeat_interval):
             try:
                 ws.send(pack_heartbeat(), opcode=websocket.ABNF.OPCODE_BINARY)
                 logger.debug("已发送心跳")
@@ -525,38 +528,41 @@ class BilibiliWebAdapter(SourceAdapter):
         # 日志配置由 main.py 统一负责；落盘目录由 JsonlStorage 负责
         logger.info("启动 B站弹幕采集（游客模式）room_id=%s", self.room_id)
 
-        self.buvid = self.fetch_buvid3()
+        if not self._stop.is_set():
+            self.buvid = self.fetch_buvid3()
         try:
             while not self._stop.is_set():
                 try:
                     # 每次重连前重新换取 token（token 会过期，不复用旧值）
                     self.fetch_danmu_info()
+                    if self._stop.is_set():
+                        break
                     host, port = self.hosts[0]
                     url = f"wss://{host}:{port}/sub"
                     logger.info("连接 %s", url)
-                    self._ws = websocket.WebSocketApp(
+                    ws = websocket.WebSocketApp(
                         url,
                         on_open=self._on_open,
                         on_message=self._on_message,
                         on_error=self._on_error,
                         on_close=self._on_close,
                     )
-                    t = threading.Thread(target=self._heartbeat_loop,
-                                         args=(self._ws,), daemon=True)
-                    t.start()
-                    self._ws.run_forever()
-                    # run_forever 返回 = 连接断开
+                    self._ws = ws
+                    if self._stop.is_set():
+                        break
+                    threading.Thread(target=self._heartbeat_loop, args=(ws,), daemon=True).start()
+                    if self._stop.is_set():
+                        break
+                    ws.run_forever()
+                except Exception as e:
+                    logger.error("连接异常: %s，%ss 后重试", type(e).__name__, self._backoff)
+                else:
                     if self._stop.is_set():
                         break
                     logger.info("%ss 后尝试重连（退避）...", self._backoff)
-                    if self._stop.wait(self._backoff):
-                        break
-                    self._backoff = min(self._backoff * 2, MAX_BACKOFF)
-                except Exception as e:
-                    logger.error("连接异常: %s，%ss 后重试", type(e).__name__, self._backoff)
-                    if self._stop.wait(self._backoff):
-                        break
-                    self._backoff = min(self._backoff * 2, MAX_BACKOFF)
+                if self._stop.wait(self._backoff):
+                    break
+                self._backoff = min(self._backoff * 2, MAX_BACKOFF)
         except KeyboardInterrupt:
             logger.info("收到 Ctrl+C，正在退出...")
         finally:

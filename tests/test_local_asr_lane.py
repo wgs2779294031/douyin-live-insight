@@ -694,3 +694,41 @@ subprocess.Popen([sys.executable,'-c','import time; time.sleep(2.5)'],creationfl
     finally:
         if not owned.closed:
             assert owned.close(force=True), "only this exact test Job may be force-cleaned"
+
+
+def test_oversized_worker_creation_time_cannot_admit_or_release(lane):
+    value = lane.lane
+    value.tick()
+    worker = ack(lane)
+    path = value.paths["ready"]
+    invalid = dict(worker, created=10 ** 400)
+    protocol.write_record(path, dict(protocol.read_record(path), created=invalid["created"]))
+    lane.clock[0] += 21
+    value.tick()
+    assert not protocol.identity_valid(invalid) and not process.same_identity(invalid, invalid)
+    assert value.state == "identity_unknown" and not value.paths["admission"].exists()
+    assert value.snapshot()["resource_held"] and not value.drained()
+    ack(lane)
+    value.tick()
+    assert value.admitted and len(lane.spawned) == 1 and value.owned.job.forced == 0
+
+
+@pytest.mark.parametrize("field", ["worker", "updated_at"])
+def test_oversized_status_claim_does_not_advance_receipt(lane, field):
+    value = lane.lane
+    admitted(lane)
+    status(lane)
+    value.tick()
+    record = status(lane, sequence=2)
+    if field == "worker":
+        record["worker"]["created"] = 10 ** 400
+    else:
+        record["updated_at"] = 10 ** 400
+    protocol.write_record(value.paths["status"], record)
+    value.tick()
+    snapshot = value.snapshot()
+    assert value.state == "snapshot_unconfirmed" and not snapshot["verified"]
+    assert snapshot["sequence"] == 1 and snapshot["resource_held"]
+    status(lane, sequence=2)
+    value.tick()
+    assert value.snapshot()["verified"] and value.snapshot()["sequence"] == 2

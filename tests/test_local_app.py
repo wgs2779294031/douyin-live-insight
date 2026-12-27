@@ -4,6 +4,7 @@ import http.client
 import json
 import os
 from pathlib import Path
+import queue
 import socket
 import subprocess
 import sys
@@ -620,6 +621,69 @@ def test_customer_cleanup_keeps_files_open_until_inflight_ai_finishes(sandbox, m
         release.set()
 
 
+@pytest.mark.parametrize("sink", ["analyzer", "feishu"])
+@pytest.mark.parametrize("late", [False, True], ids=["full", "producer_busy"])
+def test_customer_cleanup_drains_in_order_even_under_backpressure(sandbox, monkeypatch, tmp_path, sink, late):
+    runtime, _, _ = sandbox.runtime()
+    monkeypatch.setenv("DY_CUSTOMER_CONTEXT", str(tmp_path / "synthetic.json"))
+    busy, release = threading.Event(), threading.Event()
+    inbox = queue.Queue(maxsize=2 if late else 1)
+    seen, closed = [], []
+    runtime.storage = SimpleNamespace(close=lambda: closed.append(list(seen)))
+
+    def produce_tail():
+        busy.set()
+        release.wait(5)
+        inbox.put_nowait("tail")
+
+    def consume():
+        while True:
+            item = inbox.get()
+            if item is None:
+                return
+            seen.append(item)
+            busy.set()
+            release.wait(5)
+
+    consumer = threading.Thread(target=consume, daemon=True)
+    producer = threading.Thread(target=produce_tail, daemon=True) if late else None
+    if sink == "analyzer":
+        runtime._adapter_thread = producer
+        runtime.record_queue, runtime._analyzer_thread = inbox, consumer
+    else:
+        runtime._analyzer_thread = producer
+        runtime._feishu_queue, runtime._feishu_thread = inbox, consumer
+    waiter = threading.Thread(target=runtime.wait_customer_cleanup, daemon=True)
+    consumer.start()
+    try:
+        if late:
+            producer.start()
+        else:
+            inbox.put_nowait("first")
+        assert busy.wait(2)
+        if not late:
+            inbox.put_nowait("tail")
+        runtime.stop(join_timeout=.01)
+        assert not closed and consumer.is_alive()
+        release.set()
+        waiter.start()
+        waiter.join(3)
+        assert not waiter.is_alive() and not consumer.is_alive()
+        runtime.stop()
+        runtime.wait_customer_cleanup()
+        assert seen == (["tail"] if late else ["first", "tail"])
+        assert closed == [seen] and inbox.empty()
+    finally:
+        release.set()
+        if producer:
+            producer.join(1)
+        if consumer.is_alive():
+            inbox.put(None, timeout=1)
+            consumer.join(1)
+        if waiter.ident is not None:
+            waiter.join(1)
+
+
 def test_unknown_parent_stop_identity_is_strict_for_ai_only(tmp_path, monkeypatch):
     import scripts.backfill_tasks as tasks
     from local_context import customer_stop_requested
@@ -633,6 +697,22 @@ def test_unknown_parent_stop_identity_is_strict_for_ai_only(tmp_path, monkeypatc
     assert not customer_stop_requested(context, identity, allow_parent=True)
     with pytest.raises(ValueError):
         customer_stop_requested(context, identity, allow_parent=True, strict=True)
+
+
+def test_oversized_clock_is_not_a_valid_owner_or_stop_request(tmp_path, monkeypatch):
+    from local_context import customer_stop_requested
+    from scripts.backfill_tasks import _valid_identity
+    context = make_context(tmp_path)
+    marker = app.runtime_dir(context) / "owner-stop.json"
+    owner = dict(state="alive", pid=777, created=10 ** 400)
+    app.atomic_json(marker, dict(owner, schema=1, action="stop", instance_id=context["instance_id"]))
+    monkeypatch.setenv("DY_CUSTOMER_STOP", str(marker))
+    identity = dict(owner, created=1.5)
+    assert not customer_stop_requested(context, identity)
+    with pytest.raises(ValueError):
+        customer_stop_requested(context, identity, strict=True)
+    assert not _valid_identity(owner)
+    assert _valid_identity(identity) and _valid_identity(None)
 
 
 def test_direct_start_never_promotes_unknown_job_from_cached_running(tmp_path):

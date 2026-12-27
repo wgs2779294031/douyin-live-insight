@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import math
 import os
 from pathlib import Path
 import re
@@ -150,7 +149,7 @@ def verify_closed(data, folder, name, require_source=True):
             or not isinstance(record.get("details"), dict)):
         raise SegmentError("invalid_closure")
     for key in ("start_ts", "end_ts"):
-        _require(type(record.get(key)) in (int, float) and math.isfinite(record[key]), "invalid_closure")
+        _require(record_io.finite(record.get(key)), "invalid_closure")
     if require_source:
         current = fingerprint(folder / name)
         if any(current[key] != record[key] for key in current):
@@ -226,7 +225,7 @@ def publish_closed(data, folder, path, index, start_ts, end_ts, **details):
         raise SegmentError("invalid_segment_path")
     _require(index <= _last_reserved(data, folder), "unreserved_segment")
     for value in (start_ts, end_ts):
-        _require(type(value) in (int, float) and math.isfinite(value), "invalid_source_time")
+        _require(record_io.finite(value), "invalid_source_time")
     scope = data_scope(data)
     relative = folder.name + "/" + path.name
     record = {"schema": 1, "kind": "closed", "scope": scope,

@@ -389,9 +389,12 @@ class DanmuClient:
 
             try:
                 room_id, ttwid = self._resolve_room()
+                if self._closed.is_set():
+                    break
                 self._room_id = room_id
                 wss_url = self._build_wss_url(room_id)
-                self._serve(wss_url, ttwid)
+                if not self._closed.is_set():
+                    self._serve(wss_url, ttwid)
             except Exception as e:
                 logger.error("连接/保活异常: %s", e)
 
@@ -414,6 +417,10 @@ class DanmuClient:
 
         connection = self._live_connection
         def on_open(ws: websocket.WebSocketApp) -> None:
+            # 握手期间 close() 可能还没拿到已连接的套接字。
+            if self._closed.is_set():
+                ws.close()
+                return
             self._live_signal("set_live_connected", True, connection)
             logger.info("WebSocket 已建立，启动心跳线程")
             self._start_thread(lambda: self._heartbeat_loop(connection), "ws-heartbeat")
@@ -447,7 +454,8 @@ class DanmuClient:
         )
         # ping 由我们自己按抖音 PushFrame 协议发，这里关掉 websocket-client 的协议层 ping
         try:
-            self._ws.run_forever(ping_interval=0)
+            if not self._closed.is_set():
+                self._ws.run_forever(ping_interval=0)
         finally:
             self._live_signal("set_live_connected", False, connection)
             self._stop_heartbeat.set()
@@ -456,9 +464,9 @@ class DanmuClient:
     def close(self) -> None:
         """优雅退出：停止重连循环 → 关闭长连 → 关闭落盘文件。"""
         logger.info("正在停止采集客户端...")
-        self._live_signal("set_live_connected", False, self._live_connection)
         self._closed.set()
         self._stop_heartbeat.set()
+        self._live_signal("set_live_connected", False, self._live_connection)
         if self._ws is not None:
             with suppress(Exception):
                 self._ws.close()

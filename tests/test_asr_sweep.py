@@ -630,3 +630,43 @@ def test_failed_preparation_preserves_the_previous_inference_budget(tmp_path, mo
         assert restarted.snapshot()["next_condition"] == "explicit_retry_or_dependency_change"
     finally:
         restarted.close()
+
+
+def test_oversized_closure_time_blocks_only_the_damaged_segment(tmp_path):
+    folder, bad = closed(tmp_path)
+    _, good = closed(tmp_path)
+    path = folder / audio.CLOSED / (Path(bad).stem + ".json")
+    audio.atomic_json(path, dict(audio.read_json(path), start_ts=10 ** 400))
+    original = path.read_bytes()
+    clock, calls = Clock(), []
+    engine = make(tmp_path, clock, recognize=lambda source: calls.append(source.name) or recognized(source))
+    try:
+        pump(engine, clock, lambda: engine.snapshot()["scan"]["last_complete_at"] is not None)
+        assert calls == [good]
+        assert results.validate_success(tmp_path, folder, good)["cleanup_eligible"]
+        assert engine.snapshot()["counts"]["blocked"] == 1
+        assert not results.attempt_path(tmp_path, folder, bad).exists()
+        assert path.read_bytes() == original and (folder / bad).exists()
+    finally:
+        engine.close()
+
+
+def test_oversized_retry_deadline_blocks_restart_without_resetting_budget(tmp_path):
+    source = closed(tmp_path)
+    clock = Clock()
+    engine = make(tmp_path, clock)
+    try:
+        engine._model.update(attempts=1, lifetime=1, wait_seconds=30, next_at=10 ** 400)
+        engine._save_state()
+        original = engine.path.read_bytes()
+    finally:
+        engine.close()
+    restarted = make(tmp_path, clock, prepare_model=lambda: pytest.fail("invalid budget loaded model"))
+    try:
+        restarted.step()
+        assert restarted.snapshot()["error"] == "retry_state_unavailable"
+        assert not restarted.retry()
+        assert restarted.path.read_bytes() == original
+        assert not results.attempt_path(tmp_path, *source).exists()
+    finally:
+        restarted.close()

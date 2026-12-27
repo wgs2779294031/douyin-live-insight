@@ -308,6 +308,7 @@ class _RouterLikeClient:
         self.emit = emit
 
     def chat(self, system, user, purpose=""):  # 故意不接收 on_metrics
+        assert purpose == "review"
         self.emit({"provider": "fake-router", "model": "fake-r",
                    "success": True, "prompt_tokens": 100,
                    "completion_tokens": 20, "error_type": ""})
@@ -315,7 +316,7 @@ class _RouterLikeClient:
 
 
 def test_llm_router_style_cost_recorded():
-    """覆盖真实 LLMRouter 路径：per-call on_metrics 触发 TypeError → 走构造时 sink 记费。"""
+    """覆盖真实 LLMRouter 路径，按签名只传 review，用量走构造时 sink。"""
     s = dr.LlmSummarizer(client=None)
     s.client = _RouterLikeClient(s._on_metrics)
     out = s.summarize({"x": 1})
@@ -323,6 +324,41 @@ def test_llm_router_style_cost_recorded():
     assert out["cost_yuan"] is None
     assert out["usage"]["coverage"]["legacy_records"] == 1
     assert out["lines"] == ["结论A", "结论B"]
+
+
+def test_llm_client_with_only_per_call_metrics():
+    class Client:
+        def chat(self, system, user, *, on_metrics):
+            on_metrics({"success": True, "prompt_tokens": 11, "completion_tokens": None})
+            return "结论"
+
+    result = dr.LlmSummarizer(Client()).summarize({})
+    assert result["ok"] and result["lines"] == ["结论"]
+    assert result["prompt_tokens"] == 11 and result["cost_yuan"] is None
+
+
+def test_llm_internal_type_error_does_not_resend_or_lose_usage():
+    calls = []
+
+    class Client:
+        def chat(self, system, user, **options):
+            calls.append(options.get("purpose"))
+            options["on_metrics"]({"success": True, "prompt_tokens": 11, "completion_tokens": 2})
+            raise TypeError("private response detail")
+
+    result = dr.LlmSummarizer(Client()).summarize({})
+    assert calls == ["review"]
+    assert not result["ok"] and result["error"] == "模型请求未完成，用量覆盖可能不完整"
+    assert result["usage"]["calls"] == 1 and result["usage"]["total_tokens"] == 13
+
+
+def test_llm_no_fallback_to_unscoped_call():
+    class Client:
+        def chat(self, system, user):
+            pytest.fail("unscoped call")
+
+    result = dr.LlmSummarizer(Client()).summarize({})
+    assert not result["ok"] and result["usage"]["calls"] == 0
 
 
 # ---------------------------------------------------------------- 发现 + 端到端
@@ -536,3 +572,79 @@ def test_speaker_real_uid_still_preferred_over_uname():
     a = dr.analyze_audience(danmaku)
     assert a["speaker_count"] == 2
     assert "平台 user_id" in a["speaker_key_source"]
+
+
+# ---------------------------------------------------------------- 旧版 Excel
+@pytest.fixture
+def export_excel(tmp_path, monkeypatch):
+    import sys
+    pytest.importorskip("pandas")
+    openpyxl = pytest.importorskip("openpyxl")
+    import summarize
+
+    path = tmp_path / "summary.xlsx"
+    monkeypatch.setattr(summarize, "DATA", str(tmp_path))
+    monkeypatch.setattr(sys, "argv", ["summarize.py", "--out", str(path)])
+
+    def export():
+        summarize.main()
+        book = openpyxl.load_workbook(path)
+        try:
+            assert book.sheetnames == ["场次总览", "长期观众画像", "画像时间线", "情感趋势", "冷场台词", "LLM调用"]
+            assert all(sheet.freeze_panes == "A2" for sheet in book)
+            return {sheet.title: list(sheet.values) for sheet in book}
+        finally:
+            book.close()
+    return export
+
+
+def test_excel_empty_tables_keep_headers(export_excel):
+    sheets = export_excel()
+    assert all(len(rows) == 1 for rows in sheets.values())
+    assert [len(rows[0]) for rows in sheets.values()] == [12, 9, 9, 6, 5, 9]
+    assert sheets["场次总览"][0][-2:] == ("总tokens", "费用估算(元)")
+
+
+def test_excel_known_usage_sorted_details_and_masked_audience(tmp_path, export_excel):
+    from datetime import datetime
+    ts = datetime(2026, 11, 14, 12).timestamp()
+    uid, room = "12345678901", "9876543210123456789"
+    _write_jsonl(tmp_path / "danmu_douyin_a_2026-11-14.jsonl", [
+        _danmu(ts, "甲乙 AB", uid=uid), _danmu(ts, "", typ="gift", uid=uid),
+        _danmu(ts, "匿名", uid="")])
+    _write_jsonl(tmp_path / "danmu_douyin_a_2026-11-15.jsonl", [
+        _danmu(ts + 90000, "AB", uid=uid, uname="用户" + uid)])
+    _write_jsonl(tmp_path / "danmu_web_b_2026-11-14.jsonl", [_danmu(ts, "测试")])
+    _write_jsonl(tmp_path / "portrait_a_2026-11-14.jsonl", [
+        {"ts": ts + 1, "room_id": room, "portrait": {"sentiment": {"positive": .8}}},
+        {"ts": ts, "room_id": room, "sentiment": {"positive": .4}, "interest_topics": ["测试"]}])
+    _write_jsonl(tmp_path / "coldline_2026-11-14.jsonl", [{"ts": ts, "lines": ["甲", "乙"]}])
+    _write_jsonl(tmp_path / "llm_metrics_2026-11-14.jsonl", [
+        {"ts": ts, "prompt_tokens": 1000, "completion_tokens": 2000}])
+    sheets = export_excel()
+    first, next_day, other = sheets["场次总览"][1:]
+    assert first[3:] == (3, 2, 2, 1, 1, 1000, 2000, 3000, .033)
+    assert other[1] == "B站" and other[5:] == first[5:]
+    assert next_day[5:] == (0, 0, 0, 0, 0, 0, 0)
+    viewer = sheets["长期观众画像"][1]
+    assert viewer[:5] == (dr.mask_uid(uid), "用户" + dr.mask_uid(uid), 2, 3, 2)
+    assert viewer[-2:] == (1, "AB/甲乙")
+    assert sheets["画像时间线"][1][1:3] == (room, "测试")
+    assert sheets["情感趋势"][1] == ("2026-11-14", room, 2, .6, 0, 0)
+    assert sheets["冷场台词"][1][-2:] == (2, "甲\n乙")
+
+
+def test_excel_keeps_known_tokens_but_leaves_incomplete_cost_blank(tmp_path, export_excel):
+    for day in (14, 15, 16):
+        _write_jsonl(tmp_path / f"danmu_douyin_a_2026-11-{day}.jsonl", [])
+    _write_jsonl(tmp_path / "llm_metrics_2026-11-14.jsonl", [
+        {"ts": 3, "prompt_tokens": None, "completion_tokens": None},
+        {"ts": 2, "prompt_tokens": 2000}, {"ts": 1, "prompt_tokens": None, "completion_tokens": 500}])
+    _write_jsonl(tmp_path / "llm_metrics_2026-11-15.jsonl", [
+        {"ts": 4, "usage_coverage": "partial", "prompt_tokens": 5000, "completion_tokens": 1}])
+    _write_jsonl(tmp_path / "llm_metrics_2026-11-16.jsonl", [
+        {"ts": 5, "prompt_tokens": 0, "completion_tokens": 0}])
+    sheets = export_excel()
+    assert [row[-5:] for row in sheets["场次总览"][1:]] == [
+        (3, 2000, 500, 2500, None), (1, 5000, 1, 5001, None), (1, 0, 0, 0, 0)]
+    assert sheets["LLM调用"][1][5:7] == (None, 500)

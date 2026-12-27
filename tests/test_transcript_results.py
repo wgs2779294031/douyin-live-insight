@@ -500,3 +500,27 @@ def test_replaced_old_result_cannot_roll_back_a_published_force_generation(day, 
         results.rebuild_projection(data, folder)
     assert speech.read_bytes() == published
     assert not results.validate_success(data, folder, name)["cleanup_eligible"]
+
+
+@pytest.mark.parametrize("field", ["audio_seconds", "timestamp"])
+def test_oversized_result_time_never_authorizes_projection_or_cleanup(day, field):
+    name = committed(day)
+    results.rebuild_projection(*day)
+    speech, receipt, _ = results.projection_paths(*day)
+    published = speech.read_bytes(), receipt.read_bytes()
+    path = results.result_path(*day, name)
+    value = audio.read_json(path)
+    value.pop("checksum")
+    if field == "audio_seconds":
+        value["audio_seconds"] = 10 ** 400
+    else:
+        # A finite, exactly representable value outside the native time range.
+        offset = 2 ** 70
+        value["rows"][0].update(off=offset, ts=float(value["source"]["start_ts"]) + offset)
+    results._atomic(path, results._seal(value))
+    status = results.validate_success(*day, name)
+    assert status["reason"] == "result_invalid" and not status["cleanup_eligible"]
+    assert not status["current_result"] and not status["projection_ready"]
+    with pytest.raises(results.ResultError, match="result_invalid"):
+        results.rebuild_projection(*day)
+    assert (speech.read_bytes(), receipt.read_bytes()) == published

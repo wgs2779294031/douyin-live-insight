@@ -6,6 +6,7 @@ read-back verification. Only the byte format and handle checks are common.
 from contextlib import contextmanager
 import hashlib
 import json
+import math
 import os
 
 
@@ -22,6 +23,20 @@ class RecordError(ValueError):
 
 
 _ANY_KIND = object()
+
+
+def finite(value):
+    try:
+        return type(value) in (int, float) and math.isfinite(value)
+    except OverflowError:
+        return False
+
+
+def identity_valid(value):
+    """Validate a recorded process claim. The caller still verifies the live owner."""
+    return (isinstance(value, dict) and value.get("state") == "alive"
+            and type(value.get("pid")) is int and value["pid"] > 0
+            and finite(value.get("created")) and value["created"] > 0)
 
 
 def has_schema(value, kind=_ANY_KIND, *, versions=(1,)):

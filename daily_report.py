@@ -38,6 +38,7 @@ from __future__ import annotations
 import argparse
 import collections
 import glob
+import inspect
 import json
 import logging
 import os
@@ -760,16 +761,16 @@ class LlmSummarizer:
         self._records.clear()
         text = None
         try:
-            # 普通 client（含测试替身）支持每次调用回调
-            text = self.client.chat(self.SYSTEM, user, on_metrics=self._on_metrics,
-                                    purpose="review")
-        except TypeError:
-            # LLMRouter 不接受 on_metrics —— 用量经构造时注入的 _on_metrics 捕获；
-            # purpose="review" 让闸门可以「只关实时、留复盘」（2026-10-25）
-            try:
-                text = self.client.chat(self.SYSTEM, user, purpose="review")
-            except Exception:  # noqa: BLE001
-                base["error"] = "模型请求未完成，用量覆盖可能不完整"
+            # Router 用构造时回调，保留 review 闸门；普通 client 支持每次调用回调。
+            # 先检查签名，客户端内部的 TypeError 可能发生在计费之后，不能重发。
+            chat = self.client.chat
+            params = inspect.signature(chat).parameters
+            options = {"purpose": "review", "on_metrics": self._on_metrics}
+            if not any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+                options = {k: v for k, v in options.items() if k in params}
+            if not options:
+                raise TypeError("客户端不支持复盘用途或用量回调")
+            text = chat(self.SYSTEM, user, **options)
         except Exception:  # noqa: BLE001
             base["error"] = "模型请求未完成，用量覆盖可能不完整"
 
@@ -784,7 +785,7 @@ class LlmSummarizer:
         if records:
             base["provider"] = records[-1].get("provider", "")
             base["model"] = records[-1].get("model", "")
-            base["ok"] = bool(records[-1].get("success"))
+            base["ok"] = not base["error"] and bool(records[-1].get("success"))
         if text:
             base["ok"] = True
             base["lines"] = _parse_conclusion(text, self.max_lines)

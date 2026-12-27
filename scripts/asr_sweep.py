@@ -11,7 +11,6 @@ from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 import copy
 import hashlib
 import json
-import math
 import os
 from pathlib import Path
 import re
@@ -21,7 +20,7 @@ from scripts import audio_segments as audio
 from scripts.audio_segments import DAY_FOLDER as _DAY, SEGMENT_FILE as _SEGMENT
 from scripts.audio_storage import STATUS_COUNTS
 from scripts import transcript_results as results
-from scripts.record_io import checksum_matches, has_schema, sealed as _sealed
+from scripts.record_io import checksum_matches, finite, has_schema, sealed as _sealed
 
 SCAN_INTERVAL = 10.0
 SCAN_ITEMS = 16
@@ -58,7 +57,7 @@ def _reason(value, fallback="evidence_blocked"):
 
 
 def _finite(value, maximum=10 ** 15):
-    return type(value) in (int, float) and math.isfinite(value) and 0 <= value <= maximum
+    return finite(value) and 0 <= value <= maximum
 
 
 def _stat(path, *, links=False):
