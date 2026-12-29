@@ -18,8 +18,8 @@
   "files": [
     {
       "path": "AGENT_INSTALL.md",
-      "bytes": 2058,
-      "sha256": "122c08819446c547d8d64efb0e94ad0d27af1255c80b70fb40aea3354681b554"
+      "bytes": 2867,
+      "sha256": "31e3a21fad65b54e95e700ccd94511bba51c7ee28ba96ddbd61756a2b42599f8"
     },
     {
       "path": "LICENSE",
@@ -448,8 +448,8 @@
     },
     {
       "path": "scripts/anchor_roster.py",
-      "bytes": 9565,
-      "sha256": "7fd806525f64e85880b68dc6f7ce381b9704abe64a4b00a725350912ae717465"
+      "bytes": 12085,
+      "sha256": "36bb803dabb64b88e1627fe7950d6474ee65473b4b9a909da498496a13cd0ac0"
     },
     {
       "path": "scripts/asr_capacity.py",
@@ -478,8 +478,8 @@
     },
     {
       "path": "scripts/assist_board_server.py",
-      "bytes": 59733,
-      "sha256": "e7d679a8dd35d312fe6f96a3226e73537dda1e9578c3145feec51f868c8515a5"
+      "bytes": 60817,
+      "sha256": "823223900c1ff25ecbcbe8b21d9fb33693039f55b8e349545adb453d75db83a3"
     },
     {
       "path": "scripts/audio_cleanup.py",
@@ -557,19 +557,29 @@
       "sha256": "593707fd11d60cc416e09a4187a6755c03f19f02e28848290f189061cc728066"
     },
     {
+      "path": "scripts/douyin_share_profile.py",
+      "bytes": 6848,
+      "sha256": "ee822835bb328f582352547d1cba9585b5acb551019c7fada096269d7c29c98f"
+    },
+    {
       "path": "scripts/local_access.py",
       "bytes": 4890,
       "sha256": "e929882e9d590fc9c3feb1fc4e3169cb1fda81c81507da495d07d26fa3d47a5b"
     },
     {
+      "path": "scripts/local_agent_diagnostics.py",
+      "bytes": 12620,
+      "sha256": "12143f826995b9c134cf0b0d51e7c77226a607011eb490f291af5ffd7b66d8a1"
+    },
+    {
       "path": "scripts/local_agent_roster.py",
-      "bytes": 18799,
-      "sha256": "9dc9d0b7479e5d68cf9704fa8f5513954c2f5ff0c2e6e98449999fd3ba1b077b"
+      "bytes": 21734,
+      "sha256": "982e58ea589236c97b93221ca6abc7a872091b59a5d9a7f088eeea0f05d1d18d"
     },
     {
       "path": "scripts/local_app.py",
-      "bytes": 56413,
-      "sha256": "71503446d80579edc6cf238bcd61c0f30fd644319215887503f037ee3f1fd429"
+      "bytes": 56676,
+      "sha256": "cfc6756463a47b2e253bf607c8115e61f99695c2c10cb7af259d848e7afb6897"
     },
     {
       "path": "scripts/local_asr.py",
@@ -628,13 +638,13 @@
     },
     {
       "path": "scripts/local_mcp.py",
-      "bytes": 16545,
-      "sha256": "835c7549acf3ec750c2bfc11c9858cba9674a560e6074d7febf4c425a12b8117"
+      "bytes": 16678,
+      "sha256": "eaf544bf182c35c2c62105c4ab5b577fbce4961baf81564ebf4636b8c9946ad3"
     },
     {
       "path": "scripts/local_mcp_bridge.py",
-      "bytes": 23133,
-      "sha256": "4f9ad349dfebb5b76c40a2d479e3e69bcebc5a86627e760483395f2b8ebf4903"
+      "bytes": 23475,
+      "sha256": "6a01d2c5ef40d4c8fd01d900ba6cd42905403b693c7e258bd747dfa4af9c56ec"
     },
     {
       "path": "scripts/local_mcp_data.py",
@@ -643,8 +653,8 @@
     },
     {
       "path": "scripts/local_mcp_manage.py",
-      "bytes": 17327,
-      "sha256": "05f8ccf733fbb03ac6008d46d7b22ebd54610665cc37cdffb09f194ba7765fc3"
+      "bytes": 19803,
+      "sha256": "07c2379b9d0a3670be7a28d33c551674d82f85b20bd7d5329cfe9202094ced50"
     },
     {
       "path": "scripts/local_process.py",
@@ -797,19 +807,19 @@
       "sha256": "c8a4c819ed74dfddc06a94551738a9115ced2eaac53a2f7fc8c94981ca98c791"
     },
     {
-      "path": "web/dist/assets/index-53NLhkTh.js",
-      "bytes": 260767,
-      "sha256": "8072a198ead3894b39b6d5cb53e8f425c2de6f26bc982f16b09d4c07a2305f77"
+      "path": "web/dist/assets/index-4vy2lcFg.js",
+      "bytes": 261158,
+      "sha256": "e654664628c5573f47b949faa4088ed2d3c34a603edc14c19b1ff0ea65d7f450"
     },
     {
-      "path": "web/dist/assets/index-BB9-R21H.css",
+      "path": "web/dist/assets/index-U_isl_js.css",
       "bytes": 19527,
-      "sha256": "0e4fdf6a0b79fc4a9334a0675672bb60d8ce30427e065bba7a4b7595c770472a"
+      "sha256": "c20db54d028912208cc52e28820f58fd455ae3b162b83f7321ac5e926eea56d4"
     },
     {
       "path": "web/dist/index.html",
       "bytes": 667,
-      "sha256": "572795e919133d814cdf3c460c4aa832c3b035ed5dae65e8244003d61701de45"
+      "sha256": "bcd1c915014913099a366a113fef6dba760a5d2ad1c3ff301c6696cbf91b4a8a"
     },
     {
       "path": "webmssdk.js",

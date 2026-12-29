@@ -56,6 +56,7 @@ import board_review as review                   # noqa: E402
 import dashboard                               # noqa: E402
 import llm_pricing                              # noqa: E402
 from backfill_tasks import TaskStore, TaskError  # noqa: E402
+from scripts.local_agent_roster import registration_guard  # noqa: E402
 from record_io import observed_by  # noqa: E402
 from report_utils import read_json  # noqa: E402
 from watch_anchor_live import classify_env_failure, is_confirmed_offline  # noqa: E402
@@ -508,8 +509,8 @@ class Handler(dashboard.BoardHTTPHandler):
         self._send(code, "application/json; charset=utf-8",
                    json.dumps(obj, ensure_ascii=False), extra_headers)
 
-    def _error(self, code, message="not found", **details):
-        return self._json(code, {"error": message, **details})
+    def _error(self, http_status, message="not found", **details):
+        return self._json(http_status, {"error": message, **details})
 
     def _redirect(self, location):
         self._send(302, "text/plain; charset=utf-8", b"", {"Location": location})
@@ -898,16 +899,29 @@ class Handler(dashboard.BoardHTTPHandler):
         body = self._read_json()
         if not isinstance(body, dict):
             return self._error(400, "请求体不是 JSON")
-        if "llm" in body and type(body["llm"]) is not bool:
-            return self._error(400, "自动实况分析开关必须是布尔值")
+        if any(key in body and type(body[key]) is not bool for key in ("watch", "record", "llm", "enabled")):
+            return self._error(400, "主播功能开关必须是布尔值")
         roster = self._roster()
         try:
-            entry = roster_mod.upsert(roster, body)
+            entry, created = roster_mod.register(roster, body)
+        except roster_mod.IdentityConflict as e:
+            return self._error(409, str(e), code=e.code)
         except ValueError as e:
             return self._error(400, str(e))
-        self._save_anchor(roster, entry)
-        return self._json(200, {"ok": True, "anchor": entry,
-                                "note": ("已入名册，将按已启用的功能运行。" if getattr(anchors_mgr, "_CUSTOMER_CONTROLLER", None) is not None
+        if not created:
+            # The add form includes default switches. Never mistake them for an edit.
+            return self._json(200, {"ok": True, "code": "anchor_exists", "anchor": entry,
+                                    "note": "该账号已登记，原标签和所有设置保持不变。"})
+        manager = anchors_mgr._CUSTOMER_CONTROLLER
+        with registration_guard(self.store.data_dir, entry["tag"], manager) as reason:
+            if not reason:
+                self._save_anchor(roster, entry)
+        if reason:
+            if reason in ("tag_history_conflict", "llm_permission_present"):
+                return self._error(409, "该标签关联旧资料、运行记录或自动分析授权，请换用全新标签。", code=reason)
+            return self._error(503, "暂时无法核实名册、运行状态或自动分析授权，未添加主播。", code=reason)
+        return self._json(200, {"ok": True, "code": "anchor_added", "anchor": entry,
+                                "note": ("已入名册，将按已启用的功能运行。" if manager is not None
                                          else "已入名册，点「启动」才真正拉起采集")})
 
     @_roster_transaction

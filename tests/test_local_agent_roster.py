@@ -333,3 +333,19 @@ def test_probe_distinguishes_anomaly_from_actual_offline(service, detail, probe,
     row, = page(service)["items"]
     assert row["probe_state"] == probe and row["is_live"] is live
     assert row["record_state"] == "unknown" and row["record_age_sec"] is None
+    assert (row["last_confirmed_probe_at"] is not None) == (live is not None)
+    assert row["last_audio_at"] is None
+
+
+@pytest.mark.parametrize("gap", ["", "damaged\n", "{}\n"])
+def test_last_good_probe_never_crosses_an_invalid_record_or_replaces_a_warning(service, gap):
+    item = add(service, tag="A")
+    change(service, item, "watch")
+    now = time.time()
+    watch = service.data / "watch_A.jsonl"
+    first = json.dumps(dict(ts=now - 2, is_live=False, live_status=0))
+    last = json.dumps(dict(ts=now - 1, error="blocked"))
+    watch.write_text(first + "\n" + gap + last + "\n", encoding="utf8")
+    row, = page(service)["items"]
+    assert row["last_confirmed_probe_at"] == (None if gap else now - 2)
+    assert row["probe_state"] == "auth_hint" and row["is_live"] is None

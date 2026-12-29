@@ -8,6 +8,8 @@ import time
 import uuid
 
 from scripts import local_mcp_bridge as wire
+from scripts import douyin_share_profile as share
+from scripts.local_agent_diagnostics import diagnose
 from scripts.local_mcp_data import ReadService, bounded_result
 
 _MANAGE = "/api/agent/anchors"
@@ -15,7 +17,7 @@ _REFRESH = "/api/materials/refresh"
 _ACTIVE = {"waiting", "running", "degraded"}
 _ERRORS = {
     "invalid_request": "参数无效。请先查看工具说明。",
-    "invalid_profile": "需要一个完整的抖音个人主页长链接或 sec_uid，不支持昵称、短链接、视频或直播间地址。",
+    **share.MESSAGES,
     "invalid_tag": "标签不能用作本地资料标识。可省略，让应用自动生成。",
     "invalid_name": "显示名无效。可省略，或提供不超过 48 字的简称。",
     "tag_conflict": "标签已属于另一位主播。请列出名册核实，不会覆盖。",
@@ -70,10 +72,11 @@ def operations(strict):
 
     return {
         "application_status": (strict, "app_status", "查看整套应用的运行状态。正常停止前获取当前 run_id。不会启动应用或检查登录。"),
+        "application_diagnose": (ListAnchors, "diagnostics", "只读排查应用、每位主播当前状态、北京时间今天的有限开播/录音分片/转写证据、全局转写积压和资料更新时间。按 anchors.next_offset 翻页。today 没有证据不代表漏录，无法证明整场完整、登录失效或某人的转写积压。不会启动或修复应用。"),
         "application_start": (strict, "app_start", "仅应用户明确要求启动整套应用。可能恢复已有监测和录音、转写积压、清理已转写原片并发送已配置的通知。不要因查询或入册而自动启动。"),
         "application_stop": (Stop, "app_stop", "仅应用户明确要求正常停止整套应用。传 application_status 刚返回的 run_id。收尾期间需复查，单个主播暂停请用 anchor_set_mode。"),
         "anchors_list": (ListAnchors, "anchors", "分页查主播、模式、角色、近期直播和录音证据。next_offset 为空时结束。is_live 为空表示未知。状态不证明登录成功或转写完整。"),
-        "anchor_add": (Add, "add", "用一个抖音主页长链接或完整 sec_uid 登记主播。tag 是可选的稳定标识，name 是可选显示名。新主播默认暂停。已有主播原样返回。"),
+        "anchor_add": (Add, "add", "仅按用户明确要求，登记一个抖音个人主页。长链接或完整 sec_uid 本地解析。分享文本含单个 HTTPS v.douyin.com 短链接时，会向抖音请求一次跳转，不携带登录凭据。仅接受唯一的官方个人主页。tag 和 name 可省略。新主播默认暂停，已有主播保留设置。"),
         "anchor_set_mode": (SetMode, "set_mode", "只对已确认的一个主播设置模式。用列表或登记结果中的 tag 和 anchor_id。paused 暂停，watch 只监测，watch_record 监测并录音、本机自动转写。启用会访问平台，需用户明确要求。已录片段可能继续转写。之后查 anchors_list。"),
         "materials_refresh": (strict, "refresh", "更新本机可查询的资料索引，不调用分析模型。未确认时用回执中的 request_id 和 service_id 复查 materials_status，勿重发。"),
     }
@@ -111,7 +114,8 @@ def _receipt(action, status, raw):
                           and all(state in states for state in data["results"].values()))
     fields = {"tag", "name", "anchor_id", "mode", "enabled", "watch", "record", "llm", "roles"}
     if action == "list":
-        fields.update(("is_live", "watch_age_sec", "probe_state", "record_state", "record_age_sec"))
+        fields.update(("identity_conflict", "is_live", "watch_age_sec", "probe_state", "record_state", "record_age_sec",
+                       "last_confirmed_probe_at", "last_audio_at"))
     for item in items:
         wire._require(set(item) == fields and set(item["roles"]) == {"watch", "record"}
                       and _valid_name(item["tag"]) and len(item["tag"]) <= 40
@@ -123,9 +127,12 @@ def _receipt(action, status, raw):
             wire._require(set(role) == {"state", "running", "suppressed"} and role["state"] in states
                           and type(role["running"]) is bool and type(role["suppressed"]) is bool)
         if action == "list":
-            wire._require((item["is_live"] is None or type(item["is_live"]) is bool)
+            wire._require(type(item["identity_conflict"]) is bool
+                          and (item["is_live"] is None or type(item["is_live"]) is bool)
                           and item["probe_state"] in ("unknown", "stale", "auth_hint", "channel_hint", "live", "offline")
                           and item["record_state"] in ("unknown", "recent_audio")
+                          and all(item[k] is None or wire._number(item[k]) is not None
+                                  for k in ("last_confirmed_probe_at", "last_audio_at"))
                           and all(item[k] is None or count(item[k]) for k in ("watch_age_sec", "record_age_sec")))
     return _result(code, data)
 
@@ -144,6 +151,20 @@ class AgentBridge(wire.RuntimeBridge):
             wire._require(self._valid)
             deadline = wire._Deadline(self._clock)
             generation = self._attest(deadline)
+            if action == "add":
+                # Resolve before taking any roster lock. Never forward share
+                # text to the board. Recheck the same instance after network I/O.
+                from scripts.local_agent_roster import _valid_name, anchor_roster
+                if "tag" in params and not anchor_roster.valid_new_tag(params["tag"]):
+                    return _result("invalid_tag")
+                if "name" in params and (not _valid_name(params["name"]) or len(params["name"]) > 48):
+                    return _result("invalid_name")
+                try:
+                    params["profile"] = share.resolve_anchor_uid(params.get("profile"))
+                except share.ShareProfileError as exc:
+                    return _result(exc.code)
+                deadline = wire._Deadline(self._clock)
+                self._verify(deadline, generation)
             if self._cookie_generation != generation or not self._cookie:
                 self._bootstrap(deadline, generation)
             if action == "refresh":
@@ -252,6 +273,20 @@ class ManagementService(ReadService):
 
     def anchors(self, **params):
         return self.bridge.submit("list", **params)
+
+    def diagnostics(self, *, offset=0, limit=20):
+        before = self.app_status()
+        online = before["code"] == "application_online"
+        roster = self.anchors(offset=offset, limit=limit) if online else None
+        materials = self.status()
+        health = self.health() if online else None
+        report = diagnose(before, roster, health, materials, time.time(), data=self.context["data"])
+        # Do not combine observations from different application lifetimes.
+        after = self.app_status()
+        if (before["code"] != after["code"] or
+                (online and before["data"]["run_id"] != after["data"]["run_id"])):
+            return _result("runtime_changed")
+        return _result("diagnosis_ready", report)
 
     def add(self, **params):
         return self.bridge.submit("add", **params)

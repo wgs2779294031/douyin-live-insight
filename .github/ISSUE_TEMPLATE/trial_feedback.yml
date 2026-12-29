@@ -32,7 +32,7 @@ body:
     id: agent_client
     attributes:
       label: 使用的 Agent 客户端和可见工具数（可选）
-      placeholder: "例如某客户端，管理和查询，看到 11 个工具。无需粘贴配置。"
+      placeholder: "例如某客户端，管理和查询，看到 12 个工具，自检显示 mcp_ready。请勿贴配置、路径、分享链接或账号。"
   - type: textarea
     id: experience
     attributes:

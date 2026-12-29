@@ -116,6 +116,91 @@ def test_real_board_registration_and_idempotent_explicit_mode_switch(connected):
     assert not anchor_roster.load(service.context["roster"])["anchors"][0]["enabled"]
 
 
+def test_share_add_only_sends_the_extracted_url_and_keeps_registration_paused(connected, monkeypatch):
+    service, requests = connected.service, []
+    def redirect(url, timeout):
+        requests.append((url, timeout))
+        return 302, ("https://www.iesdouyin.com/share/user/" + UID + "/?from=private_query",)
+    monkeypatch.setattr(manage.share, "_request_redirect", redirect)
+    link = "https://v.douyin.com/ExAmPlE3/"
+    invalid = service.add(profile=link, tag="bad/tag")
+    assert invalid["code"] == "invalid_tag" and not requests
+    result = service.add(profile="合成分享 " + link + " private_message", name="合成")
+    assert result["code"] == "anchor_added" and result["data"]["anchor"]["mode"] == "paused"
+    assert service.add(profile=UID)["code"] == "anchor_exists"
+    assert requests == [(link, 5.0)] and not connected.starts
+    assert all(value not in repr(result) for value in (UID, link, "private_message", "private_query"))
+    roster = Path(service.context["roster"]).read_text(encoding="utf8")
+    assert UID in roster and link not in roster and "private_" not in roster
+
+
+def test_short_link_lookup_never_writes_across_restarts_or_follows_other_targets(connected, monkeypatch):
+    service = connected.service
+    link = "https://v.douyin.com/ExAmPlE3/"
+    monkeypatch.setattr(manage.share, "_request_redirect", lambda *_: (302, ("https://www.douyin.com/video/1",)))
+    assert service.add(profile=link)["code"] == "share_not_profile"
+    def restart(*_):
+        _record(service.context, launch_nonce="d" * 48)
+        return 302, ("https://www.douyin.com/user/" + UID,)
+    monkeypatch.setattr(manage.share, "_request_redirect", restart)
+    assert not service.add(profile=link)["ok"]
+    assert not anchor_roster.load(service.context["roster"])["anchors"] and not connected.starts
+
+
+def test_diagnostics_have_no_control_side_effects_and_do_not_expose_private_context(connected):
+    service = connected.service
+    row = service.add(profile=UID, tag="demo")["data"]["anchor"]
+    path = Path(service.context["roster"])
+    before = path.read_bytes()
+    report = service.diagnostics(limit=1)
+    assert report["ok"] and report["code"] == "diagnosis_ready"
+    page = report["data"]["anchors"]
+    assert page["total"] == 1 and page["items"][0]["state"] == "paused"
+    assert page["items"][0]["today"]["state"] == "unknown"
+    assert not connected.starts and path.read_bytes() == before
+    for secret in (UID, row["anchor_id"], service.context["data"], "write_token", "launch_nonce", "pid"):
+        assert secret not in repr(report)
+
+
+def test_diagnosis_does_not_attribute_today_to_a_duplicate_outside_the_page(connected):
+    service = connected.service
+    service.add(profile=UID, tag="demo")
+    path = Path(service.context["data"]) / "watch_demo.jsonl"
+    path.write_text(json.dumps(dict(ts=time.time(), is_live=True, live_status=1, web_rid="private_id")) + "\n",
+                    encoding="utf8")
+    result = service.diagnostics(limit=1)["data"]
+    assert result["anchors"]["items"][0]["today"]["state"] == "live_without_audio_evidence"
+    assert any("开播" in hint for hint in result["findings"]) and "private_id" not in repr(result)
+    def duplicate(doc):
+        doc["anchors"].append(dict(doc["anchors"][0], tag="demo2"))
+    anchor_roster.update(duplicate, service.context["roster"])
+    page = service.diagnostics(limit=1)["data"]["anchors"]
+    assert page["next_offset"] == 1
+    assert page["items"][0]["state"] == page["items"][0]["today"]["state"] == "identity_conflict"
+    assert page["items"][0]["today"]["last_live_at"] is None
+
+
+def test_offline_diagnosis_and_short_link_do_not_contact_platform(context, monkeypatch):
+    monkeypatch.setattr(manage.share, "_request_redirect", _forbidden)
+    service = manage.ManagementService(context, signal=_forbidden, app=app)
+    assert service.add(profile="https://v.douyin.com/ExAmPlE3/")["code"] == "application_unavailable"
+    result = service.diagnostics()
+    assert result["ok"] and result["data"]["application"] == "stopped"
+    assert result["data"]["anchors"]["items"] is None
+    assert result["data"]["transcription"]["pending_seconds"] is None
+    assert result["data"]["materials"]["state"] == "not_ready"
+
+
+def test_diagnosis_discards_mixed_lifetimes(connected, monkeypatch):
+    service = connected.service
+    def change():
+        _record(service.context, launch_nonce="d" * 48)
+        return {"ok": False}
+    monkeypatch.setattr(service, "health", change)
+    result = service.diagnostics()
+    assert result["code"] == "runtime_changed" and not result["ok"] and result["data"] is None
+
+
 def test_real_board_requires_session_and_write_token(connected):
     service = connected.service
     def post(raw, headers):

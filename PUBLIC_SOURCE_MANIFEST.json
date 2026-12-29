@@ -28,8 +28,8 @@
     {
       "path": ".github/ISSUE_TEMPLATE/trial_feedback.yml",
       "origin": "public_document_or_packaging_or_regenerated_manifest",
-      "bytes": 2096,
-      "sha256": "80faac16b5c1d30689bd26f247840a6ad926a4616c56fc124be1688ffd23dbea"
+      "bytes": 2151,
+      "sha256": "1a65230351b68de8d2da4e69eda6edf67685b75d000d48db529425551d2b5a6f"
     },
     {
       "path": ".github/PULL_REQUEST_TEMPLATE.md",
@@ -40,8 +40,8 @@
     {
       "path": ".github/workflows/source-checks.yml",
       "origin": "public_document_or_packaging_or_regenerated_manifest",
-      "bytes": 2139,
-      "sha256": "abd8912411e113473a6a7d95cbd00aeb24f67fca5e58576e6af7cd9e10a19b6c"
+      "bytes": 6037,
+      "sha256": "9f503b676ca1dd99502aa6d0ffec6130175113f597910dbe7c6d8ced40e79ea7"
     },
     {
       "path": ".gitignore",
@@ -72,8 +72,8 @@
     },
     {
       "path": "AGENT_INSTALL.md",
-      "bytes": 2058,
-      "sha256": "122c08819446c547d8d64efb0e94ad0d27af1255c80b70fb40aea3354681b554",
+      "bytes": 2867,
+      "sha256": "31e3a21fad65b54e95e700ccd94511bba51c7ee28ba96ddbd61756a2b42599f8",
       "origin": "public_document_or_packaging_or_regenerated_manifest"
     },
     {
@@ -129,8 +129,8 @@
     },
     {
       "path": "baseline/customer-program-files.json",
-      "bytes": 28954,
-      "sha256": "a28f9690ad3a881c284f71c3fe1033609d62c185dd1ff9f89c49a1b4a9e2b552",
+      "bytes": 29291,
+      "sha256": "4f1ed7a413ca658886c6c92e96ac7673302a5fd816369c44f1925a7894282640",
       "origin": "public_document_or_packaging_or_regenerated_manifest"
     },
     {
@@ -171,8 +171,8 @@
     },
     {
       "path": "baseline/release-scope.json",
-      "bytes": 16753,
-      "sha256": "f266ff6c3a251c9eb57760bf3d009ebdc12ed8a0e4bb1c0d6243dc16f124f882",
+      "bytes": 17071,
+      "sha256": "81542107f915a4c042063f80ae2a3f6409072b0460e8e9a9e64d40924020e534",
       "origin": "public_document_or_packaging_or_regenerated_manifest"
     },
     {
@@ -535,13 +535,13 @@
     {
       "path": "docs/AGENT_MANAGEMENT.md",
       "origin": "public_agent_management",
-      "bytes": 12819,
-      "sha256": "c6bb4a8770e25d0813ad2fcf27258ed588d271fc9708c0caf25beec5c2282742"
+      "bytes": 18098,
+      "sha256": "2f60103b1a615f8214a4252b1b8266648756bb18544822d5226e4e0cf371f945"
     },
     {
       "path": "docs/BUILDING.md",
-      "bytes": 4511,
-      "sha256": "517a725642ff5f3821a39fc308f501a2640f5c9f520e72f4c8bfcc6e774e617d",
+      "bytes": 6355,
+      "sha256": "c56265e6b2b6ed600b26f94d7adadf421e6c1651e84ed06ab4b8b6a8315d6635",
       "origin": "public_document_or_packaging_or_regenerated_manifest"
     },
     {
@@ -559,8 +559,8 @@
     {
       "path": "docs/OPERATING_BOUNDARIES.md",
       "origin": "public_document_or_packaging_or_regenerated_manifest",
-      "bytes": 9597,
-      "sha256": "d050e7efc5b50bcc8411c2717893c14d858d4253280a1ae30b43fc07f961ac5b"
+      "bytes": 10767,
+      "sha256": "d4988a562840ee6cb31ce9bf488ab12e2703bf91119102cfd52c2cc71a00f237"
     },
     {
       "path": "feishu_sink.py",
@@ -582,8 +582,8 @@
     },
     {
       "path": "launcher/CustomerLauncher.cs",
-      "bytes": 70836,
-      "sha256": "adefc008b1dac15304d80c8f28a713584fbe4e85d6b61820a3d0bfd82b429f39",
+      "bytes": 76585,
+      "sha256": "dd10c2abb7a71aebc4508e2c0db6a83308b029903ffddd980e93477172416af3",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "3cdd9e163bfb0688dace3e237c3ef85a3a51c3280fc0ed015350f415ffa875ad",
@@ -678,8 +678,8 @@
     },
     {
       "path": "packaging/guide.template.html",
-      "bytes": 32235,
-      "sha256": "cbf21674ee73fc4032530fd67e4680c50cb9a722255dd6fad57a64e0c7f84ee5",
+      "bytes": 37252,
+      "sha256": "aa5a0cf59237db1db03ffa54d347e3022733d2207bc361fd762fd05b17940adc",
       "origin": "public_document_or_packaging_or_regenerated_manifest"
     },
     {
@@ -693,6 +693,12 @@
       "bytes": 4907,
       "sha256": "951d025be388e1d3e49ce26aa409dc4da8813807947d58c1239c3b673d06ec4f",
       "origin": "public_document_or_packaging_or_regenerated_manifest"
+    },
+    {
+      "path": "packaging/tests/agent-guide.test.cjs",
+      "origin": "public_agent_management",
+      "bytes": 8738,
+      "sha256": "e453758d6df309199a25407b453853464b68050f2a751d31801fe480a8b07aee"
     },
     {
       "path": "packaging/tests/test_packaging.py",
@@ -756,8 +762,8 @@
     },
     {
       "path": "README.md",
-      "bytes": 8328,
-      "sha256": "1a0a4e3a2588ceda19d34818fe0aac60ab89f91c6685eb26c4c69d30c568ea76",
+      "bytes": 9379,
+      "sha256": "65d04b1998cf2ceb97e8d315715410064e04280867bcbed0bec32a9c71f7a385",
       "origin": "public_document_or_packaging_or_regenerated_manifest"
     },
     {
@@ -813,12 +819,12 @@
     },
     {
       "path": "scripts/anchor_roster.py",
-      "bytes": 9565,
-      "sha256": "7fd806525f64e85880b68dc6f7ce381b9704abe64a4b00a725350912ae717465",
+      "bytes": 12085,
+      "sha256": "36bb803dabb64b88e1627fe7950d6474ee65473b4b9a909da498496a13cd0ac0",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "c015454d3ecab9067f759ae60f1d527a3f9462bcdfa594af1044a3646df018d7",
-      "modification_status": "modified_for_public_refactor"
+      "modification_status": "modified_for_public_agent_management"
     },
     {
       "path": "scripts/asr_capacity.py",
@@ -864,12 +870,12 @@
     },
     {
       "path": "scripts/assist_board_server.py",
-      "bytes": 59733,
-      "sha256": "e7d679a8dd35d312fe6f96a3226e73537dda1e9578c3145feec51f868c8515a5",
+      "bytes": 60817,
+      "sha256": "823223900c1ff25ecbcbe8b21d9fb33693039f55b8e349545adb453d75db83a3",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "08419f615ce34d1e2d058540eae14396379c792e239f572edce061d04fc3a99c",
-      "modification_status": "modified_for_public_refactor"
+      "modification_status": "modified_for_public_agent_management"
     },
     {
       "path": "scripts/audio_cleanup.py",
@@ -1166,6 +1172,12 @@
       "modification_status": "modified_for_public_refactor"
     },
     {
+      "path": "scripts/douyin_share_profile.py",
+      "origin": "public_agent_management",
+      "bytes": 6848,
+      "sha256": "ee822835bb328f582352547d1cba9585b5acb551019c7fada096269d7c29c98f"
+    },
+    {
       "path": "scripts/find_black_window.py",
       "bytes": 3895,
       "sha256": "f7ad2a46928ce62c8ed1d62c9bf3375ef8dad6e377fd968b65f4df94f393f31c",
@@ -1238,15 +1250,21 @@
       "modification_status": "modified_for_public_refactor"
     },
     {
+      "path": "scripts/local_agent_diagnostics.py",
+      "origin": "public_agent_management",
+      "bytes": 12620,
+      "sha256": "12143f826995b9c134cf0b0d51e7c77226a607011eb490f291af5ffd7b66d8a1"
+    },
+    {
       "path": "scripts/local_agent_roster.py",
       "origin": "public_agent_management",
-      "bytes": 18799,
-      "sha256": "9dc9d0b7479e5d68cf9704fa8f5513954c2f5ff0c2e6e98449999fd3ba1b077b"
+      "bytes": 21734,
+      "sha256": "982e58ea589236c97b93221ca6abc7a872091b59a5d9a7f088eeea0f05d1d18d"
     },
     {
       "path": "scripts/local_app.py",
-      "bytes": 56413,
-      "sha256": "71503446d80579edc6cf238bcd61c0f30fd644319215887503f037ee3f1fd429",
+      "bytes": 56676,
+      "sha256": "cfc6756463a47b2e253bf607c8115e61f99695c2c10cb7af259d848e7afb6897",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "90095ae4c3a1c305708a7ed42f65b60715626421807cb0370c093d6f6b91aae9",
@@ -1377,8 +1395,8 @@
     },
     {
       "path": "scripts/local_mcp.py",
-      "bytes": 16545,
-      "sha256": "835c7549acf3ec750c2bfc11c9858cba9674a560e6074d7febf4c425a12b8117",
+      "bytes": 16678,
+      "sha256": "eaf544bf182c35c2c62105c4ab5b577fbce4961baf81564ebf4636b8c9946ad3",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "b59fc04478f435c7e3c66172ac290d114245af8d6e7c93c55b80d0c0e370f5f5",
@@ -1386,8 +1404,8 @@
     },
     {
       "path": "scripts/local_mcp_bridge.py",
-      "bytes": 23133,
-      "sha256": "4f9ad349dfebb5b76c40a2d479e3e69bcebc5a86627e760483395f2b8ebf4903",
+      "bytes": 23475,
+      "sha256": "6a01d2c5ef40d4c8fd01d900ba6cd42905403b693c7e258bd747dfa4af9c56ec",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "8eee5b86b7576227f1ed8b596987ef81b36cd561b5a679a52c84ff6829b2f302",
@@ -1405,8 +1423,8 @@
     {
       "path": "scripts/local_mcp_manage.py",
       "origin": "public_agent_management",
-      "bytes": 17327,
-      "sha256": "05f8ccf733fbb03ac6008d46d7b22ebd54610665cc37cdffb09f194ba7765fc3"
+      "bytes": 19803,
+      "sha256": "07c2379b9d0a3670be7a28d33c551674d82f85b20bd7d5329cfe9202094ced50"
     },
     {
       "path": "scripts/local_process.py",
@@ -1826,10 +1844,34 @@
       "modification_status": "unchanged"
     },
     {
+      "path": "tests/requirements-agent.lock.txt",
+      "origin": "public_agent_management",
+      "bytes": 4107,
+      "sha256": "b262dd353cc80c0b2c7c18fdd2a53f5a9a88cc97505de96a1f3b14c76710d2f1"
+    },
+    {
+      "path": "tests/test_agent_diagnostics.py",
+      "origin": "public_agent_management",
+      "bytes": 9280,
+      "sha256": "9bd44b116f52bfa10778387c28ee118730bce5a40a191003b887e83afcef1ac9"
+    },
+    {
+      "path": "tests/test_agent_native.py",
+      "origin": "public_agent_management",
+      "bytes": 3753,
+      "sha256": "afb973c0bba2768b9c2dd80ca48b84ccaa8eedd90259fa3de9a97c1c8707bdca"
+    },
+    {
       "path": "tests/test_agent_protocol.py",
       "origin": "public_agent_management",
-      "bytes": 4880,
-      "sha256": "f379e0a0c6ca9b2ef4bc13856f90a98bdb5d6442495f0cd909b7f9307604027c"
+      "bytes": 5489,
+      "sha256": "f382f23bdf014b74f93ade24c506d7ce3e04eb1c928904eda1b0bcc82fbb378d"
+    },
+    {
+      "path": "tests/test_anchor_identity.py",
+      "origin": "public_agent_management",
+      "bytes": 9484,
+      "sha256": "b4e7ac1796d45e497390b562f5769fd7625db467a14ba44d348b0295b49dc648"
     },
     {
       "path": "tests/test_anchor_roster.py",
@@ -2178,12 +2220,12 @@
     },
     {
       "path": "tests/test_customer_install.py",
-      "bytes": 36310,
-      "sha256": "317137a97496e4611f567a8728c4d65a13d9a6ad44ccdb6bc9a8941487de7eb7",
+      "bytes": 36611,
+      "sha256": "4ce482ca5a151177b3991365d764baecbcd4d69e8fa1cb4c3f2364cf7e9c2410",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "c4df3d31950623d8335abece551f72aa033cb6ce9d5281b2d2429fcd51d9b592",
-      "modification_status": "modified_for_public_refactor"
+      "modification_status": "modified_for_public_agent_management"
     },
     {
       "path": "tests/test_daily_report.py",
@@ -2211,6 +2253,12 @@
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "f10ddf3829f388d48911005ee52105dd6b0dad8edcb8994d097617f9225dfae4",
       "modification_status": "unchanged"
+    },
+    {
+      "path": "tests/test_douyin_share_profile.py",
+      "origin": "public_agent_management",
+      "bytes": 10173,
+      "sha256": "76df2bb2430ff7a037c150a4948e739533e81b5aa6b93675dca5e690c4ce730a"
     },
     {
       "path": "tests/test_feishu_app.py",
@@ -2359,8 +2407,8 @@
     {
       "path": "tests/test_local_agent_roster.py",
       "origin": "public_agent_management",
-      "bytes": 16317,
-      "sha256": "58c8614d0231014dbabc7dbb7e531fe345f153a943dd66edbdc52ce8788c3d53"
+      "bytes": 17101,
+      "sha256": "91b4edc3362eb8f998b2419ba7d21840425137e0d7ee6dce942177fd22af3b43"
     },
     {
       "path": "tests/test_local_app.py",
@@ -2454,27 +2502,27 @@
     },
     {
       "path": "tests/test_local_mcp_data.py",
-      "bytes": 10988,
-      "sha256": "6694de105b0d0bbe31fe84d7b9ec1b4dce6dce4881366c10a61d33fea5bab994",
+      "bytes": 11031,
+      "sha256": "2d859a0558c591239f19a5feb1f75e63518e52ce7a97d363e5390b8cd96309af",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "6694de105b0d0bbe31fe84d7b9ec1b4dce6dce4881366c10a61d33fea5bab994",
-      "modification_status": "unchanged"
+      "modification_status": "modified_for_public_agent_management"
     },
     {
       "path": "tests/test_local_mcp_manage.py",
       "origin": "public_agent_management",
-      "bytes": 15034,
-      "sha256": "c28a73461894f092533c785fb5e59efaf4547edd516b483c8ebe4b73fb7b3daf"
+      "bytes": 19659,
+      "sha256": "c75aed8bda63e2cb688cd84fb69a559d461639a9e455100063c65ce8484d34ec"
     },
     {
       "path": "tests/test_local_mcp_stdio.py",
-      "bytes": 26786,
-      "sha256": "4fadf3979a4c25b6b75a6f8daf7cde6781c624d66839d89ee6ca06161c1abbb3",
+      "bytes": 26829,
+      "sha256": "c51963dd545c30a0c058368620c126596f1adfd1d1406981fddc13ea275f59fa",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "48ce4abded8ad1f8a4a44bd531aba8e739ab859a487b51dcae7995690ca7bcc8",
-      "modification_status": "modified_for_public_refactor"
+      "modification_status": "modified_for_public_agent_management"
     },
     {
       "path": "tests/test_local_process.py",
@@ -3026,25 +3074,25 @@
       "origin": "public_document_or_packaging_or_regenerated_manifest"
     },
     {
-      "path": "web/dist/assets/index-53NLhkTh.js",
-      "origin": "public_refactor",
-      "bytes": 260767,
-      "sha256": "8072a198ead3894b39b6d5cb53e8f425c2de6f26bc982f16b09d4c07a2305f77"
+      "path": "web/dist/assets/index-4vy2lcFg.js",
+      "origin": "public_agent_management",
+      "bytes": 261158,
+      "sha256": "e654664628c5573f47b949faa4088ed2d3c34a603edc14c19b1ff0ea65d7f450"
     },
     {
-      "path": "web/dist/assets/index-BB9-R21H.css",
-      "origin": "public_refactor",
+      "path": "web/dist/assets/index-U_isl_js.css",
+      "origin": "public_agent_management",
       "bytes": 19527,
-      "sha256": "0e4fdf6a0b79fc4a9334a0675672bb60d8ce30427e065bba7a4b7595c770472a"
+      "sha256": "c20db54d028912208cc52e28820f58fd455ae3b162b83f7321ac5e926eea56d4"
     },
     {
       "path": "web/dist/index.html",
       "bytes": 667,
-      "sha256": "572795e919133d814cdf3c460c4aa832c3b035ed5dae65e8244003d61701de45",
+      "sha256": "bcd1c915014913099a366a113fef6dba760a5d2ad1c3ff301c6696cbf91b4a8a",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "b303ac9e683b7bdc9151667643b0d5c1992c897bae8bac6352f0c5d5b8dda08f",
-      "modification_status": "modified_for_public_refactor"
+      "modification_status": "modified_for_public_agent_management"
     },
     {
       "path": "web/index.html",
@@ -3204,12 +3252,12 @@
     },
     {
       "path": "web/src/views/Anchors.vue",
-      "bytes": 14510,
-      "sha256": "053fc1c16669ef6ddcc450cb9a04a3d1662a49acf5556c1a3c574e89a67435d5",
+      "bytes": 14891,
+      "sha256": "f04e037ffced47e06f1823ae0d3d48008be98d6450bc2416b93adb1bbb13c876",
       "origin": "core_baseline",
       "baseline_commit": "e9d22a9cf20e419f45b5d1a3602e6286481670be",
       "baseline_sha256": "b248560948c73fb054d34b9a9529a921bb74162439a5e35b85e107efcfec8595",
-      "modification_status": "modified_for_public_refactor"
+      "modification_status": "modified_for_public_agent_management"
     },
     {
       "path": "web/src/views/Live.vue",
@@ -3391,8 +3439,8 @@
     {
       "path": "llms.txt",
       "origin": "public_document_or_packaging_or_regenerated_manifest",
-      "bytes": 3324,
-      "sha256": "3e69f3249451391a8cd10367f4bd270c7dea84454961eecf30a4d0204e4f876e"
+      "bytes": 4166,
+      "sha256": "b365fd417c24af1aaebc50130efb34cf9558344ee2ffa2ab2eff2db7021a492c"
     },
     {
       "path": "tests/test_public_source_synthetic.py",

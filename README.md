@@ -6,7 +6,7 @@
 
 **[下载 Beta 5 · Windows x64 完整包](https://github.com/wgs2779294031/douyin-live-insight/releases/download/v0.1.0-beta.5/douyin-live-insight-v0.1.0-beta.5-windows-x64.zip)** · [版本说明与校验值](https://github.com/wgs2779294031/douyin-live-insight/releases/tag/v0.1.0-beta.5) · [接入 Agent 与工具参数](docs/AGENT_MANAGEMENT.md) · [平台验证与飞书提醒](docs/OPERATING_BOUNDARIES.md) · [反馈使用体验](https://github.com/wgs2779294031/douyin-live-insight/issues/new?template=trial_feedback.yml)
 
-> **管理功能从 Beta 5 开始提供。** [Beta 4](https://github.com/wgs2779294031/douyin-live-insight/releases/tag/v0.1.0-beta.4) 及更早的包只支持查询。原有只读连接不会自动获得管理权限。
+> **本分支正在试用新功能。** 分支体验包有 12 个管理与查询工具、连接自检和个人主页短链支持。上方链接仍是公开的 Beta 5，含 11 个工具，登记需要主页长链接或完整标识。[Beta 4](https://github.com/wgs2779294031/douyin-live-insight/releases/tag/v0.1.0-beta.4) 及更早版本只有查询入口。旧配置不会自动获得管理权限。
 
 **English** · A local MCP server for Douyin live streams on Windows. Let your agent manage streamers, start and stop monitoring, transcribe audio locally, and review chat alongside transcripts. [Setup and tools](docs/AGENT_MANAGEMENT.md)
 
@@ -16,11 +16,12 @@
 | --- | --- |
 | “启动直播洞察，把这个主页加进名单，叫周三课堂，先别监测。” | 按个人主页去重，新主播默认暂停，已有主播保留原设置。 |
 | “监测周三课堂，开播就录音转写，告诉我有没有收到音频。” | 开启监测和录音，区分等待开播、进程运行和已收到音频。 |
+| “今天谁开播过却没看到录音？转写有积压吗？只检查，别改设置。” | 体验版的 `application_diagnose` 分页核对今天的开播、录音分片、转写证据和当前状态，并提示全局积压和资料更新时间。未找到证据不能直接判定漏录。 |
 | “只停这位的录音，继续看弹幕。” | 保留监测并复核录音状态，已结束的分片仍可转写。 |
 | “更新资料，列出今天观众反复问的三个问题、对应回答和时间点。” | 更新本地索引，按主播和北京时间查弹幕、转写。让 Agent 标出没有证据的部分。 |
 | “正常停止整套应用，确认停完。” | 核对本次运行编号，发起正常停止并检查收尾状态。 |
 
-**先给个人主页长链接**，例如 `https://www.douyin.com/user/…`。从手机复制到的是 `v.douyin.com` 短链时，先打开主播个人主页，再复制浏览器地址。仅凭昵称、视频链接或直播间地址无法登记。
+**怎么发主播给 Agent？** 在抖音打开个人主页，复制分享链接。体验版可以接受包含单个 `https://v.douyin.com/…/` 的分享文案。明确要求登记时会向该域名请求一次跳转，只有指向唯一官方个人主页才会登记。遇到验证、多次跳转或视频链接，请改用 `https://www.douyin.com/user/…` 个人主页长链接。看板手动登记、Beta 5 都用长链接。
 
 ## 三步接入 Agent
 
@@ -32,13 +33,13 @@
 
 ### 2. 选权限，复制配置
 
-用 **Codex** 时，直接复制 [Codex 的 TOML 配置](docs/AGENT_MANAGEMENT.md#codex)。其他客户端可按下面的方法获取 JSON，或[逐项填写命令和参数](docs/AGENT_MANAGEMENT.md#如果客户端要逐项填写)。
+体验版指南可直接生成 **Codex TOML、VS Code 编辑器配置、通用 JSON 或逐项参数**。使用 Beta 5 时，Codex 请看 [TOML 示例](docs/AGENT_MANAGEMENT.md#codex)。也可以[逐项填写命令和参数](docs/AGENT_MANAGEMENT.md#如果客户端要逐项填写)。
 
-在指南中找到「把日常操作交给自己的智能体」，粘贴**安装目录**（里面有 `entry` 和 `state`），选择权限，点「复制配置」。把服务条目合并到同一台 Windows 电脑上支持 **stdio MCP** 的客户端，保留其他服务并重新连接。
+在指南中找到「把日常操作交给自己的智能体」，粘贴**安装目录**（里面有 `entry` 和 `state`），选择权限和客户端格式，点「复制配置」。把服务条目合并到同一台 Windows 电脑上支持 **stdio MCP** 的客户端，保留其他服务并重新连接。
 
 | 权限 | 入口 | 能做什么 |
 | --- | --- | --- |
-| 管理和查询 | `mcp-manage` · 11 个工具 | 包括全部查询，以及应用启停、主播名册、监测和录音模式、资料更新 |
+| 管理和查询 | `mcp-manage` · 体验版 12 个，Beta 5 有 11 个 | 包括全部查询，以及应用启停、主播名册、监测和录音模式、资料更新 |
 | 仅查询 | `mcp` · 4 个工具 | 查看应用健康、资料状态、分组和内容。资料由看板或管理入口更新 |
 
 <details>
@@ -63,11 +64,13 @@
 
 ### 3. 先查状态，再下指令
 
-对 Agent 说 **“列出直播洞察的工具，查看运行状态，先不要启动。”** 在管理服务下应能找到 `application_status` 和 `anchor_add`。只看到 4 个工具时，检查是否还连着旧版、使用了 `mcp` 参数，或客户端尚未重连。
+对 Agent 说 **“只调用直播洞察的 application_status，告诉我状态，先不要启动。”** 查看客户端调用记录，返回 `stopped` 也代表已接通。只读入口改用 `materials_status`。只有 4 个工具时说明当前服务是只读入口。
+
+**连不上时**，在体验版指南里复制本机自检命令，核对路径后在 PowerShell 执行。看到 `mcp_ready` 表示本机服务握手、工具清单和状态查询都通过了。客户端还需保存配置并重连。[自检和故障排查](docs/AGENT_MANAGEMENT.md#连接自检)
 
 仅连接不会启动采集。登记、改模式和更新资料需要应用在线。应用已停止时，仍能查已经整理好的资料。**关闭 Agent 不会发出停机指令**，需要结束时请明确要求正常停止。
 
-[查看全部 11 个工具、调用顺序和回执说明](docs/AGENT_MANAGEMENT.md)
+[查看全部 12 个工具、调用顺序和回执说明](docs/AGENT_MANAGEMENT.md)
 
 ## 哪些事仍需你处理
 

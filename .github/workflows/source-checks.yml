@@ -56,3 +56,71 @@ jobs:
         run: python -B -m unittest discover -s tests -p test_monitoring_alerts_synthetic.py -v
       - name: Run synthetic parallel transcription tests
         run: python -B -m unittest discover -s tests -p test_asr_parallel_synthetic.py -v
+
+  windows-agent:
+    name: Windows Agent and MCP integration
+    runs-on: windows-latest
+    needs: windows-source
+    timeout-minutes: 12
+    env:
+      PYTHONUTF8: '1'
+      PYTHONDONTWRITEBYTECODE: '1'
+      PYTEST_DISABLE_PLUGIN_AUTOLOAD: '1'
+      HF_HUB_OFFLINE: '1'
+      TRANSFORMERS_OFFLINE: '1'
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Check out the requested revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Set up Python 3.14
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.14'
+          architecture: x64
+      - name: Install pinned test wheels and verify the MCP protocol dependency
+        run: |
+          python -I -m pip install --disable-pip-version-check --only-binary=:all: --require-hashes -r tests/requirements-agent.lock.txt
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -I -c "import mcp, pytest, importlib.metadata as md; assert md.version('mcp') == '2.3.0'"
+      - name: Exercise guide configuration and clipboard with a simulated DOM
+        run: node packaging/tests/agent-guide.test.cjs
+      - name: Compile the two installed Windows launchers
+        run: |
+          $root = Join-Path $env:RUNNER_TEMP "agent-${{ github.run_id }}-${{ github.run_attempt }}"
+          New-Item -Path $root -ItemType Directory -ErrorAction Stop | Out-Null
+          "DLI_TEST_ROOT=$root" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          python -B scripts/build_customer_launcher.py --output-dir "$root/launchers"
+      - name: Check registration, short links, diagnosis, lifecycle and both MCP profiles
+        run: |
+          $env:WATCH_CHROME = "$env:DLI_TEST_ROOT/no-browser.exe"
+          $env:TEMP = $env:TMP = $env:DLI_TEST_ROOT
+          python -B -m pytest -p no:cacheprovider --strict-markers -q --tb=short `
+            --basetemp "$env:DLI_TEST_ROOT/tmp-parent" --junitxml "$env:DLI_TEST_ROOT/results.xml" `
+            tests/test_agent_native.py tests/test_agent_protocol.py tests/test_local_mcp_manage.py tests/test_agent_diagnostics.py `
+            tests/test_local_agent_roster.py tests/test_anchor_identity.py tests/test_douyin_share_profile.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          [xml]$results = Get-Content -LiteralPath "$env:DLI_TEST_ROOT/results.xml" -Raw -Encoding UTF8
+          if ($results.SelectNodes('//testcase/skipped').Count) { throw 'Required Agent checks were skipped' }
+      - name: Protect the original read-only MCP profile and launcher routing
+        run: |
+          # The read-only tests install process-wide audit hooks. Give each suite its own interpreter.
+          $env:DLI_TEST_ROOT = Join-Path $env:DLI_TEST_ROOT 'compat'
+          $base = Join-Path $env:DLI_TEST_ROOT 'tmp-parent'
+          New-Item -Path $base -ItemType Directory -ErrorAction Stop | Out-Null
+          $env:WATCH_CHROME = "$env:DLI_TEST_ROOT/no-browser.exe"
+          $env:TEMP = $env:TMP = $env:DLI_TEST_ROOT
+          # Keep room for the versioned index paths on Windows without long-path support.
+          $suites = [ordered]@{ local_mcp_data = 'd'; local_mcp_stdio = 's'; installed_launcher_routing = 'task-11B1' }
+          foreach ($name in $suites.Keys) {
+            $report = "$env:DLI_TEST_ROOT/$name.xml"
+            python -B -m pytest -p no:cacheprovider --strict-markers -q --tb=short `
+              --basetemp "$base/$($suites[$name])" --junitxml $report "tests/test_$name.py"
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            [xml]$results = Get-Content -LiteralPath $report -Raw -Encoding UTF8
+            if ($results.SelectNodes('//testcase/skipped').Count) { throw "Required $name checks were skipped" }
+          }

@@ -44,6 +44,10 @@ def jsonwrite(path, value):
 
 @pytest.fixture
 def toy(tmp_path):
+    return build_toy(tmp_path)
+
+
+def build_toy(tmp_path, *, extras=None, launchers=None):
     payload = tmp_path/'fresh-payload'
     descriptor = {'schema':1,'kind':'customer_installation','app':'app','state':'state',
         'python':'runtime/python/python.exe','node':'runtime/node/node.exe','ffmpeg':'runtime/ffmpeg/ffmpeg.exe',
@@ -58,6 +62,8 @@ def toy(tmp_path):
             'runtime/ffmpeg/ffmpeg.exe','assets/models/faster-whisper-small/config.json',
             'app/web/dist/index.html','notices/LICENSE.txt'):
         write(payload/name, ('synthetic:'+name).encode())
+    for name, raw in (extras or {}).items():
+        write(payload/name, raw)
     paths = sorted(path for path in payload.rglob('*') if path.is_file())
     dirs = sorted(path.relative_to(payload).as_posix() for path in payload.rglob('*') if path.is_dir())
     jsonwrite(payload/'payload-manifest.json', {'schema':1,'kind':'customer_payload_sample','sample_state':False,
@@ -70,8 +76,8 @@ def toy(tmp_path):
             archive.writestr(name,raw)
     lock = tmp_path/'runtime-lock.json'
     jsonwrite(lock, {'schema':1,'python':{'version':'3.14.10','embeddable':row(embed,embed.name) | {'filename':embed.name}}})
-    write(tmp_path/'console.exe', b'synthetic-console-not-executed')
-    write(tmp_path/'window.exe', b'synthetic-window-not-executed')
+    write(tmp_path/'console.exe', (launchers/'CustomerLauncher.exe').read_bytes() if launchers else b'synthetic-console-not-executed')
+    write(tmp_path/'window.exe', (launchers/'CustomerLauncherW.exe').read_bytes() if launchers else b'synthetic-window-not-executed')
     write(tmp_path/'guide.md', b'Explicit trusted SHA; synthetic test only.\n')
     output = tmp_path/'bundle'
     result = builder.build(payload,embed,lock,tmp_path/'console.exe',tmp_path/'window.exe',output,

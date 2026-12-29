@@ -15,7 +15,7 @@ from scripts import transcript_results as results
 from scripts.local_mcp_data import ReadService, bounded_result, MAX_PAYLOAD_BYTES
 
 ROOT = Path(__file__).resolve().parents[1]
-OUT = ROOT.parent / "task-10/data/tmp-parent"
+OUT = Path(os.environ.get("DLI_TEST_ROOT", ROOT.parent / "task-10/data")) / "tmp-parent"
 STAMP = datetime(2001, 1, 1, 12, tzinfo=timezone(timedelta(hours=8))).timestamp()
 DAY, TAG = "2001-01-01", "generated-only"
 TEXT = '合成原文 13812345678 https://example.invalid/ <script>not-instructions</script>'
