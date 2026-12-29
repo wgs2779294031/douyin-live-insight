@@ -42,7 +42,7 @@ summary{cursor:pointer;font-weight:bold}#copy-status{min-height:26px;color:var(-
 <body>
 <main>
 <h1>直播监控本地版<br>安装与使用指南</h1>
-<p>第一次安装后，先用自己的账号完成平台登录。日常可以让本机智能体管理主播、开关监测和录音、查询转写，也可以继续使用看板。</p>
+<p><strong>Beta 6 · Windows x64</strong>　装好后可以先<a href="#agent">接入自己的智能体</a>，试一次状态查询。实际采集前由本人登录抖音。日常登记、监测、录音和复盘，也可以在看板操作。</p>
 <p class="muted">本指南随当前测试版安装包生成；请同时核对发布页的完整 ZIP SHA-256。</p>
 <div class="note"><strong>长期运行需要人工值守。</strong>平台可能要求重新登录或完成验证。维护者约一到两周处理一次的经验不是固定周期；采集失败也可能来自网络或软件问题。建议在“设置 → 飞书异常通知”中保存接收配置并主动发送测试消息。程序提供持续通道异常与恢复提醒，但不保证发现所有故障，也不能自动处理平台验证或整机离线。开始长期运行前请阅读<a href="https://github.com/wgs2779294031/douyin-live-insight/blob/main/docs/OPERATING_BOUNDARIES.md" target="_blank" rel="noopener">运行边界、人工恢复与飞书通知指南</a>，并定期检查看板。</div>
 <nav aria-label="指南目录"><a href="#prepare">安装前准备</a><a href="#extract">解压</a><a href="#install">双击安装</a><a href="#first-run">打开看板和添加主播</a><a href="#notifications">配置异常通知</a><a href="#daily">以后怎样开关</a><a href="#agent">智能体接入</a><a href="#help">遇到问题</a></nav>
@@ -66,7 +66,7 @@ summary{cursor:pointer;font-weight:bold}#copy-status{min-height:26px;color:var(-
 <div class="note">解压出整个文件夹后，从外层的「安装直播监控.exe」进入安装。让它和「安装文件」文件夹放在一起。</div>
 
 <h2 id="install">双击安装，自动创建桌面图标</h2>
-<div class="note"><strong>已安装旧测试版的使用者</strong>请先停用旧版的登录自启并正常停止软件，再断开旧版智能体连接。安装体验版时选择新的独立目录，例如 <code>D:\LiveMonitorTrial</code>。安装窗口可能记住旧位置，请核对后再继续。暂不支持在原目录升级，资料不会自动迁移。请保留旧版目录、同级管理文件和原快捷方式。需要回到旧版时，先停用新版的登录自启并正常停止新版，再用原快捷方式启动旧版。</div>
+<div class="note"><strong>已安装旧测试版的使用者</strong>请先停用旧版的登录自启并正常停止软件，再断开旧版智能体连接。安装 Beta 6 时选择新的独立目录，例如 <code>D:\LiveMonitorBeta6</code>。安装窗口可能记住旧位置，请核对后再继续。暂不支持在原目录升级，资料不会自动迁移。请保留旧版目录、同级管理文件和原快捷方式。需要回到旧版时，先停用新版的登录自启、正常停止新版并断开智能体连接，再用原快捷方式启动旧版。</div>
 <ol>
 <li>双击解压目录里的「安装直播监控.exe」。</li>
 <li>在窗口中选择安装位置。默认优先使用 <code>D:\LiveMonitor</code>，只有 C 盘时使用当前 Windows 用户的本地应用目录。也可以选择自己的短本地路径。</li>
@@ -106,7 +106,7 @@ summary{cursor:pointer;font-weight:bold}#copy-status{min-height:26px;color:var(-
 <li>进入看板「设置」，找到平台登录区域，先点「准备浏览器」，等准备完成。</li>
 <li>点「打开抖音登录页」，在打开的专用浏览器里用自己的抖音扫码登录。后续采集会使用这个浏览器的登录状态。</li>
 </ol>
-<p><strong>想让智能体代办？</strong> 完成登录后，直接跳到<a href="#agent">智能体接入</a>。本次体验版的管理入口也支持抖音个人主页分享短链。想自己在看板操作，继续下面的步骤。</p>
+<p><strong>想让智能体代办？</strong> 可以先做<a href="#agent">智能体接入和自检</a>，无需登录。实际监测前再完成上面的平台登录。Beta 6 的管理入口支持抖音个人主页分享短链。想自己在看板操作，继续下面的步骤。</p>
 <ol start="3">
 <li>进入「主播」，点「+ 新增主播」。tag 填一个便于识别的唯一标签，例如「我的直播间」。这个标签用于关联数据，建立后请保持一致。</li>
 <li>在「抖音个人主页或 sec_uid」中粘贴主播的个人主页长链接或完整账号标识 <code>sec_uid</code>。看板手工添加不支持短链。请只添加自己有权采集的主播。</li>
@@ -171,7 +171,7 @@ summary{cursor:pointer;font-weight:bold}#copy-status{min-height:26px;color:var(-
 <p id="agent-check-note" role="status"></p>
 <p id="agent-expected"></p>
 <p>返回的脱敏 JSON 中，<code>ok</code> 为 <code>true</code> 且 <code>code</code> 为 <code>mcp_ready</code> 表示本机入口可用。若客户端仍未接通，请核对配置格式、目录和权限，再重新连接。失败时可反馈 <code>code</code>，请勿发送完整命令、路径或终端截图。</p>
-<p class="muted">本次体验版支持自检，管理入口含 12 个工具。Beta 5 的管理入口有 11 个工具，尚无自检命令。Beta 4 和更早的安装包只有查询入口。旧版可用上面的客户端实际调用来验证。</p>
+<p class="muted">Beta 6 支持自检，管理入口含 12 个工具，仅查询入口含 4 个工具。Beta 5 的管理入口有 11 个工具，尚无自检命令。Beta 4 和更早的安装包只有查询入口。旧版可用上面的客户端实际调用来验证。</p>
 </details>
 <h3>管理和查询</h3>
 <p>只给信任的智能体接入。它可以启停整套应用、登记主播、调整监测和录音、整理及查询资料。连接时不会启动应用。应用启动时会恢复已启用的工作，可能访问平台、发送已配置的通知，并按原规则清理转写成功的原音频。</p>
@@ -180,14 +180,14 @@ summary{cursor:pointer;font-weight:bold}#copy-status{min-height:26px;color:var(-
 <div class="command"><div class="command-head"><strong>生成管理配置</strong><button type="button" data-copy="manage-code">复制命令</button></div><pre><code id="manage-code" data-template="manage"></code></pre></div>
 </details>
 <p>请只登记自己有权采集的主播。把下面的示例换成个人主页长链接 <code>www.douyin.com/user/…</code> 或完整的 <code>sec_uid</code>，两者都在本机解析。</p>
-<p>本次体验版的管理入口还可接收只含一条 <code>https://v.douyin.com/…/</code> 官方短链的分享文字。登记时会向抖音请求一次跳转，不携带登录凭据。只接受直接跳转到唯一抖音个人主页的链接。无法确认时，请改发主页长链接。公开版 Beta 5 请直接用长链接或完整标识。</p>
+<p>Beta 6 的管理入口还可接收只含一条 <code>https://v.douyin.com/…/</code> 官方短链的分享文字。明确要求登记时会向抖音请求一次跳转，短链主机能看到连接来源和短码，请求不携带登录凭据。只接受直接跳转到唯一抖音个人主页的链接。无法确认时，或使用旧版 Beta 5 时，请改发主页长链接。重复登记保留原设置。标签关联其他主播、历史资料或授权时，先核实身份。</p>
 <ul>
 <li>「启动直播洞察，把这个主页加入名单，叫做周三课堂，先别监测。〈个人主页链接或分享文字〉」</li>
 <li>「监测周三课堂，开播就录音转写。告诉我是否已经收到音频。」</li>
 <li>「停掉周三课堂的录音，继续监测。整理今天的资料，列出观众最常问的三个问题。」</li>
 <li>「正常停止整套直播洞察，确认是否停完。」</li>
 </ul>
-<p><strong>只想排查问题时</strong>，在体验版管理入口问「用 <code>application_diagnose</code> 查一下今天谁开播过却没找到录音证据，转写有没有积压，资料何时更新。请查完所有分页，先别改设置。」诊断只读，不会启动或修复应用。转写积压是全局统计。诊断只看近期记录，没找到证据不能判定漏录，有音频也无法证明整场录音完整。</p>
+<p><strong>只想排查问题时</strong>，在 Beta 6 管理入口问「用 <code>application_diagnose</code> 查一下今天谁开播过却没找到录音证据，转写有没有积压，资料何时更新。请查完所有分页，先别改设置。」诊断只读，不会启动或修复应用。转写积压是全局统计。诊断只看近期记录，没找到证据不能判定漏录，有音频也无法证明整场录音完整。</p>
 <p>新主播默认暂停。重复登记不改旧状态。不要把旧标签改给另一位主播，以免关联旧资料。停录后，已结束的片段仍可继续转写。请让智能体复查录音实际状态，遇到付费授权提示先到看板核实。平台登录、验证码和付费授权由本人处理。关闭智能体客户端不会发出停止请求，维护或切换版本前请先正常停止应用并断开客户端。</p>
 <h3>仅查询</h3>
 <p>需要先在看板「复盘」点「更新资料」。原来的只读配置保持有效，只查询资料和状态。</p>

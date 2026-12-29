@@ -29,7 +29,7 @@
       "path": ".github/ISSUE_TEMPLATE/trial_feedback.yml",
       "origin": "public_document_or_packaging_or_regenerated_manifest",
       "bytes": 2151,
-      "sha256": "1a65230351b68de8d2da4e69eda6edf67685b75d000d48db529425551d2b5a6f"
+      "sha256": "c8499719b3cb26efef8019982824aabab8a8b485dfa7b5f2d25e172e2c009d51"
     },
     {
       "path": ".github/PULL_REQUEST_TEMPLATE.md",
@@ -72,8 +72,8 @@
     },
     {
       "path": "AGENT_INSTALL.md",
-      "bytes": 2867,
-      "sha256": "31e3a21fad65b54e95e700ccd94511bba51c7ee28ba96ddbd61756a2b42599f8",
+      "bytes": 5546,
+      "sha256": "dc1d9434c437f67f2c54942be620acd32588a051f7fff18d657a1b76a83924bd",
       "origin": "public_document_or_packaging_or_regenerated_manifest"
     },
     {
@@ -130,7 +130,7 @@
     {
       "path": "baseline/customer-program-files.json",
       "bytes": 29291,
-      "sha256": "76ead6632941ddcf81c891af36e0bf76fcc56da63c5ac965435477e59e3c6f2d",
+      "sha256": "754378eeb8bef2cc822395fbe0416ce7c31b46c3a77b39776d07d9145455c1c2",
       "origin": "public_document_or_packaging_or_regenerated_manifest"
     },
     {
@@ -172,7 +172,7 @@
     {
       "path": "baseline/release-scope.json",
       "bytes": 17071,
-      "sha256": "81542107f915a4c042063f80ae2a3f6409072b0460e8e9a9e64d40924020e534",
+      "sha256": "5b20d16e40a0f6c02586ce1066be6a2fe64a1a14dece35a02b84b64601c4671f",
       "origin": "public_document_or_packaging_or_regenerated_manifest"
     },
     {
@@ -219,8 +219,8 @@
     },
     {
       "path": "CONTRIBUTING.md",
-      "bytes": 2501,
-      "sha256": "83291991d4fce518949277ffb11108e68518bee76e9158a18a43601ca37677d9",
+      "bytes": 2524,
+      "sha256": "86afee546d7ede4fb1424c72ee2291f4caf2263768a8dfa304cc3df0b9e04bb8",
       "origin": "public_document_or_packaging_or_regenerated_manifest"
     },
     {
@@ -535,8 +535,8 @@
     {
       "path": "docs/AGENT_MANAGEMENT.md",
       "origin": "public_agent_management",
-      "bytes": 18098,
-      "sha256": "2f60103b1a615f8214a4252b1b8266648756bb18544822d5226e4e0cf371f945"
+      "bytes": 19635,
+      "sha256": "d6da51fa1e3a7d62f52fddd303c16f35617096768212a58a3563a3112124dfb8"
     },
     {
       "path": "docs/BUILDING.md",
@@ -559,8 +559,8 @@
     {
       "path": "docs/OPERATING_BOUNDARIES.md",
       "origin": "public_document_or_packaging_or_regenerated_manifest",
-      "bytes": 10767,
-      "sha256": "d4988a562840ee6cb31ce9bf488ab12e2703bf91119102cfd52c2cc71a00f237"
+      "bytes": 10959,
+      "sha256": "d65d5f7d3211f16daf09d5f82743fcb289316fc0994789992469916d10a052f4"
     },
     {
       "path": "feishu_sink.py",
@@ -678,8 +678,8 @@
     },
     {
       "path": "packaging/guide.template.html",
-      "bytes": 37252,
-      "sha256": "aa5a0cf59237db1db03ffa54d347e3022733d2207bc361fd762fd05b17940adc",
+      "bytes": 37534,
+      "sha256": "a35d614d8c52c9c00e774fbda5e52031e553d3a1db4cbecf5082691fcd61087d",
       "origin": "public_document_or_packaging_or_regenerated_manifest"
     },
     {
@@ -762,8 +762,8 @@
     },
     {
       "path": "README.md",
-      "bytes": 9379,
-      "sha256": "65d04b1998cf2ceb97e8d315715410064e04280867bcbed0bec32a9c71f7a385",
+      "bytes": 10058,
+      "sha256": "bca1f3df859cd0a1a91f1dfa50f5f578e4149f70c2430fa507a4db48534babd6",
       "origin": "public_document_or_packaging_or_regenerated_manifest"
     },
     {
@@ -1740,8 +1740,8 @@
     },
     {
       "path": "SECURITY.md",
-      "bytes": 1502,
-      "sha256": "858ba46c44f80bfdb1b209d7ca1cf14d053716935a8af5cec1e25c33f7f22fa7",
+      "bytes": 1557,
+      "sha256": "dbc47999372bee5643065acf87b3329b64942518889500ae21faa1d524bbf409",
       "origin": "public_document_or_packaging_or_regenerated_manifest"
     },
     {
@@ -3439,8 +3439,8 @@
     {
       "path": "llms.txt",
       "origin": "public_document_or_packaging_or_regenerated_manifest",
-      "bytes": 4166,
-      "sha256": "b365fd417c24af1aaebc50130efb34cf9558344ee2ffa2ab2eff2db7021a492c"
+      "bytes": 5317,
+      "sha256": "f7a6be724003796136734a3418e7bceeb4f6cf0e495b7809eea74616d51196c1"
     },
     {
       "path": "tests/test_public_source_synthetic.py",
