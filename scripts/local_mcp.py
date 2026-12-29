@@ -84,11 +84,19 @@ def _safe_logging(diagnostic):
 class _BoundedInput:
     def __init__(self, stream, state):
         self.stream, self.state = stream, state
+        self.first = True
     def readline(self):
         raw = self.stream.readline(MAX_INPUT_FRAME + 1)
         if len(raw) <= MAX_INPUT_FRAME and raw.endswith(b"\n"):
             try:
-                return raw.decode("utf-8")
+                # .NET Framework can prepend a UTF-8 signature when it creates
+                # a redirected stdin writer under Windows console CP 65001.
+                # Count it against the byte limit and strip it only at stream start.
+                line = raw.decode("utf-8")
+                if self.first:
+                    self.first = False
+                    return line.removeprefix("\ufeff")
+                return line
             except UnicodeError:
                 pass
         self.state["closing"] = True

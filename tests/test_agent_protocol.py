@@ -1,6 +1,7 @@
 """Pinned MCP wire tests. Only a synthetic adapter runs in the stdio child."""
 from functools import partial
 from importlib.metadata import version
+import io
 import json
 from pathlib import Path
 import sys
@@ -16,6 +17,9 @@ from mcp import Client, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from scripts import local_mcp as wire
+
 READS = {"materials_groups", "materials_query", "materials_status", "application_health"}
 EXTRA = {"application_status", "application_diagnose", "application_start", "application_stop", "anchors_list",
          "anchor_add", "anchor_set_mode", "materials_refresh"}
@@ -34,6 +38,20 @@ with local_mcp._private_streams() as (incoming, outgoing, diagnostic):
     local_mcp._safe_logging(diagnostic)
     anyio.run(local_mcp.serve, Fake(), incoming, outgoing, sys.argv[2]=='manage')
 """
+
+
+@pytest.mark.parametrize("prefix", [b"", b"\xef\xbb\xbf"])
+def test_windows_stdin_signature_only_at_offset_zero_and_counted_in_limit(prefix):
+    first = '{"method":"initialize","name":"中文"}\n'
+    second = '\ufeff{"method":"tools/list"}\n'
+    framing = wire._BoundedInput(io.BytesIO(prefix + (first + second).encode()), {"closing": False})
+    assert framing.readline() == first
+    assert framing.readline() == second
+    oversized = prefix + b"x" * (wire.MAX_INPUT_FRAME - len(prefix)) + b"\n"
+    state = {"closing": False}
+    with pytest.raises(wire.SafeFailure):
+        wire._BoundedInput(io.BytesIO(oversized), state).readline()
+    assert state["closing"]
 
 
 @pytest.mark.parametrize("entry", ["read", "manage"])

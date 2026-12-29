@@ -638,8 +638,8 @@
     },
     {
       "path": "scripts/local_mcp.py",
-      "bytes": 16678,
-      "sha256": "eaf544bf182c35c2c62105c4ab5b577fbce4961baf81564ebf4636b8c9946ad3"
+      "bytes": 17097,
+      "sha256": "9a19f42872ca5d19f358ae9c9150a3e297815e09d297292b36d6cf84b7c081d9"
     },
     {
       "path": "scripts/local_mcp_bridge.py",
