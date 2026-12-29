@@ -76,6 +76,7 @@
     "scripts/health_probe.py",
     "scripts/launch_all.py",
     "scripts/local_access.py",
+    "scripts/local_agent_roster.py",
     "scripts/local_app.py",
     "scripts/local_asr.py",
     "scripts/local_autostart.py",
@@ -91,6 +92,7 @@
     "scripts/local_mcp.py",
     "scripts/local_mcp_bridge.py",
     "scripts/local_mcp_data.py",
+    "scripts/local_mcp_manage.py",
     "scripts/local_process.py",
     "scripts/login_browser.py",
     "scripts/material_common.py",
@@ -218,6 +220,7 @@
     "SECURITY.md",
     "baseline/model-baseline.json",
     "baseline/release-scope.json",
+    "docs/AGENT_MANAGEMENT.md",
     "docs/BUILDING.md",
     "docs/MAINTENANCE_POLICY.md",
     "packaging/.gitignore",
@@ -259,6 +262,7 @@
     "scripts/tabs.py",
     "summarize.py",
     "tests/fixtures/capture_minimal.example.json",
+    "tests/test_agent_protocol.py",
     "tests/test_anchor_roster.py",
     "tests/test_anchor_stop_identity.py",
     "tests/test_asr_auto_cleanup.py",
@@ -318,6 +322,7 @@
     "tests/test_llm_usage.py",
     "tests/test_llm_v3.py",
     "tests/test_local_access.py",
+    "tests/test_local_agent_roster.py",
     "tests/test_local_app.py",
     "tests/test_local_asr_lane.py",
     "tests/test_local_autostart.py",
@@ -329,6 +334,7 @@
     "tests/test_local_mcp_bridge.py",
     "tests/test_local_mcp_bridge_completion.py",
     "tests/test_local_mcp_data.py",
+    "tests/test_local_mcp_manage.py",
     "tests/test_local_mcp_stdio.py",
     "tests/test_local_process.py",
     "tests/test_local_role_context.py",
@@ -430,5 +436,5 @@
   "shipping_blockers": [
     "A public binary must have traceable source/assets, appropriate targeted validation, accurate untested-scope notes, and the required third-party redistribution materials; no new binary is provided by this source candidate."
   ],
-  "public_beta_version": "v0.1.0-beta.4"
+  "public_beta_version": "v0.1.0-beta.5"
 }

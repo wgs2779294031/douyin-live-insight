@@ -126,6 +126,8 @@ static class Native {
     [DllImport("kernel32.dll",SetLastError=true)] public static extern bool GetExitCodeProcess(IntPtr process,out uint code);
     [DllImport("kernel32.dll",SetLastError=true)] public static extern bool CloseHandle(IntPtr handle);
     [DllImport("kernel32.dll",SetLastError=true)] public static extern uint WaitForSingleObject(IntPtr handle,uint milliseconds);
+    [DllImport("kernel32.dll",SetLastError=true)] public static extern uint WaitForMultipleObjects(uint count,IntPtr[] handles,bool all,uint milliseconds);
+    [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)] public static extern SafeFileHandle CreateEventW(ref Security security,bool manual,bool initial,IntPtr name);
     [DllImport("kernel32.dll",SetLastError=true)] public static extern IntPtr GetStdHandle(int kind);
     [DllImport("kernel32.dll",SetLastError=true)] public static extern bool DuplicateHandle(IntPtr sourceProcess,IntPtr source,IntPtr targetProcess,out IntPtr target,uint access,bool inherit,uint options);
     [DllImport("kernel32.dll",SetLastError=true)] public static extern bool WriteFile(IntPtr file,byte[] buffer,uint count,out uint written,IntPtr overlapped);
@@ -500,7 +502,7 @@ static class Program {
     }
     static Dictionary<string,string> Arguments(string[] arguments,out string mode) {
         Check.That(arguments.Length>0,"invalid_arguments");mode=arguments[0];
-        Check.That(TransactionMode(mode)||Array.IndexOf(new[]{"install","start","stop","status","run","mcp","doctor","doctor-imports","gate-status","maintenance-acquire"},mode)>=0,"invalid_arguments");
+        Check.That(TransactionMode(mode)||Array.IndexOf(new[]{"install","start","stop","status","run","mcp","mcp-manage","doctor","doctor-imports","gate-status","maintenance-acquire"},mode)>=0,"invalid_arguments");
         var values=new Dictionary<string,string>(StringComparer.Ordinal);
         for(int i=1;i<arguments.Length;i++) { string key=arguments[i];Check.That(key.StartsWith("--",StringComparison.Ordinal)&&key.Length>2,"invalid_arguments");key=key.Substring(2);
             Check.That(!values.ContainsKey(key),"duplicate_argument");
@@ -512,7 +514,8 @@ static class Program {
         else if(TransactionMode(mode))allowed.Add("manifest-sha256");
         else if(mode=="doctor") {allowed.Add("manifest-sha256");allowed.Add("deep");}
         else if(mode=="maintenance-acquire")allowed.Add("token");
-        else if(mode!="gate-status") { foreach(string key in new[]{"root","config","data","roster","dist","python","port","cdp-port"})allowed.Add(key);if(mode=="start")allowed.Add("open"); }
+        else if(mode!="gate-status"&&mode!="mcp-manage") { foreach(string key in new[]{"root","config","data","roster","dist","python","port","cdp-port"})allowed.Add(key);if(mode=="start")allowed.Add("open"); }
+        if(mode=="start")allowed.Add("agent-session");
         foreach(string key in values.Keys)Check.That(allowed.Contains(key),"unknown_argument");
         Check.That(values.ContainsKey("target"),"target_required");values["target"]=Paths.Absolute(values["target"]);
         if(mode=="install"||TransactionMode(mode))Check.That(values.ContainsKey("manifest-sha256"),"trusted_manifest_required");
@@ -523,6 +526,10 @@ static class Program {
     }
     static int Execute(string[] arguments) {
         string mode;var values=Arguments(arguments,out mode);
+        if(values.ContainsKey("agent-session")) {
+            Check.That(values.Count==2&&values["agent-session"]==SessionBinding(values["target"]),"agent_session_mismatch");
+            Environment.SetEnvironmentVariable("DY_LOCAL_AGENT_START","1",EnvironmentVariableTarget.Process);
+        }
         if(mode=="install"||TransactionMode(mode)||(mode=="doctor"&&values.ContainsKey("manifest-sha256")))return Setup(mode,values);
         bool product=mode!="doctor"&&mode!="gate-status"&&mode!="maintenance-acquire";
         using(var install=new Installation(values["target"],product)) {
@@ -563,14 +570,65 @@ static class Program {
         var b=new StringBuilder();foreach(var pair in values) {Check.That(!pair.Key.Contains("=")&&!pair.Key.Contains("\0")&&!pair.Value.Contains("\0"),"invalid_environment");b.Append(pair.Key).Append('=').Append(pair.Value).Append('\0');}b.Append('\0');
         return Marshal.StringToHGlobalUni(b.ToString());
     }
-    static uint Spawn(string executable,List<string> args,string cwd,bool manager,string contextPath,SafeFileHandle lease,Action<Dictionary<string,object>> created,out bool called,out bool returnedFailure,bool isolatedMcp=false) {
+    // The MCP Python process stays in a one-process Job. An unnamed event
+    // conveys just one bit to its parent. No client-supplied command, path,
+    // arguments or standard handles reach the independent application.
+    static string SessionBinding(string target) {
+        // Never accept a different account, logon session or elevation level.
+        using(var self=Process.GetCurrentProcess())
+        using(var user=System.Security.Principal.WindowsIdentity.GetCurrent()) {
+            var principal=new System.Security.Principal.WindowsPrincipal(user);
+            bool admin=principal.IsInRole(System.Security.Principal.WindowsBuiltInRole.Administrator);
+            string identity=user.User.Value+"|"+self.SessionId.ToString(CultureInfo.InvariantCulture)+"|"+admin+"|"+target;
+            return Hash(Encoding.UTF8.GetBytes(identity));
+        }
+    }
+    static void RequestApplication(string target) {
+        // The Windows MCP SDK reaps the whole server tree on disconnect. Ask
+        // Windows to activate the installed app independently in this user's
+        // session. Local only, no new service, scheduled task or elevation.
+        string executable=Paths.Join(target,"entry/CustomerLauncherW.exe");
+        string command=Quote(executable)+" start --target "+Quote(target)+" --agent-session "+SessionBinding(target);
+        using(var local=new System.Management.ManagementClass("Win32_Process"))
+        using(var input=local.GetMethodParameters("Create")) {
+            input["CommandLine"]=command;
+            input["CurrentDirectory"]=target;
+            var options=new System.Management.InvokeMethodOptions();
+            options.Timeout=TimeSpan.FromSeconds(8);
+            using(var reply=local.InvokeMethod("Create",input,options)) {
+                // Admission is not readiness. Python verifies the bound
+                // supervisor and board, even after a lost activation response.
+                if(reply==null || (uint)reply["ReturnValue"]!=0)return;
+            }
+        }
+    }
+    static void WaitForManager(IntPtr client,IntPtr signal,string target) {
+        var waits=new[]{client,signal};
+        for(;;) {
+            uint ready=Native.WaitForMultipleObjects(2,waits,false,0xffffffff);
+            if(ready==0)return;
+            Check.That(ready==1,"mcp_wait_unknown");
+            try { RequestApplication(target); }
+            catch(Exception) { /* No direct-spawn fallback. The MCP returns unconfirmed. */ }
+        }
+    }
+    static uint Spawn(string executable,List<string> args,string cwd,bool manager,string contextPath,SafeFileHandle lease,Action<Dictionary<string,object>> created,out bool called,out bool returnedFailure,bool isolatedMcp=false,string manageTarget=null) {
         called=false;returnedFailure=false;var standard=new List<IntPtr>();
         IntPtr list=IntPtr.Zero,handles=IntPtr.Zero,environment=IntPtr.Zero,jobs=IntPtr.Zero;
-        SafeFileHandle job=null;Native.ProcessInfo process=new Native.ProcessInfo();bool listInitialized=false;
+        SafeFileHandle job=null,signal=null;Native.ProcessInfo process=new Native.ProcessInfo();bool listInitialized=false;
         try {
             bool preserveNull=!manager&&String.Equals(Path.GetFileName(executable),"pythonw.exe",StringComparison.OrdinalIgnoreCase);
             standard.Add(Standard(-10,Native.READ,preserveNull));standard.Add(Standard(-11,Native.WRITE,preserveNull));standard.Add(Standard(-12,Native.WRITE,preserveNull));
             var inherited=new List<IntPtr>();foreach(IntPtr handle in standard)if(handle!=IntPtr.Zero&&handle!=Native.Invalid)inherited.Add(handle);if(lease!=null)inherited.Add(lease.DangerousGetHandle());
+            if(manageTarget!=null) {
+                Check.That(isolatedMcp,"mcp_job_unavailable");
+                var security=new Native.Security{length=Marshal.SizeOf(typeof(Native.Security)),inherit=true};
+                signal=Native.CreateEventW(ref security,false,false,IntPtr.Zero);
+                Check.That(!signal.IsInvalid,"mcp_event_unavailable");
+                inherited.Add(signal.DangerousGetHandle());
+                args.Add("--manage-event");
+                args.Add(signal.DangerousGetHandle().ToInt64().ToString(CultureInfo.InvariantCulture));
+            }
             handles=Marshal.AllocHGlobal(inherited.Count*IntPtr.Size);for(int i=0;i<inherited.Count;i++)Marshal.WriteIntPtr(handles,i*IntPtr.Size,inherited[i]);
             int attributeCount=isolatedMcp?2:1;
             IntPtr size=IntPtr.Zero;Native.InitializeProcThreadAttributeList(IntPtr.Zero,attributeCount,0,ref size);Check.That(size!=IntPtr.Zero,"handle_list_unavailable");list=Marshal.AllocHGlobal(size);
@@ -609,7 +667,9 @@ static class Program {
                 try { created(Native.Identity(process.process,process.pid)); }
                 catch(Exception) { /* Keep waiting the real child; creating remains unknown. */ }
             }
-            Check.That(Native.WaitForSingleObject(process.process,0xffffffff)==0,"child_wait_unknown");uint exit;
+            if(signal!=null)WaitForManager(process.process,signal.DangerousGetHandle(),manageTarget);
+            else Check.That(Native.WaitForSingleObject(process.process,0xffffffff)==0,"child_wait_unknown");
+            uint exit;
             Check.That(Native.GetExitCodeProcess(process.process,out exit),"child_wait_unknown");return exit;
         }
         finally {
@@ -617,6 +677,7 @@ static class Program {
             // Only the private MCP Job can terminate on close. Other child
             // modes retain their original inherited lease and unknown policy.
             if(job!=null)job.Dispose();
+            if(signal!=null)signal.Dispose();
             if(process.process!=IntPtr.Zero)Native.CloseHandle(process.process);
             if(environment!=IntPtr.Zero)Marshal.FreeHGlobal(environment);
             if(list!=IntPtr.Zero){if(listInitialized)Native.DeleteProcThreadAttributeList(list);Marshal.FreeHGlobal(list);}
@@ -626,6 +687,9 @@ static class Program {
         }
     }
     static int Product(Installation install,Gate gate,string mode,Dictionary<string,string> values) {
+        // Both MCP clients have the exact same isolated lifetime in the ledger.
+        bool manage=mode=="mcp-manage";
+        if(manage)mode="mcp";
         SafeFileHandle lease=null;Dictionary<string,object> intent=null,child=null;bool called=false,returnedFailure=false;
         string python=Path.Combine(install.target,mode=="run"?"runtime/python/pythonw.exe":"runtime/python/python.exe");
         string script=mode=="mcp"?"app/scripts/local_mcp.py":mode=="doctor-imports"?"app/scripts/local_doctor.py":"app/scripts/local_app.py";
@@ -639,12 +703,20 @@ static class Program {
             install.VerifyCurrent(gate);
             lease=gate.ReadLease();lifetimeLeases.Add(lease);
             install.VerifyProduct(mode=="run"?"runtime/python/pythonw.exe":"runtime/python/python.exe");install.VerifyProduct(script);
+            if(manage) {
+                install.VerifyProduct("app/scripts/local_app.py");
+                install.VerifyProduct("app/scripts/local_mcp_manage.py");
+                install.VerifyProduct("app/scripts/local_agent_roster.py");
+                const string starter="entry/CustomerLauncherW.exe";
+                Check.That(install.files.ContainsKey(starter)&&Check.S(install.files[starter],"component")=="entry","unlisted_product_entry");
+                Installation.VerifyFile(install.pins,install.target,starter,install.files[starter]);
+            }
             intent=gate.Reserve(mode);gate.Update(intent,"creating",null,false);
         }finally{gate.Leave();}
         bool recorded=false,isolatedMcp=mode=="mcp";
         try {
             uint exit=Spawn(python,args,Path.Combine(install.target,"app"),false,Path.Combine(install.target,"state/data/.local_app/context.json"),lease,
-                delegate(Dictionary<string,object> identity) {child=identity;gate.Enter(IntentUpdateWaitMilliseconds);try{gate.Update(intent,"running",child,false,isolatedMcp);recorded=true;}finally{gate.Leave();}},out called,out returnedFailure,isolatedMcp);
+                delegate(Dictionary<string,object> identity) {child=identity;gate.Enter(IntentUpdateWaitMilliseconds);try{gate.Update(intent,"running",child,false,isolatedMcp);recorded=true;}finally{gate.Leave();}},out called,out returnedFailure,isolatedMcp,manage?install.target:null);
             gate.Enter(IntentUpdateWaitMilliseconds);try {
                 if(child==null)throw new Failure("child_identity_unknown",78);
                 bool terminal=mode!="run"||exit==0;gate.Update(intent,terminal?"child_exited":"unknown",child,terminal);
