@@ -4,10 +4,10 @@
 
 ## 安装与接入
 
-- [Windows 公开测试版](https://github.com/wgs2779294031/douyin-live-insight/releases)。管理入口从 Beta 5 开始。Beta 4 和更早的安装包只有查询入口。旧版先停用自启、正常停止并断开旧客户端。新版选择独立目录，保留旧资料，不能原地升级或自动迁移。
+- [Beta 5 公开测试版与校验值](https://github.com/wgs2779294031/douyin-live-insight/releases/tag/v0.1.0-beta.5)。管理入口从 Beta 5 开始。Beta 4 和更早的安装包只有查询入口。旧版先停用自启、正常停止并断开旧客户端。新版选择独立目录，保留旧资料，不能原地升级或自动迁移。
 - 在安装电脑上使用支持 stdio MCP 的客户端。打开安装指南，粘贴实际安装目录，明确选择权限并复制配置。命令为安装目录下的 `entry\CustomerLauncher.exe`，三个参数依次为入口名、`--target` 和同一安装目录。不要将看板地址填入 MCP URL。
 - `mcp` 提供 4 个只读工具。用户选择管理权限时使用 `mcp-manage`，共 11 个工具。先核对当前服务下的工具清单，再查运行状态，禁止未经用户授权扩大权限。
-- [完整配置、示例和回执](https://github.com/wgs2779294031/douyin-live-insight/blob/main/docs/AGENT_MANAGEMENT.md)
+- [通用 JSON、Codex TOML、逐项配置、示例和回执](https://github.com/wgs2779294031/douyin-live-insight/blob/main/docs/AGENT_MANAGEMENT.md)
 
 ## 调用约定
 

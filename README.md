@@ -4,9 +4,9 @@
 
 适合要回看自有或获授权直播的主播、运营和小团队。你把个人主页发给 Agent，直播洞察在 Windows 上负责监测、录音、本地转写和资料查询。你自己的 Agent 负责理解要求、调用工具、整理答案。也可以直接使用本地看板。
 
-**[下载 Windows x64 测试版](https://github.com/wgs2779294031/douyin-live-insight/releases)** · [接入 Agent 与工具参数](docs/AGENT_MANAGEMENT.md) · [平台验证与飞书提醒](docs/OPERATING_BOUNDARIES.md) · [反馈使用体验](https://github.com/wgs2779294031/douyin-live-insight/issues/new?template=trial_feedback.yml)
+**[下载 Beta 5 · Windows x64 完整包](https://github.com/wgs2779294031/douyin-live-insight/releases/download/v0.1.0-beta.5/douyin-live-insight-v0.1.0-beta.5-windows-x64.zip)** · [版本说明与校验值](https://github.com/wgs2779294031/douyin-live-insight/releases/tag/v0.1.0-beta.5) · [接入 Agent 与工具参数](docs/AGENT_MANAGEMENT.md) · [平台验证与飞书提醒](docs/OPERATING_BOUNDARIES.md) · [反馈使用体验](https://github.com/wgs2779294031/douyin-live-insight/issues/new?template=trial_feedback.yml)
 
-> **管理功能从 Beta 5 开始提供。** 请选择带 `mcp-manage` 的安装包。Beta 4 及更早的包只支持查询，原有只读连接不会自动获得管理权限。
+> **管理功能从 Beta 5 开始提供。** [Beta 4](https://github.com/wgs2779294031/douyin-live-insight/releases/tag/v0.1.0-beta.4) 及更早的包只支持查询。原有只读连接不会自动获得管理权限。
 
 **English** · A local MCP server for Douyin live streams on Windows. Let your agent manage streamers, start and stop monitoring, transcribe audio locally, and review chat alongside transcripts. [Setup and tools](docs/AGENT_MANAGEMENT.md)
 
@@ -31,6 +31,8 @@
 **装过旧版时**，先停用旧版登录自启、正常停止应用并断开旧 MCP 连接。在安装窗口选择全新的独立目录，例如 `D:\LiveMonitorBeta5`。本版不支持覆盖升级或自动迁移。请保留旧目录、同级管理文件和快捷方式。切回前先停用新版自启、停止新版并断开连接。
 
 ### 2. 选权限，复制配置
+
+用 **Codex** 时，直接复制 [Codex 的 TOML 配置](docs/AGENT_MANAGEMENT.md#codex)。其他客户端可按下面的方法获取 JSON，或[逐项填写命令和参数](docs/AGENT_MANAGEMENT.md#如果客户端要逐项填写)。
 
 在指南中找到「把日常操作交给自己的智能体」，粘贴**安装目录**（里面有 `entry` 和 `state`），选择权限，点「复制配置」。把服务条目合并到同一台 Windows 电脑上支持 **stdio MCP** 的客户端，保留其他服务并重新连接。
 
