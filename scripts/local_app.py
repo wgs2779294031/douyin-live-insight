@@ -236,6 +236,17 @@ def status(context, *, probe=True):
     return result
 
 
+def load_suppressed(context):
+    intent = read_json(runtime_dir(context) / "role-intents.json", {})
+    if not intent:
+        return set()
+    values = intent.get("suppressed")
+    if (intent.get("instance_id") != context["instance_id"] or not isinstance(values, list)
+            or any(not isinstance(key, str) or not re.fullmatch(r"(?:watch|record):[^/\\\x00-\x1f]{1,40}", key) for key in values)):
+        raise AppError("role_intent_unavailable")
+    return set(values)
+
+
 class RoleManager:
     def __init__(self, context, *, command_builder=None, spawn=OwnedProcess.start, now=time.monotonic):
         self.context = context
@@ -263,13 +274,7 @@ class RoleManager:
         from local_asr import AsrLane
         self.asr = AsrLane(self, identity=process_identity)
         try:
-            intent = read_json(self.directory / "role-intents.json", {})
-            if intent:
-                values = intent.get("suppressed")
-                if (intent.get("instance_id") != context["instance_id"] or not isinstance(values, list)
-                        or any(not isinstance(key, str) or not re.fullmatch(r"(?:watch|record):[^/\\\x00-\x1f]{1,40}", key) for key in values)):
-                    raise AppError("role_intent_unavailable")
-                self.suppressed = set(values)
+            self.suppressed = load_suppressed(context)
         except AppError:
             self.intent_error = True
             self.last_error = "role_intent_unavailable"
@@ -366,6 +371,7 @@ class RoleManager:
                 return {"ok": False, "state": "failed", "error": self.last_error}
             self.launch_failures.pop(key, None)
             self.roles[key] = {"owned": owned, "kind": kind, "tag": entry["tag"], "nonce": nonce,
+                "sec_uid": entry.get("sec_uid"),  # Memory only. Never copied into a status receipt.
                 "stop_path": stop_path, "receipt": receipt,
                 "worker": None, "state": "starting", "started": self.now(), "failures": failures,
                 "retry_at": 0, "stop_requested": False}
@@ -667,6 +673,8 @@ def create_board(context, manager, owner):
     from http.server import ThreadingHTTPServer
     from backfill_tasks import TaskStore
     from local_access import LocalAccess
+    from scripts.local_agent_roster import AgentRoster
+    from scripts.material_common import json_object
     from scripts.local_material_api import MaterialAPI, MAX_BODY_BYTES, ROUTES, error_body
     from scripts.notification_settings import NotificationSettingsAPI
     anchor_roster.ROSTER_PATH = Path(context["roster"])
@@ -679,6 +687,7 @@ def create_board(context, manager, owner):
     access = LocalAccess(context["instance_id"] + ":" + str(context["port"]))
     materials = MaterialAPI(context, stopping=lambda: manager.stopping)
     notifications = NotificationSettingsAPI(context["config"], stopping=lambda: manager.stopping)
+    agent_roster = AgentRoster(context, manager)
     broadcaster = board.broadcast.Broadcaster(store.snapshot, interval=board.SSE_INTERVAL,
         ping_every=board.PING_EVERY, feed_fn=store.take_new_danmu)
 
@@ -732,7 +741,11 @@ def create_board(context, manager, owner):
                 return self._reject_json(403, {"code": "local_token_required", "error": "操作凭证已失效，请重新连接后再次操作。"})
             if path == "/api/me" and get:
                 return self._json(200, {"mode": "local", "user": "本机用户", "role": "local"})
-            if path in self._operations:
+            if path == "/api/agent/anchors":
+                if self.command != "POST" or self.path != path:
+                    return self._reject_json(405, {"ok": False, "code": "invalid_request"})
+                dispatch = self._agent_anchors
+            elif path in self._operations:
                 handler, rejected = self._operations[path]
                 if not get and self.command != "POST":
                     return self._reject_json(405, rejected)
@@ -742,6 +755,16 @@ def create_board(context, manager, owner):
                     return self._materials()
                 dispatch = self._materials
             return self._mutation(dispatch) if mutation else dispatch()
+
+        def _agent_anchors(self):
+            invalid = {"ok": False, "code": "invalid_request", "data": {}}
+            def post(raw):
+                try:
+                    body = json_object(raw, 16384)
+                except (ValueError, UnicodeError, RecursionError):
+                    return 400, invalid
+                return agent_roster.post(body)
+            return self._bounded_post(16384, self._request_body, post, invalid)
 
         def _materials(self):
             path, _, query = self.path.partition("?")
@@ -873,6 +896,7 @@ def create_board(context, manager, owner):
 
 
 def supervise(context):
+    import anchor_roster
     directory = runtime_dir(context)
     directory.mkdir(parents=True, exist_ok=True)
     if sys.stdout is None:
@@ -887,6 +911,7 @@ def supervise(context):
         guard.release()
         return 4
     manager = RoleManager(context)
+    agent_start = os.environ.pop("DY_LOCAL_AGENT_START", "") == "1"
     server = thread = broadcaster = None
     nonce = os.environ.get("DY_LOCAL_LAUNCH_NONCE", "")
     def close_board():
@@ -930,14 +955,27 @@ def supervise(context):
                 elif request.get("action") == "recover" and request.get("nonce") != last_recover:
                     manager.recover()
                     last_recover = request.get("nonce")
-            try:
-                _config, roster = check_configuration(context)
-                manager.last_error = ""
-            except AppError as error:
-                manager.last_error = str(error)
-                # Bad/missing state cannot authorize new work; stop current roles.
-                roster = {"anchors": []}
-            manager.tick(roster)
+            # A mode change must not be undone by a previously sampled roster.
+            # Writers take the same reentrant lock before manager.lock.
+            with anchor_roster.transaction(context["roster"]):
+                try:
+                    _config, roster = check_configuration(context)
+                    manager.last_error = ""
+                except AppError as error:
+                    manager.last_error = str(error)
+                    # Bad/missing state cannot authorize new work; stop current roles.
+                    roster = {"anchors": []}
+                if agent_start:
+                    # The native signal and actual start can be separated by
+                    # seconds. Recheck the exact roster about to be resumed.
+                    from scripts.local_agent_roster import start_block_reason
+                    if manager.last_error or manager.intent_error:
+                        raise AppError("role_intent_unavailable")
+                    reason = start_block_reason(context, roster, manager.suppressed)
+                    if reason:
+                        raise AppError(reason)
+                    agent_start = False
+                manager.tick(roster)
             if manager.stopping and manager.drained():
                 close_board()
                 thread.join(2)
@@ -1027,10 +1065,19 @@ def start(context, *, wait=15.0):
                 "note": "后台状态待确认；重新查询，不重复创建实例。"}
 
 
-def control(context, action, *, wait=5.0):
+def control(context, action, *, wait=5.0, expected_run=None):
     directory = runtime_dir(context)
     with FileLock(directory / "commands"):
         current = status(context)
+        if expected_run is not None:
+            # Only an explicit cooperative stop can be bound to a previously
+            # observed run. Never redirect it to a replacement supervisor.
+            if (action != "stop" or (current.get("owner"), current.get("launch_nonce")) != expected_run
+                    or current.get("process_state") != "alive" or not current.get("board_ready")
+                    or current.get("state") not in ("waiting", "running", "degraded", "stopping")):
+                return {"ok": False, "state": "runtime_changed"}
+            if current.get("stopping") or current["state"] == "stopping":
+                return current
         if current.get("process_state") != "alive" or not same_identity(current.get("owner"), process_identity(current["owner"]["pid"])):
             return current if action == "stop" else start(context, wait=wait)
         if action == "recover" and current.get("stopping"):

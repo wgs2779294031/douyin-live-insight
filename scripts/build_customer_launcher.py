@@ -71,7 +71,7 @@ def build(output):
     output.mkdir()
     env={key:value for key,value in os.environ.items() if key.upper() in {'SYSTEMROOT','WINDIR','COMSPEC','TEMP','TMP'}}
     env['PATH']=str(system/'System32')
-    references=[compiler.parent/name for name in ('mscorlib.dll','System.dll','System.Core.dll')]
+    references=[compiler.parent/name for name in ('mscorlib.dll','System.dll','System.Core.dll','System.Management.dll')]
     result={'schema':1,'kind':'customer_launcher_build','source':str(source),'source_sha256':source_hash,
       'compiler':str(compiler),'compiler_sha256':sha(compiler),'compiler_file_version':file_version(compiler),
       'framework_installed_by_builder':False,'architecture':'x64','runs':[]}

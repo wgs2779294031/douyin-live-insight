@@ -311,6 +311,11 @@ class RuntimeBridge:
                 or re.fullmatch(r"/api/materials/status\?request_id=[0-9a-f-]{36}&service_id=[0-9a-f-]{36}", path)))
                 or method == "POST" and path == "/api/local/session"):
             raise _BridgeError("http_unavailable")
+        return self._exchange(deadline, method, path, cookie, b"{}" if method == "POST" else b"")
+
+    def _exchange(self, deadline, method, path, cookie, body, token=None):
+        """Bounded loopback transport. Each adapter owns its own route allowlist."""
+        _require(deadline.requests < MAX_REQUESTS, "request_limit")
         deadline.requests += 1
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
             sock.settimeout(deadline.remaining())
@@ -318,9 +323,11 @@ class RuntimeBridge:
             headers = [f"{method} {path} HTTP/1.1", "Host: 127.0.0.1:" + str(self.context["port"]), "Connection: close", "Accept: application/json"]
             if cookie:
                 headers.append("Cookie: " + self._cookie)
-            body = b"{}" if method == "POST" else b""
+            if token is not None:
+                _require(cookie and re.fullmatch(r"[A-Za-z0-9_-]{32,128}", token), "authentication_unavailable")
+                headers.append("X-Local-Write-Token: " + token)
             if body:
-                headers.extend(("Content-Type: application/json", "Content-Length: 2"))
+                headers.extend(("Content-Type: application/json", "Content-Length: " + str(len(body))))
             sock.settimeout(deadline.remaining())
             sock.sendall(("\r\n".join(headers) + "\r\n\r\n").encode("ascii") + body)
             with _FinalResponse(_DeadlineRaw(sock, deadline), method=method) as response:
@@ -354,6 +361,17 @@ class RuntimeBridge:
         _require(match, "authentication_unavailable")
         self._cookie = self._cookie_name + "=" + match[1]
         self._cookie_generation = generation
+        return _decode(raw)
+
+    def _attest(self, deadline):
+        record = self._verify(deadline)
+        generation = self._generation(record)
+        code, raw, _headers = self._request(deadline, "GET", "/api/health")
+        health = _decode(raw)
+        self._verify(deadline, generation)
+        if code != 200 or health.get("ok") is not True or health.get("instance_id") != self.context["instance_id"] or health.get("owner") != record["owner"]:
+            raise _BridgeError("identity_mismatch")
+        return generation
 
     def _read_target(self, deadline, generation, path):
         for retry in range(2):
@@ -380,13 +398,7 @@ class RuntimeBridge:
             return unknown
         try:
             deadline = _Deadline(self._clock)
-            record = self._verify(deadline)
-            generation = self._generation(record)
-            code, raw, _headers = self._request(deadline, "GET", "/api/health")
-            health = _decode(raw)
-            self._verify(deadline, generation)
-            if code != 200 or health.get("ok") is not True or health.get("instance_id") != self.context["instance_id"] or health.get("owner") != record["owner"]:
-                raise _BridgeError("identity_mismatch")
+            generation = self._attest(deadline)
             value = self._read_target(deadline, generation, path)
             record = self._verify(deadline, generation)
             wall = self._wall()

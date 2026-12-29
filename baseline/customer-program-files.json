@@ -18,8 +18,8 @@
   "files": [
     {
       "path": "AGENT_INSTALL.md",
-      "bytes": 1296,
-      "sha256": "b735fc551255616d54ca78504770d78f0098c97be29e9ec0449fa996cfca0d01"
+      "bytes": 1684,
+      "sha256": "774890ac957541002aad19552d37a3ff0b27f549384d597524fa01f2567060fc"
     },
     {
       "path": "LICENSE",
@@ -562,9 +562,14 @@
       "sha256": "e929882e9d590fc9c3feb1fc4e3169cb1fda81c81507da495d07d26fa3d47a5b"
     },
     {
+      "path": "scripts/local_agent_roster.py",
+      "bytes": 18093,
+      "sha256": "4ee4c5fa4d9215703c92b787f4dc0e3849ccf90c18d25a0a1972454f71867863"
+    },
+    {
       "path": "scripts/local_app.py",
-      "bytes": 53814,
-      "sha256": "ba5ecfd00ed51ac60c22e60c1965680546b364b51df081542dc0cb1145ada466"
+      "bytes": 56413,
+      "sha256": "71503446d80579edc6cf238bcd61c0f30fd644319215887503f037ee3f1fd429"
     },
     {
       "path": "scripts/local_asr.py",
@@ -623,18 +628,23 @@
     },
     {
       "path": "scripts/local_mcp.py",
-      "bytes": 14848,
-      "sha256": "36c1bc7b2ee7c0c31ef12552c882a457462a9de20c8cb2e18a4f03235380a979"
+      "bytes": 16545,
+      "sha256": "835c7549acf3ec750c2bfc11c9858cba9674a560e6074d7febf4c425a12b8117"
     },
     {
       "path": "scripts/local_mcp_bridge.py",
-      "bytes": 22525,
-      "sha256": "936ede2aa4dfae4e679581f85204e138feca8617cdd6d177f5bb9b0fd60daa4f"
+      "bytes": 23133,
+      "sha256": "4f9ad349dfebb5b76c40a2d479e3e69bcebc5a86627e760483395f2b8ebf4903"
     },
     {
       "path": "scripts/local_mcp_data.py",
       "bytes": 5357,
       "sha256": "2d048865313ce0748ff14edb7c4ff1cf4487d6bf1c0546db8a87b0feb6acf8ab"
+    },
+    {
+      "path": "scripts/local_mcp_manage.py",
+      "bytes": 17252,
+      "sha256": "a64974bb1441b9aa97ca615e3d53f10639106bb550fe3f6a798d119fad5435e0"
     },
     {
       "path": "scripts/local_process.py",

@@ -1,15 +1,18 @@
 # 直播洞察 · Douyin Live Insight
 
-面向 Windows 的抖音直播监测、录音转写与资料查询工具，帮助使用者把有权留存的直播过程整理成便于回顾和分析的本地资料，支持只读 MCP 接入。
+面向 Windows 的抖音直播监测、录音转写与资料查询工具。把有权留存的直播过程整理为本地资料，供你或自己的智能体复盘。
 
-**English:** Monitor Douyin (抖音) live rooms on Windows, transcribe room audio locally (speech-to-text), organize the material in a local dashboard, and expose it to AI agents through a **read-only MCP server**.
+**English:** Monitor Douyin (抖音) live rooms on Windows, transcribe audio locally and review recordings and chat with your agent. Beta 4 has read-only MCP. This branch adds an optional local management entry.
+
+> **此分支新增 [Agent 管理入口](docs/AGENT_MANAGEMENT.md)，下方的 Beta 4 下载包仍只有只读入口。** 接入管理版后，你可以说“启动直播洞察，把这个主页加入名单，先别监测”，也可以让它只停某位主播的录音、保留监测，再用已有弹幕和转写做复盘。首次安装、登录验证和收费设置由本人完成。
 
 ## Features · 功能一览
 
 - **直播状态监测** — 添加主播，监测开播状态并采集直播资料
 - **本地录音转写** — 在本机完成语音转文字（ASR / speech-to-text），按设备负载并行处理已结束的录音片段
 - **本地看板** — 浏览已整理的直播资料与转写结果
-- **只读 MCP 接入** — 兼容 MCP（Model Context Protocol）的 AI 智能体可查询已整理的资料
+- **只读 MCP 接入** — 兼容 MCP（Model Context Protocol）的 AI 智能体可查询已整理的资料，原配置不会自动获得管理权限
+- **本机管理 MCP（此分支）** — 按指令启动或正常停止应用、去重登记主播、切换监测与录音、检查状态、更新资料和查询复盘
 - **可选 LLM 分析** — 云模型按需启用，与基础功能分开配置
 - **飞书通知** — 异常与恢复提醒，设置页配置并支持主动测试
 

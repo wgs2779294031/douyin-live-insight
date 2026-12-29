@@ -34,7 +34,7 @@ summary{cursor:pointer;font-weight:bold}#copy-status{min-height:26px;color:var(-
 <body>
 <main>
 <h1>直播监控本地版<br>安装与使用指南</h1>
-<p>第一次安装，按下方顺序操作即可。系统会在自己的电脑上保存采集数据，支持弹幕和统计、录音转写，以及把资料交给自己的智能体读取。</p>
+<p>第一次安装后，先用自己的账号完成平台登录。日常可以让本机智能体管理主播、开关监测和录音、查询转写，也可以继续使用看板。</p>
 <p class="muted">本指南随当前测试版安装包生成；请同时核对发布页的完整 ZIP SHA-256。</p>
 <div class="note"><strong>长期运行需要人工值守。</strong>平台可能要求重新登录或完成验证。维护者约一到两周处理一次的经验不是固定周期；采集失败也可能来自网络或软件问题。建议在“设置 → 飞书异常通知”中保存接收配置并主动发送测试消息。程序提供持续通道异常与恢复提醒，但不保证发现所有故障，也不能自动处理平台验证或整机离线。开始长期运行前请阅读<a href="https://github.com/wgs2779294031/douyin-live-insight/blob/main/docs/OPERATING_BOUNDARIES.md" target="_blank" rel="noopener">运行边界、人工恢复与飞书通知指南</a>，并定期检查看板。</div>
 <nav aria-label="指南目录"><a href="#prepare">安装前准备</a><a href="#extract">解压</a><a href="#install">双击安装</a><a href="#first-run">打开看板和添加主播</a><a href="#notifications">配置异常通知</a><a href="#daily">以后怎样开关</a><a href="#agent">智能体接入</a><a href="#help">遇到问题</a></nav>
@@ -97,6 +97,9 @@ summary{cursor:pointer;font-weight:bold}#copy-status{min-height:26px;color:var(-
 <ol>
 <li>进入看板「设置」，找到平台登录区域，先点「准备浏览器」，等准备完成。</li>
 <li>点「打开抖音登录页」，在打开的专用浏览器里用自己的抖音扫码登录。后续采集会使用这个浏览器的登录状态。</li>
+</ol>
+<p><strong>想让智能体代办？</strong> 完成登录后，直接跳到<a href="#agent">智能体接入</a>，之后把主播的个人主页长链接发给它即可。想自己在看板操作，继续下面的步骤。</p>
+<ol start="3">
 <li>进入「主播」，点「+ 新增主播」。tag 填一个便于识别的唯一标签，例如「我的直播间」。这个标签用于关联数据，建立后请保持一致。</li>
 <li>在「抖音个人主页或 sec_uid」中粘贴主播的完整抖音个人主页链接。请使用自己有权采集的直播间，直接从个人主页复制长链接。</li>
 <li>勾选「采集弹幕/统计」，需要转写时再勾「录音+转写」。首次体验可让「自动实况分析」保持关闭。</li>
@@ -137,10 +140,23 @@ summary{cursor:pointer;font-weight:bold}#copy-status{min-height:26px;color:var(-
 <div class="command"><div class="command-head"><strong>关闭登录后自启</strong><button type="button" data-copy="auto-off-code">复制命令</button></div><pre><code id="auto-off-code" data-template="auto-off"></code></pre></div>
 </details>
 
-<h2 id="agent">可选，把资料交给自己的智能体</h2>
-<p>先完成采集和转写，在复盘页点「更新资料」。自己的智能体客户端需要支持这台 Windows 电脑上的 stdio MCP。打开客户端的 MCP 设置后，可用下面的命令生成包含真实安装路径的配置。</p>
-<div class="command"><div class="command-head"><strong>在 PowerShell 中生成 MCP 配置</strong><button type="button" data-copy="mcp-code">复制命令</button></div><pre><code id="mcp-code" data-template="mcp"></code></pre></div>
-<p>把输出的配置按客户端说明填入。已有其他 MCP 配置时，将新项合并进去。不同客户端的配置入口和外层格式可能不同，可向部署人员确认。接入后可以让智能体查找某个主播、某个日期的弹幕与转写材料，再按自己的需求分析。</p>
+<h2 id="agent">把日常操作交给自己的智能体</h2>
+<p>选择一个支持本机 stdio MCP 的客户端。先核对上方安装位置，再从下面两项中选一项。复制命令到 PowerShell 运行，把生成的配置合并到客户端已有设置中。命令只输出配置。自定义安装路径请将第一行改成实际目录。</p>
+<h3>管理和查询</h3>
+<p>只给信任的智能体接入。它可以启停整套应用、登记主播、调整监测和录音、整理及查询资料。连接时不会启动应用。应用启动时会恢复已启用的工作，可能访问平台、发送已配置的通知，并按原规则清理转写成功的原音频。</p>
+<div class="command"><div class="command-head"><strong>生成管理配置</strong><button type="button" data-copy="manage-code">复制命令</button></div><pre><code id="manage-code" data-template="manage"></code></pre></div>
+<p>先试一句「查看直播洞察的运行状态，不做改动」。能看到 <code>application_status</code> 和 <code>anchor_add</code> 后，试着把下面的主页换成你有权采集的主播。</p>
+<ul>
+<li>「启动直播洞察，把这个主页加入名单，叫做周三课堂，先别监测。〈主页长链接〉」</li>
+<li>「监测周三课堂，开播就录音转写。告诉我是否已经收到音频。」</li>
+<li>「停掉周三课堂的录音，继续监测。整理今天的资料，列出观众最常问的三个问题。」</li>
+<li>「正常停止整套直播洞察，确认是否停完。」</li>
+</ul>
+<p>新主播默认暂停。重复登记不改旧状态。停录后，已结束的片段仍可继续转写。平台登录、验证码和付费授权由本人处理。关闭智能体客户端不会发出停止请求，维护或切换版本前请先正常停止应用并断开客户端。</p>
+<h3>仅查询</h3>
+<p>需要先在看板「复盘」点「更新资料」。原来的只读配置保持有效，只查询资料和状态。</p>
+<div class="command"><div class="command-head"><strong>生成只读配置</strong><button type="button" data-copy="mcp-code">复制命令</button></div><pre><code id="mcp-code" data-template="mcp"></code></pre></div>
+<p>管理入口默认查询部分遮盖后的资料。只读入口默认查看转写原文，查弹幕时请选择 <code>shared</code>。两种入口都能查询转写原文。外部智能体可能把结果传给其模型服务，请核对资料授权与客户端隐私设置。</p>
 <p>内置 AI 分析也可以在设置页按需配置提供商、模型和 API Key。使用外部模型可能产生费用，保存密钥后按需开启相应功能。</p>
 
 <h2 id="help">遇到问题，按提示处理</h2>
@@ -175,7 +191,8 @@ const actions = {
   stop: '& (Join-Path $target \'entry\\CustomerLauncher.exe\') stop --target $target',
   'auto-on': '& (Join-Path $target \'runtime\\python\\python.exe\') -B (Join-Path $target \'app\\scripts\\local_app.py\') autostart enable',
   'auto-off': '& (Join-Path $target \'runtime\\python\\python.exe\') -B (Join-Path $target \'app\\scripts\\local_app.py\') autostart disable',
-  mcp: '$config = @{ mcpServers = @{ live_monitor = @{ command = (Join-Path $target \'entry\\CustomerLauncher.exe\'); args = @(\'mcp\', \'--target\', $target) } } }\n$config | ConvertTo-Json -Depth 5'
+  mcp: '$config = @{ mcpServers = @{ live_monitor = @{ command = (Join-Path $target \'entry\\CustomerLauncher.exe\'); args = @(\'mcp\', \'--target\', $target) } } }\n$config | ConvertTo-Json -Depth 5',
+  manage: '$config = @{ mcpServers = @{ live_monitor_manage = @{ command = (Join-Path $target \'entry\\CustomerLauncher.exe\'); args = @(\'mcp-manage\', \'--target\', $target) } } }\n$config | ConvertTo-Json -Depth 5'
 };
 const selector = document.getElementById('location');
 const status = document.getElementById('copy-status');
