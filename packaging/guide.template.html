@@ -93,7 +93,7 @@ summary{cursor:pointer;font-weight:bold}#copy-status{min-height:26px;color:var(-
 <div class="command"><div class="command-head"><strong>先运行基础检查</strong><button type="button" data-copy="doctor-code">复制命令</button></div><pre><code id="doctor-code" data-template="doctor"></code></pre></div>
 <p class="done"><code>checks_passed</code> 表示本次基础检查通过。若显示 <code>checks_passed_limited</code>，请按输出中的缺项和 <code>next_steps</code> 补齐后再检查。</p>
 <div class="command"><div class="command-head"><strong>基础检查通过后，再检查转写等运行模块</strong><button type="button" data-copy="imports-code">复制命令</button></div><pre><code id="imports-code" data-template="imports"></code></pre></div>
-<p>运行模块检查需要等待。确认输出中 <code>"ok": true</code> 后再开始采集。检查失败时把最后的完整错误信息发给部署人员处理。</p>
+<p>运行模块检查需要等待。确认输出中 <code>"ok": true</code> 后再开始采集。检查失败时只提供脱敏后的错误码和失败步骤，无需发送完整输出。</p>
 <div class="command"><div class="command-head"><strong>启动并打开看板</strong><button type="button" data-copy="start-code">复制命令</button></div><pre><code id="start-code" data-template="start"></code></pre></div>
 <p class="done">命令行启动成功时能看到 <code>"ok": true</code> 和 <code>"board_ready": true</code>。浏览器会打开本地看板。</p>
 </details>
@@ -206,17 +206,17 @@ summary{cursor:pointer;font-weight:bold}#copy-status{min-height:26px;color:var(-
 <tr><td>安装完成，但桌面图标没有出现</td><td>先在开始菜单搜索「直播监控」。系统保护、目录联接或某些云端重定向桌面可能阻止图标创建，助手会显示结果。开始菜单也没有图标时，保留安装目录并联系部署人员补建。</td></tr>
 <tr><td>找不到 CustomerSetup.exe 或路径不存在</td><td>确认已完整解压，PowerShell 是从真正包含安装器的「安装文件」目录打开。下载目录里可能多套了一层同名文件夹，请进入正确层级。</td></tr>
 <tr><td>提示 D 盘不存在</td><td>回到本指南的安装位置选择器，选择「只有 C 盘」，重新复制相应命令。</td></tr>
-<tr><td>缺少 MSVCP140、VCRUNTIME140，或转写模块导入失败</td><td>从上方微软页面安装或修复 VC++ v14 的 X64 运行库，再重新运行模块检查。若仍失败，提供完整错误码供部署人员排查。</td></tr>
+<tr><td>缺少 MSVCP140、VCRUNTIME140，或转写模块导入失败</td><td>从上方微软页面安装或修复 VC++ v14 的 X64 运行库，再重新运行模块检查。若仍失败，提供脱敏后的错误码供部署人员排查。</td></tr>
 <tr><td>提示需要 .NET，或程序尚未输出就无法打开</td><td>从上方微软页面安装兼容的 .NET Framework Runtime，完成系统要求的操作后再执行安装命令。</td></tr>
 <tr><td>安装目录过长，或提示 install_native_path_too_long</td><td>改用新的较短安装目录，例如 D:\LiveMonitor。已有失败目录先保留，联系部署人员确认后处理。</td></tr>
 <tr><td>显示 manifest_mismatch、bundle_unlisted_path 或校验失败</td><td>重新取得这份完整分发包并解压到新目录，使用本指南对应的命令。把错误码反馈给部署人员。</td></tr>
-<tr><td>浏览器没有打开，或本地网址连不上</td><td>查看启动命令的结果。只有确认 board_ready 为 true 后再打开本地网址。状态报错或端口被占用时，把结果交给部署人员核对。</td></tr>
+<tr><td>浏览器没有打开，或本地网址连不上</td><td>查看启动命令的结果。只有确认 board_ready 为 true 后再打开本地网址。状态报错或端口被占用时，只把脱敏后的错误码交给部署人员核对。</td></tr>
 <tr><td>主播已添加，但暂时没有数据</td><td>确认已点主播行的「启动」、主播正在直播、专用浏览器已经登录。检查设置页的平台状态、采集状态和转写队列。</td></tr>
 <tr><td>直播已经结束，转写仍在等待</td><td>让软件继续运行，在「设置 → 录音转写」查看近期速度和待转写时长。首次先录一个直播间。如果待转写时长持续增加，减少同时录制的房间，并留意剩余磁盘空间。</td></tr>
-<tr><td>提示 75、78、unknown 或占用未确认</td><td>保留当前目录和现场，把最后的完整错误信息发给部署人员。等待占用或归属问题核对后继续。</td></tr>
+<tr><td>提示 75、78、unknown 或占用未确认</td><td>保留当前目录和现场，只向部署人员提供脱敏后的错误码和失败步骤。等待占用或归属问题核对后继续。</td></tr>
 </tbody></table>
 <p>求助时请提供软件和 Windows 版本、操作步骤以及脱敏后的错误码。请隐藏主播标签、账号标识、路径和直播内容，不要上传完整配置、登录凭据、密钥、真实录音或转写正文。</p>
-<p class="muted">进阶安装与维护说明见「安装文件」里的 AGENT_INSTALL.md。请以当前发布页列出的验证范围和已知问题为准。具体设备的安装耗时、并发能力和平台连接情况，以实际检查结果为准。</p>
+<p class="muted">中英文安装和智能体接入说明见「安装文件」里的 AGENT_INSTALL.md。请以当前发布页列出的验证范围和已知问题为准。具体设备的安装耗时、并发能力和平台连接情况，以实际检查结果为准。</p>
 </main>
 <script>
 'use strict';

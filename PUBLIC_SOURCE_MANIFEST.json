@@ -678,8 +678,8 @@
     },
     {
       "path": "packaging/guide.template.html",
-      "bytes": 37534,
-      "sha256": "a35d614d8c52c9c00e774fbda5e52031e553d3a1db4cbecf5082691fcd61087d",
+      "bytes": 37600,
+      "sha256": "d4885bf5bd6b1e38dc111b8574372783f8ec209b932c452d3e6642f7b048d19e",
       "origin": "public_document_or_packaging_or_regenerated_manifest"
     },
     {
