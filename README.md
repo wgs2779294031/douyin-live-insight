@@ -2,9 +2,9 @@
 
 **给主播、运营和小团队的抖音直播复盘工具。** 把主播主页发给自己的 AI Agent，让它在 Windows 上监测开播、录音转写，再把观众的问题和主播的回答按时间对起来。
 
-**[下载 Windows x64 完整包](https://github.com/wgs2779294031/douyin-live-insight/releases)** · [安装与接入](#三步接入-agent) · [12 个工具与使用示例](docs/AGENT_MANAGEMENT.md) · [平台验证与飞书提醒](docs/OPERATING_BOUNDARIES.md) · [反馈体验](https://github.com/wgs2779294031/douyin-live-insight/issues/new?template=trial_feedback.yml)
+**[下载 Beta 6 · Windows x64 完整包（约 802 MB）](https://github.com/wgs2779294031/douyin-live-insight/releases/download/v0.1.0-beta.6/douyin-live-insight-v0.1.0-beta.6-windows-x64.zip)** · [版本说明与校验值](https://github.com/wgs2779294031/douyin-live-insight/releases/tag/v0.1.0-beta.6) · [安装与接入](#三步接入-agent) · [12 个工具与使用示例](docs/AGENT_MANAGEMENT.md) · [平台验证与飞书提醒](docs/OPERATING_BOUNDARIES.md) · [反馈体验](https://github.com/wgs2779294031/douyin-live-insight/issues/new?template=trial_feedback.yml)
 
-> **Beta 6 公开测试**　请在发布页选择 `v0.1.0-beta.6` 下以 `windows-x64.zip` 结尾的安装包。下文按 Beta 6 说明。使用 [Beta 5](https://github.com/wgs2779294031/douyin-live-insight/releases/tag/v0.1.0-beta.5) 时，管理入口有 11 个工具，请用主页长链接登记。Beta 4 及更早版本只有查询入口。
+> **Beta 6 公开测试**　可以直接发手机上的主播主页分享，复制配置后做连接自检，还可以让 Agent 排查录音和转写问题。使用 [Beta 5](https://github.com/wgs2779294031/douyin-live-insight/releases/tag/v0.1.0-beta.5) 时，管理入口有 11 个工具，请用主页长链接登记。Beta 4 及更早版本只有查询入口。
 
 **不必一直盯着看板。** 你在熟悉的客户端里说出要做的事，Agent 通过本机 MCP 调用直播洞察。录音和基础转写在本机完成，复盘问题交给你的 Agent。也可以用看板手动操作。
 
@@ -30,6 +30,19 @@
 ### 1. 安装到新目录
 
 使用 Windows 10 22H2 或 Windows 11 x64，准备 Edge、Visual C++ v14 x64 运行库和 .NET Framework 4.8 或兼容版本。下载和解压安装建议预留约 8 GB，录音及资料另计。核对发布页的 SHA-256，完整解压后打开「先读我-安装指南.html」，再双击「安装直播监控.exe」。
+
+<details>
+<summary>核对 Windows 安装包的 SHA-256</summary>
+
+在下载目录中打开 Windows PowerShell，执行下面的命令。文件名如有变化，请换成实际文件名。
+
+```powershell
+Get-FileHash -Algorithm SHA256 -LiteralPath '.\douyin-live-insight-v0.1.0-beta.6-windows-x64.zip'
+```
+
+Beta 6 完整包的 SHA-256 应为 `512daacfc94b301ff27214491ecbd6a61ee5b1c7c5e061da1b2f6182b22a6361`，不区分大小写。如果不一致，请暂停安装并从[发布页](https://github.com/wgs2779294031/douyin-live-insight/releases/tag/v0.1.0-beta.6)重新下载。
+
+</details>
 
 **装过旧版时**，先停用旧版登录自启、正常停止应用并断开旧 MCP 连接。安装窗口可能记住旧路径，请选择全新的独立目录，例如 `D:\LiveMonitorBeta6`。本版不支持覆盖升级或自动迁移。保留原目录、同级管理文件和快捷方式。切回前先停用新版自启、正常停止新版并断开连接。
 
