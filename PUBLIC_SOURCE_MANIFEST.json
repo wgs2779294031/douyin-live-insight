@@ -535,8 +535,8 @@
     {
       "path": "docs/AGENT_MANAGEMENT.md",
       "origin": "public_agent_management",
-      "bytes": 8273,
-      "sha256": "c2fb7111c76758b7bbb1122862cacb2678f91751dc44e4d55d3fb5031108478f"
+      "bytes": 8442,
+      "sha256": "57dc6452ed64267c186380ec6dca384c5ee7d4292516dcc7054955c94df24d1e"
     },
     {
       "path": "docs/BUILDING.md",
@@ -678,8 +678,8 @@
     },
     {
       "path": "packaging/guide.template.html",
-      "bytes": 27380,
-      "sha256": "769dd8d012eadf9397422feaf64bd02fff67c69babd7f0eb392cf5df08399b52",
+      "bytes": 31219,
+      "sha256": "f7063c9dce3170031ece825a3c2c76aa58e1dc1b66287adc3c16dbb2698d3ee1",
       "origin": "public_document_or_packaging_or_regenerated_manifest"
     },
     {

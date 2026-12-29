@@ -22,6 +22,10 @@ p code,li code,td code{background:#eef3f8;padding:2px 5px;border-radius:4px;over
 button{font-size:14px;border:1px solid #b3c7dc;color:#174b82;background:white;border-radius:5px;padding:5px 12px;cursor:pointer}
 button:hover{background:#e5effa}button:focus-visible,a:focus-visible,select:focus-visible{outline:3px solid #80aee0;outline-offset:3px}
 pre{margin:0;padding:16px;background:#142333;color:#f4f8fc;white-space:pre-wrap;overflow-wrap:anywhere}
+#agent-root{box-sizing:border-box;width:100%;margin:4px 0 12px;padding:9px 12px;font:inherit;border:1px solid #aabbcc;border-radius:5px}
+#agent-root:focus-visible{outline:3px solid #80aee0;outline-offset:3px}
+#agent-note{min-height:26px;font-size:14px;color:var(--blue)}
+button:disabled{color:#657487;background:#edf2f7;cursor:not-allowed}
 select{padding:6px 10px;border:1px solid #aabbcc;border-radius:5px;background:white}
 table{width:100%;border-collapse:collapse;font-size:14px}th,td{border:1px solid var(--line);padding:10px;text-align:left;vertical-align:top;overflow-wrap:anywhere}
 th{background:#f0f4f8}details{border:1px solid var(--line);padding:12px 16px;border-radius:7px;margin:12px 0}
@@ -58,7 +62,7 @@ summary{cursor:pointer;font-weight:bold}#copy-status{min-height:26px;color:var(-
 <div class="note">解压出整个文件夹后，从外层的「安装直播监控.exe」进入安装。让它和「安装文件」文件夹放在一起。</div>
 
 <h2 id="install">双击安装，自动创建桌面图标</h2>
-<div class="note"><strong>已安装旧测试版的使用者</strong>请先停用旧版的登录自启并正常停止软件。安装 Beta4 时选择新的独立目录，例如 <code>D:\LiveMonitorBeta4</code>。安装窗口可能记住旧位置，请核对后再继续。暂不支持在原目录升级，资料不会自动迁移。请保留旧版目录、同级管理文件和原快捷方式。需要回到旧版时，先停用新版的登录自启并正常停止新版，再用原快捷方式启动旧版。</div>
+<div class="note"><strong>已安装旧测试版的使用者</strong>请先停用旧版的登录自启并正常停止软件，再断开旧版智能体连接。安装管理版时选择新的独立目录，例如 <code>D:\LiveMonitorAgent</code>。安装窗口可能记住旧位置，请核对后再继续。暂不支持在原目录升级，资料不会自动迁移。请保留旧版目录、同级管理文件和原快捷方式。需要回到旧版时，先停用新版的登录自启并正常停止新版，再用原快捷方式启动旧版。</div>
 <ol>
 <li>双击解压目录里的「安装直播监控.exe」。</li>
 <li>在窗口中选择安装位置。默认优先使用 <code>D:\LiveMonitor</code>，只有 C 盘时使用当前 Windows 用户的本地应用目录。也可以选择自己的短本地路径。</li>
@@ -141,10 +145,20 @@ summary{cursor:pointer;font-weight:bold}#copy-status{min-height:26px;color:var(-
 </details>
 
 <h2 id="agent">把日常操作交给自己的智能体</h2>
-<p>选择一个支持本机 stdio MCP 的客户端。先核对上方安装位置，再从下面两项中选一项。复制命令到 PowerShell 运行，把生成的配置合并到客户端已有设置中。命令只输出配置。自定义安装路径请将第一行改成实际目录。</p>
+<p>在安装直播监控的电脑上，打开支持 stdio MCP 的客户端。只想查资料就选「仅查询」。需要智能体启停应用和管理主播时，再选「管理和查询」。公开的 Beta 4 安装包只有查询入口。</p>
+<label for="agent-root">① 粘贴实际安装目录（看到 entry 和 state 的那一层）</label>
+<input type="text" id="agent-root" autocomplete="off" spellcheck="false" placeholder="例如 D:\LiveMonitorAgent" aria-describedby="agent-note">
+<label for="agent-access">② 选择允许的操作</label>
+<select id="agent-access"><option value="">请选择权限</option><option value="mcp">仅查询</option><option value="mcp-manage">管理和查询</option></select>
+<div class="command"><div class="command-head"><strong>③ 合并到客户端的 MCP 配置</strong><button type="button" id="agent-copy" data-copy="agent-json" disabled>复制配置</button></div><pre><code id="agent-json"></code></pre></div>
+<div id="agent-note" role="status" aria-live="polite"></div>
+<p class="muted">此页只在本地生成 JSON，不检查目录、不执行命令、不修改客户端。请核实目录与版本，保留客户端里的其他服务。若已有只读连接，请确认需要管理后再切换。重新连接后先查状态。</p>
 <h3>管理和查询</h3>
 <p>只给信任的智能体接入。它可以启停整套应用、登记主播、调整监测和录音、整理及查询资料。连接时不会启动应用。应用启动时会恢复已启用的工作，可能访问平台、发送已配置的通知，并按原规则清理转写成功的原音频。</p>
+<details><summary>备用方式 · 用 PowerShell 生成管理配置</summary>
+<p>命令使用「进阶排查」中的默认位置，和上面的输入框相互独立。请确认第一行是实际安装路径，再到 PowerShell 执行。</p>
 <div class="command"><div class="command-head"><strong>生成管理配置</strong><button type="button" data-copy="manage-code">复制命令</button></div><pre><code id="manage-code" data-template="manage"></code></pre></div>
+</details>
 <p>先试一句「查看直播洞察的运行状态，不做改动」。能看到 <code>application_status</code> 和 <code>anchor_add</code> 后，试着把下面的主页换成你有权采集的主播。</p>
 <ul>
 <li>「启动直播洞察，把这个主页加入名单，叫做周三课堂，先别监测。〈主页长链接〉」</li>
@@ -155,7 +169,10 @@ summary{cursor:pointer;font-weight:bold}#copy-status{min-height:26px;color:var(-
 <p>新主播默认暂停。重复登记不改旧状态。停录后，已结束的片段仍可继续转写。平台登录、验证码和付费授权由本人处理。关闭智能体客户端不会发出停止请求，维护或切换版本前请先正常停止应用并断开客户端。</p>
 <h3>仅查询</h3>
 <p>需要先在看板「复盘」点「更新资料」。原来的只读配置保持有效，只查询资料和状态。</p>
+<details><summary>备用方式 · 用 PowerShell 生成只读配置</summary>
+<p>命令使用「进阶排查」中的默认位置，和上面的输入框相互独立。请确认第一行是实际安装路径，再到 PowerShell 执行。</p>
 <div class="command"><div class="command-head"><strong>生成只读配置</strong><button type="button" data-copy="mcp-code">复制命令</button></div><pre><code id="mcp-code" data-template="mcp"></code></pre></div>
+</details>
 <p>管理入口默认查询部分遮盖后的资料。只读入口默认查看转写原文，查弹幕时请选择 <code>shared</code>。两种入口都能查询转写原文。外部智能体可能把结果传给其模型服务，请核对资料授权与客户端隐私设置。</p>
 <p>内置 AI 分析也可以在设置页按需配置提供商、模型和 API Key。使用外部模型可能产生费用，保存密钥后按需开启相应功能。</p>
 
@@ -206,15 +223,50 @@ function renderCommands() {
   status.textContent = '复制的命令会使用上面选择的安装位置。';
 }
 selector.addEventListener('change', renderCommands);
+const agentRoot = document.getElementById('agent-root');
+const access = document.getElementById('agent-access');
+const preview = document.getElementById('agent-json');
+const copyConfig = document.getElementById('agent-copy');
+const agentNote = document.getElementById('agent-note');
+function renderConfig() {
+  // The pasted directory is data for JSON only. Never splice it into a shell command.
+  const root = agentRoot.value.trim().replace(/^"([^"]+)"$/, '$1').replace(/\//g, '\\')
+    .replace(/\\entry\\CustomerLauncher\.exe$/i, '').replace(/\\+$/, '');
+  const valid = /^[A-Za-z]:\\/.test(root) && root.slice(3).split('\\').every(part =>
+    part && !/[<>:"|?*\x00-\x1f]|[. ]$/.test(part)) && !/\.exe$/i.test(root);
+  const mode = access.value;
+  const manage = mode === 'mcp-manage';
+  copyConfig.disabled = !valid || (!manage && mode !== 'mcp');
+  copyConfig.textContent = '复制配置';
+  preview.textContent = '';
+  if (copyConfig.disabled) {
+    agentNote.textContent = valid ? '请选择权限后再复制。' : '请粘贴带盘符的本机安装目录，勿填压缩包或解压目录。';
+    return;
+  }
+  const name = manage ? 'live_monitor_manage' : 'live_monitor';
+  const service = {command: root + '\\entry\\CustomerLauncher.exe', args: [mode, '--target', root]};
+  preview.textContent = JSON.stringify({mcpServers: {[name]: service}}, null, 2);
+  agentNote.textContent = manage ? '管理版包含 11 个工具，可以正常启停整套应用。' : '仅提供 4 个查询工具。';
+}
+agentRoot.addEventListener('input', renderConfig);
+access.addEventListener('change', renderConfig);
+renderConfig();
 document.querySelectorAll('button[data-copy]').forEach(function (button) {
   button.addEventListener('click', async function () {
     const code = document.getElementById(button.dataset.copy);
+    if (button.disabled || !code.textContent) return;
+    const config = code === preview;
+    const feedback = config ? agentNote : status;
+    const copiedMessage = config ? '配置已复制。合并到客户端设置后重新连接。' : '已复制。回到 PowerShell 粘贴，再按回车执行。';
+    const original = code.textContent;
     try {
       if (!navigator.clipboard || !navigator.clipboard.writeText) throw new Error('clipboard_unavailable');
-      await navigator.clipboard.writeText(code.textContent);
-      status.textContent = '已复制。回到 PowerShell 粘贴，再按回车执行。';
+      await navigator.clipboard.writeText(original);
+      if (original !== code.textContent) return;
+      feedback.textContent = copiedMessage;
       button.textContent = '已复制';
     } catch (error) {
+      if (original !== code.textContent) return;
       const selection = window.getSelection();
       const range = document.createRange();
       range.selectNodeContents(code);
@@ -226,7 +278,7 @@ document.querySelectorAll('button[data-copy]').forEach(function (button) {
       } catch (copyError) {
         copied = false;
       }
-      status.textContent = copied ? '已复制。回到 PowerShell 粘贴，再按回车执行。' : '命令已选中，请按 Ctrl+C 复制。';
+      feedback.textContent = copied ? copiedMessage : '内容已选中，请按 Ctrl+C 复制。';
       button.textContent = copied ? '已复制' : '按 Ctrl+C 复制';
     }
   });
