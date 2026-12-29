@@ -328,13 +328,12 @@ class AgentRoster:
         if anchor_id(entry) != target:
             return _reply(409, "anchor_changed")
         enabled = mode != "paused"
+        reason = ""
         if enabled:
             if any(other is not entry and (_label(other["tag"]) == _label(tag)
                     or other["sec_uid"] == entry["sec_uid"]) for other in roster["anchors"]):
                 return _reply(409, "anchor_ambiguous")
             reason = llm_block_reason(self.context, [entry])
-            if reason:
-                return _reply(409, reason)
         with self.manager.lock:
             if self.manager.stopping:
                 return _reply(503, "application_stopping")
@@ -342,6 +341,15 @@ class AgentRoster:
                 return _reply(503, "role_intent_unavailable")
             if enabled and any(self._other_identity(kind + ":" + tag, entry) for kind in _KINDS):
                 return _reply(409, "anchor_changed")
+            # Stopping just the recorder must not restart a watcher or restore
+            # its paid permissions. Only retain a verified, already active watch.
+            watch_key = "watch:" + tag
+            keep_watch = (mode == "watch" and entry["enabled"] and entry["watch"]
+                          and watch_key not in self.manager.suppressed
+                          and self.manager.roles.get(watch_key, {}).get("sec_uid") == entry["sec_uid"]
+                          and self.manager.instance_status("watch", tag)["running"])
+            if reason and not keep_watch:
+                return _reply(409, reason)
             settings = {"enabled": enabled}
             if enabled:
                 settings.update(watch=True, record=mode == "watch_record")
@@ -351,6 +359,9 @@ class AgentRoster:
             results = {}
             failed = pending = False
             for kind in _KINDS:
+                if kind == "watch" and keep_watch:
+                    results[kind] = "running"
+                    continue
                 start = enabled and entry[kind]
                 try:
                     result = (self.manager.start_role(kind, entry) if start else

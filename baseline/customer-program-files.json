@@ -18,8 +18,8 @@
   "files": [
     {
       "path": "AGENT_INSTALL.md",
-      "bytes": 1684,
-      "sha256": "774890ac957541002aad19552d37a3ff0b27f549384d597524fa01f2567060fc"
+      "bytes": 2058,
+      "sha256": "122c08819446c547d8d64efb0e94ad0d27af1255c80b70fb40aea3354681b554"
     },
     {
       "path": "LICENSE",
@@ -563,8 +563,8 @@
     },
     {
       "path": "scripts/local_agent_roster.py",
-      "bytes": 18093,
-      "sha256": "4ee4c5fa4d9215703c92b787f4dc0e3849ccf90c18d25a0a1972454f71867863"
+      "bytes": 18799,
+      "sha256": "9dc9d0b7479e5d68cf9704fa8f5513954c2f5ff0c2e6e98449999fd3ba1b077b"
     },
     {
       "path": "scripts/local_app.py",
@@ -643,8 +643,8 @@
     },
     {
       "path": "scripts/local_mcp_manage.py",
-      "bytes": 17252,
-      "sha256": "a64974bb1441b9aa97ca615e3d53f10639106bb550fe3f6a798d119fad5435e0"
+      "bytes": 17327,
+      "sha256": "05f8ccf733fbb03ac6008d46d7b22ebd54610665cc37cdffb09f194ba7765fc3"
     },
     {
       "path": "scripts/local_process.py",

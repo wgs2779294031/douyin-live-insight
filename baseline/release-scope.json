@@ -436,5 +436,5 @@
   "shipping_blockers": [
     "A public binary must have traceable source/assets, appropriate targeted validation, accurate untested-scope notes, and the required third-party redistribution materials; no new binary is provided by this source candidate."
   ],
-  "public_beta_version": "v0.1.0-beta.4"
+  "public_beta_version": "v0.1.0-beta.5"
 }

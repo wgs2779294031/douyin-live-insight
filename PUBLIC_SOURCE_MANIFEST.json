@@ -28,8 +28,8 @@
     {
       "path": ".github/ISSUE_TEMPLATE/trial_feedback.yml",
       "origin": "public_document_or_packaging_or_regenerated_manifest",
-      "bytes": 1668,
-      "sha256": "b73aeef85d3fa48086ebeb44be9633c7c08b33037d61ce8da84fb6332f50ea08"
+      "bytes": 2096,
+      "sha256": "80faac16b5c1d30689bd26f247840a6ad926a4616c56fc124be1688ffd23dbea"
     },
     {
       "path": ".github/PULL_REQUEST_TEMPLATE.md",
@@ -72,8 +72,8 @@
     },
     {
       "path": "AGENT_INSTALL.md",
-      "bytes": 1684,
-      "sha256": "774890ac957541002aad19552d37a3ff0b27f549384d597524fa01f2567060fc",
+      "bytes": 2058,
+      "sha256": "122c08819446c547d8d64efb0e94ad0d27af1255c80b70fb40aea3354681b554",
       "origin": "public_document_or_packaging_or_regenerated_manifest"
     },
     {
@@ -130,7 +130,7 @@
     {
       "path": "baseline/customer-program-files.json",
       "bytes": 28954,
-      "sha256": "4bb815366393dc4dcaad8cced794054a915c3b809979ea78cd32319f9b011799",
+      "sha256": "a28f9690ad3a881c284f71c3fe1033609d62c185dd1ff9f89c49a1b4a9e2b552",
       "origin": "public_document_or_packaging_or_regenerated_manifest"
     },
     {
@@ -172,7 +172,7 @@
     {
       "path": "baseline/release-scope.json",
       "bytes": 16753,
-      "sha256": "2e57831a4d21b02917357e9d8286b215979e8743e4d97a9222605eb815f514e3",
+      "sha256": "f266ff6c3a251c9eb57760bf3d009ebdc12ed8a0e4bb1c0d6243dc16f124f882",
       "origin": "public_document_or_packaging_or_regenerated_manifest"
     },
     {
@@ -535,8 +535,8 @@
     {
       "path": "docs/AGENT_MANAGEMENT.md",
       "origin": "public_agent_management",
-      "bytes": 8442,
-      "sha256": "57dc6452ed64267c186380ec6dca384c5ee7d4292516dcc7054955c94df24d1e"
+      "bytes": 11664,
+      "sha256": "109363975b5ccb4e76d8d4f2e1bb21deaa1f703007fb59c3888cc40fc53c6df0"
     },
     {
       "path": "docs/BUILDING.md",
@@ -678,8 +678,8 @@
     },
     {
       "path": "packaging/guide.template.html",
-      "bytes": 31219,
-      "sha256": "f7063c9dce3170031ece825a3c2c76aa58e1dc1b66287adc3c16dbb2698d3ee1",
+      "bytes": 32235,
+      "sha256": "cbf21674ee73fc4032530fd67e4680c50cb9a722255dd6fad57a64e0c7f84ee5",
       "origin": "public_document_or_packaging_or_regenerated_manifest"
     },
     {
@@ -757,7 +757,7 @@
     {
       "path": "README.md",
       "bytes": 7857,
-      "sha256": "13b7bfe817dffbd19c60172140554ca0603f3a3a8b8855450d82b2afa1b231e8",
+      "sha256": "08a486b2877d25c9dba1204e78e987dd23decbfa1ab24e32ffab657d16584175",
       "origin": "public_document_or_packaging_or_regenerated_manifest"
     },
     {
@@ -1240,8 +1240,8 @@
     {
       "path": "scripts/local_agent_roster.py",
       "origin": "public_agent_management",
-      "bytes": 18093,
-      "sha256": "4ee4c5fa4d9215703c92b787f4dc0e3849ccf90c18d25a0a1972454f71867863"
+      "bytes": 18799,
+      "sha256": "9dc9d0b7479e5d68cf9704fa8f5513954c2f5ff0c2e6e98449999fd3ba1b077b"
     },
     {
       "path": "scripts/local_app.py",
@@ -1405,8 +1405,8 @@
     {
       "path": "scripts/local_mcp_manage.py",
       "origin": "public_agent_management",
-      "bytes": 17252,
-      "sha256": "a64974bb1441b9aa97ca615e3d53f10639106bb550fe3f6a798d119fad5435e0"
+      "bytes": 17327,
+      "sha256": "05f8ccf733fbb03ac6008d46d7b22ebd54610665cc37cdffb09f194ba7765fc3"
     },
     {
       "path": "scripts/local_process.py",
@@ -2359,8 +2359,8 @@
     {
       "path": "tests/test_local_agent_roster.py",
       "origin": "public_agent_management",
-      "bytes": 14387,
-      "sha256": "d1b9807285bfe2f7051e38f370fa162ab35317db7605fad2e3b47513f64277bb"
+      "bytes": 16317,
+      "sha256": "58c8614d0231014dbabc7dbb7e531fe345f153a943dd66edbdc52ce8788c3d53"
     },
     {
       "path": "tests/test_local_app.py",
@@ -2464,8 +2464,8 @@
     {
       "path": "tests/test_local_mcp_manage.py",
       "origin": "public_agent_management",
-      "bytes": 14835,
-      "sha256": "f4b8b21f6e0cf7a6b3bc00277269762359185b1a7d4885d55ba08bfbb1366340"
+      "bytes": 15034,
+      "sha256": "c28a73461894f092533c785fb5e59efaf4547edd516b483c8ebe4b73fb7b3daf"
     },
     {
       "path": "tests/test_local_mcp_stdio.py",
@@ -3391,8 +3391,8 @@
     {
       "path": "llms.txt",
       "origin": "public_document_or_packaging_or_regenerated_manifest",
-      "bytes": 2716,
-      "sha256": "afc5670bb171472f563b6d5403dc7501ff1a8d21b303f652585bf34c8ce67bc0"
+      "bytes": 3268,
+      "sha256": "e9542c1cbe4fb5272373344eef3a0e6549ddd37a2b6fcc412906976686cfe9c8"
     },
     {
       "path": "tests/test_public_source_synthetic.py",

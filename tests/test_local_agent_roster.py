@@ -194,6 +194,45 @@ def test_paid_grants_block_start_but_never_pause_or_get_rewritten(service, gate,
     assert path.read_text(encoding="utf-8") == gate
 
 
+@pytest.mark.parametrize("gate,flag", [('{"tags_on":["Test"]}', False), ("{}", True), ("{", False)])
+def test_stop_recording_retains_only_verified_existing_watch(service, gate, flag):
+    item = add(service, tag="Test")
+    assert change(service, item, "watch_record")[0] == 200
+    watcher = service.manager.roles["watch:Test"]
+    watcher["sec_uid"] = UID
+    api.anchor_roster.update(lambda r: r["anchors"][0].update(llm=flag), service.path)
+    path = service.data / api.GATE_FILENAME
+    path.write_text(gate, encoding="utf-8")
+    service.manager.calls.clear()
+    for _ in range(2):
+        status, result = change(service, item, "watch")
+        assert status == 200 and result["data"]["results"] == {"watch": "running", "record": "stopped"}
+        assert service.manager.roles["watch:Test"] is watcher
+    assert service.manager.calls == [(False, "record", "Test")] * 2
+    assert service.manager.suppressed == {"record:Test"}
+    assert path.read_text(encoding="utf-8") == gate
+    assert change(service, item, "watch_record")[0] == 409
+    assert not api.anchor_roster.load(service.path)["anchors"][0]["record"]
+
+
+@pytest.mark.parametrize("case", ["suppressed", "stopped", "unverified"])
+def test_existing_paid_watch_is_never_resumed_by_stop_shortcut(service, case):
+    item = add(service, tag="Test")
+    assert change(service, item, "watch_record")[0] == 200
+    watcher = service.manager.roles["watch:Test"]
+    if case != "unverified":
+        watcher["sec_uid"] = UID
+    if case == "suppressed":
+        service.manager.suppressed.add("watch:Test")
+    if case == "stopped":
+        watcher["state"] = "stopped"
+    (service.data / api.GATE_FILENAME).write_text('{"tags_on":["Test"]}', encoding="utf-8")
+    service.manager.calls.clear()
+    assert change(service, item, "watch")[1]["code"] == "llm_permission_present"
+    assert not service.manager.calls
+    assert change(service, item, "paused")[0] == 200
+
+
 def test_old_llm_grant_or_role_cannot_follow_reused_tag(service):
     (service.data / api.GATE_FILENAME).write_text('{"tags_off":["Example"]}', encoding="utf-8")
     service.manager.suppressed.add("watch:Another")

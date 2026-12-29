@@ -11,7 +11,7 @@ body:
     id: version_environment
     attributes:
       label: 安装包版本与 Windows 版本
-      placeholder: "例如 v0.1.0-beta.4，Windows 11 x64"
+      placeholder: "例如 v0.1.0-beta.5，Windows 11 x64"
     validations:
       required: true
   - type: dropdown
@@ -21,15 +21,23 @@ body:
       options:
         - 尚未安装或安装未成功
         - 已装好并打开看板
+        - 已连接 Agent 或正在排查连接
+        - 已用 Agent 登记主播或调整监测与录音
+        - 已用 Agent 更新资料或复盘
         - 已添加主播并产生采集或转写资料
         - 已连续运行一段时间
     validations:
       required: true
+  - type: input
+    id: agent_client
+    attributes:
+      label: 使用的 Agent 客户端和可见工具数（可选）
+      placeholder: "例如某客户端，管理和查询，看到 11 个工具。无需粘贴配置。"
   - type: textarea
     id: experience
     attributes:
       label: 一句话体验或遇到的问题
-      description: 例如装到哪一步、录音结束后能否查到文字、正常停止再启动后文字是否还在。顺利使用也欢迎反馈。
+      description: 例如请 Agent 做哪件事、它回复了什么、看板上的实际状态如何。手动试用或安装未成功也欢迎反馈。请隐去主播身份、长链接和个人信息。
     validations:
       required: true
   - type: textarea

@@ -187,9 +187,11 @@ while time.monotonic() < deadline and not customer_stop_requested(context, ident
         item, = service.anchors()["data"]["items"]
         assert all(role["running"] for role in item["roles"].values())
         assert item["is_live"] is None and item["record_state"] == "unknown"
+        anchor_roster.update(lambda r: r["anchors"][0].update(llm=True), service.context["roster"])
         assert service.set_mode(**target, mode="watch")["ok"]
         settle({"watch"})
         assert app.load_suppressed(service.context) == {"record:demo"}
+        assert service.set_mode(**target, mode="watch_record")["code"] == "llm_permission_present"
         assert service.set_mode(**target, mode="paused")["ok"]
         settle(set())
         assert app.load_suppressed(service.context) == {"record:demo", "watch:demo"}
