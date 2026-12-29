@@ -4,7 +4,7 @@
 
 ## 只需配置一次
 
-1. 使用独立目录安装，按指南在专用浏览器完成平台登录。只采集自己有权访问和留存的内容。建议先在看板接好飞书异常提醒，发一条测试通知。
+1. [下载 Beta 5 的 Windows x64 完整包](https://github.com/wgs2779294031/douyin-live-insight/releases/download/v0.1.0-beta.5/douyin-live-insight-v0.1.0-beta.5-windows-x64.zip)，使用独立目录安装，按指南在专用浏览器完成平台登录。只采集自己有权访问和留存的内容。建议先在看板接好飞书异常提醒，发一条测试通知。
 2. 在安装应用的这台 Windows 电脑上选用支持 stdio MCP 的客户端。打开解压后的「先读我-安装指南.html」，找到「把日常操作交给自己的智能体」，粘贴实际安装目录，选择「管理和查询」，点「复制配置」。把生成的服务条目合并进客户端，保留已有服务。此页只生成 JSON，不执行命令或检查目录。如果安装在 `D:\LiveMonitor`，配置如下。
 3. 重新连接。先对智能体说“列出直播洞察可以做的事，查运行状态，先不要启动”。在该服务下看到 11 个工具，包括 `application_status` 和 `anchor_add`，说明接上了管理入口。若只有 4 个，核对是否还在使用旧包或只读入口。
 
@@ -36,6 +36,20 @@
 | 工具数 | 11 | 4 |
 
 客户端只有 URL 输入框时，请改用支持本机 stdio 的连接方式。不要填写看板地址。支持 JSON 的客户端也可能使用自己的配置结构，按它的说明填写命令和三项参数即可。请确认客户端确实在安装直播洞察的 Windows 主机上运行。
+
+### Codex
+
+在安装直播洞察的 Windows 电脑上，打开 Codex 的用户配置 `~/.codex/config.toml`。下面以 `D:\LiveMonitorBeta5` 为例。把两处目录改为实际安装路径，保留路径两边的英文单引号。已有同名配置时，更新原条目，避免重复添加。
+
+```toml
+[mcp_servers.live_monitor_manage]
+command = 'D:\LiveMonitorBeta5\entry\CustomerLauncher.exe'
+args = ['mcp-manage', '--target', 'D:\LiveMonitorBeta5']
+```
+
+保存并重新连接后，先说“只查直播洞察的应用状态，不启动，也不修改名单”。核对 Codex 调用的是 `application_status`。返回 `stopped` 也说明已接通，应用可以保持关闭。只想查资料时，把 `mcp-manage` 换成 `mcp`，改用“查看资料状态”验证 `materials_status`。
+
+安装指南生成的是 JSON，不能直接粘到 TOML 文件里。客户端配置位置和语法可查阅 [Codex 官方 MCP 说明](https://developers.openai.com/codex/mcp/)。
 
 ## 试一次完整流程
 

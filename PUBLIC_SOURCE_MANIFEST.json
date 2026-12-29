@@ -535,8 +535,8 @@
     {
       "path": "docs/AGENT_MANAGEMENT.md",
       "origin": "public_agent_management",
-      "bytes": 11664,
-      "sha256": "109363975b5ccb4e76d8d4f2e1bb21deaa1f703007fb59c3888cc40fc53c6df0"
+      "bytes": 12819,
+      "sha256": "c6bb4a8770e25d0813ad2fcf27258ed588d271fc9708c0caf25beec5c2282742"
     },
     {
       "path": "docs/BUILDING.md",
@@ -756,8 +756,8 @@
     },
     {
       "path": "README.md",
-      "bytes": 7857,
-      "sha256": "08a486b2877d25c9dba1204e78e987dd23decbfa1ab24e32ffab657d16584175",
+      "bytes": 8328,
+      "sha256": "1a0a4e3a2588ceda19d34818fe0aac60ab89f91c6685eb26c4c69d30c568ea76",
       "origin": "public_document_or_packaging_or_regenerated_manifest"
     },
     {
@@ -3391,8 +3391,8 @@
     {
       "path": "llms.txt",
       "origin": "public_document_or_packaging_or_regenerated_manifest",
-      "bytes": 3268,
-      "sha256": "e9542c1cbe4fb5272373344eef3a0e6549ddd37a2b6fcc412906976686cfe9c8"
+      "bytes": 3324,
+      "sha256": "3e69f3249451391a8cd10367f4bd270c7dea84454961eecf30a4d0204e4f876e"
     },
     {
       "path": "tests/test_public_source_synthetic.py",
