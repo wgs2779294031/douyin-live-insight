@@ -10,7 +10,7 @@ const busy = ref('')            // 正在操作的 tag
 const confirmDel = ref('')      // 二次确认中的 tag
 const showAdd = ref(false)
 const addErr = ref('')
-const added = ref(null)
+const addResult = ref(null)
 const emptyAnchor = () => ({ tag: '', name: '', sec_uid: '', watch: true, record: false, llm: false })
 const form = ref(emptyAnchor())
 const automaticUncertain = ref({})
@@ -62,6 +62,7 @@ function ageText(sec) {
 async function act(tag, write, { afterRead, onError, adding = false } = {}) {
   if (busy.value) return
   busy.value = tag
+  addResult.value = null
   ++loadSequence
   loading.value = false
   snapshotCurrent.value = false
@@ -137,12 +138,10 @@ async function doDelete(tag) {
 function doAdd() {
   if (busy.value) return
   addErr.value = ''
-  added.value = null
   const body = { ...form.value }
   body.name = body.name || body.tag
   return act(body.tag || '__new_anchor__', async () => {
-    const result = await api.anchorAdd(body)
-    added.value = result.anchor
+    addResult.value = await api.anchorAdd(body)
     showAdd.value = false
     form.value = emptyAnchor()
   }, { adding: true, onError: (e) => { addErr.value = e.message || '添加失败' } })
@@ -165,12 +164,18 @@ function doAdd() {
 
   <div class="toolbar">
     <button class="btn" :disabled="loading || !!busy" @click="load()" data-testid="refresh-anchors">{{ loading ? '刷新中…' : '刷新' }}</button>
-    <button class="btn primary" :disabled="!!busy" @click="showAdd = !showAdd; added = null" data-testid="show-add-anchor">{{ showAdd ? '收起' : '+ 新增主播' }}</button>
+    <button class="btn primary" :disabled="!!busy" @click="showAdd = !showAdd; addResult = null" data-testid="show-add-anchor">{{ showAdd ? '收起' : '+ 新增主播' }}</button>
     <span class="meta" style="font-size: 12px; color: var(--dim)">每 15 秒自动刷新</span>
   </div>
 
   <div v-if="err" class="banner err">{{ err }}</div>
-  <div v-if="added" class="banner" role="status" style="overflow-wrap: anywhere">已保存「{{ added.tag }}」，账号标识 <code>{{ added.sec_uid }}</code></div>
+  <div v-if="addResult?.code === 'anchor_exists'" class="banner" role="status" style="overflow-wrap: anywhere">
+    {{ addResult.note || '该账号已登记，原标签和所有设置保持不变。' }}
+    如需调整采集、录音或自动实况分析，请在名册中找到「{{ addResult.anchor.tag }}」，单独修改对应开关。
+  </div>
+  <div v-else-if="addResult?.anchor" class="banner" role="status" style="overflow-wrap: anywhere">
+    已保存「{{ addResult.anchor.tag }}」，账号标识 <code>{{ addResult.anchor.sec_uid }}</code>
+  </div>
 
   <div v-if="showAdd" class="card" style="margin-bottom: 14px">
     <h3>新增主播<span class="sub">tag 是主键，建了不能改名（文件名/pidfile 全按它）</span></h3>

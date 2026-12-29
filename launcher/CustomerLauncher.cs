@@ -502,7 +502,7 @@ static class Program {
     }
     static Dictionary<string,string> Arguments(string[] arguments,out string mode) {
         Check.That(arguments.Length>0,"invalid_arguments");mode=arguments[0];
-        Check.That(TransactionMode(mode)||Array.IndexOf(new[]{"install","start","stop","status","run","mcp","mcp-manage","doctor","doctor-imports","gate-status","maintenance-acquire"},mode)>=0,"invalid_arguments");
+        Check.That(TransactionMode(mode)||Array.IndexOf(new[]{"install","start","stop","status","run","mcp","mcp-manage","mcp-check","doctor","doctor-imports","gate-status","maintenance-acquire"},mode)>=0,"invalid_arguments");
         var values=new Dictionary<string,string>(StringComparer.Ordinal);
         for(int i=1;i<arguments.Length;i++) { string key=arguments[i];Check.That(key.StartsWith("--",StringComparison.Ordinal)&&key.Length>2,"invalid_arguments");key=key.Substring(2);
             Check.That(!values.ContainsKey(key),"duplicate_argument");
@@ -514,6 +514,10 @@ static class Program {
         else if(TransactionMode(mode))allowed.Add("manifest-sha256");
         else if(mode=="doctor") {allowed.Add("manifest-sha256");allowed.Add("deep");}
         else if(mode=="maintenance-acquire")allowed.Add("token");
+        else if(mode=="mcp-check") {
+            allowed.Add("profile");
+            Check.That(values.ContainsKey("profile")&&(values["profile"]=="mcp"||values["profile"]=="mcp-manage"),"mcp_check_invalid_profile");
+        }
         else if(mode!="gate-status"&&mode!="mcp-manage") { foreach(string key in new[]{"root","config","data","roster","dist","python","port","cdp-port"})allowed.Add(key);if(mode=="start")allowed.Add("open"); }
         if(mode=="start")allowed.Add("agent-session");
         foreach(string key in values.Keys)Check.That(allowed.Contains(key),"unknown_argument");
@@ -534,6 +538,7 @@ static class Program {
         bool product=mode!="doctor"&&mode!="gate-status"&&mode!="maintenance-acquire";
         using(var install=new Installation(values["target"],product)) {
             if(mode=="doctor")return Doctor(install,values);
+            if(mode=="mcp-check")return CheckMcp(install,values["profile"]);
             foreach(string key in install.context.Keys)if(values.ContainsKey(key)) {
                 if(key=="port"||key=="cdp-port")Check.That(values[key]==install.context[key],"context_mismatch");
                 else Check.That(Paths.Same(values[key],install.context[key]),"context_mismatch");
@@ -544,6 +549,82 @@ static class Program {
                 return Product(install,gate,mode,values);
             }
         }
+    }
+    // Test the installed console entry over its real stdin/stdout path. Never
+    // accept a program, RPC method, environment override or tool from the caller.
+    static int CheckMcp(Installation install,string profile) {
+        const string entry="entry/CustomerLauncher.exe";
+        string file=Paths.Join(install.target,entry);
+        Check.That(Paths.Same(file,System.Reflection.Assembly.GetExecutingAssembly().Location),"mcp_check_target_mismatch");
+        Check.That(install.files.ContainsKey(entry)&&Check.S(install.files[entry],"component")=="entry","unlisted_product_entry");
+        Installation.VerifyFile(install.pins,install.target,entry,install.files[entry]);
+        bool manage=profile=="mcp-manage";
+        string probe=manage?"application_status":"materials_status";
+        var expected=new HashSet<string>(new[]{"application_health","materials_status","materials_groups","materials_query"},StringComparer.Ordinal);
+        if(manage)expected.UnionWith(new[]{"application_status","application_diagnose","application_start","application_stop",
+                                         "anchors_list","anchor_add","anchor_set_mode","materials_refresh"});
+        int count=expected.Count;
+        var timer=Stopwatch.StartNew();
+        using(var child=new Process()) {
+            child.StartInfo=new ProcessStartInfo(file,profile+" --target "+Quote(install.target)) {
+                WorkingDirectory=install.target,UseShellExecute=false,CreateNoWindow=true,
+                RedirectStandardInput=true,RedirectStandardOutput=true,RedirectStandardError=true,
+                StandardOutputEncoding=new UTF8Encoding(false,true)
+            };
+            Check.That(child.Start(),"mcp_check_start_failed");
+            bool closed=false;
+            try {
+                child.BeginErrorReadLine(); // Drain diagnostics without exposing any child output.
+                const string protocol="2025-11-25";
+                var server=McpCall(child,timer,1,"initialize",M("protocolVersion",protocol,"capabilities",M(),
+                    "clientInfo",M("name","live-monitor-check","version","1")));
+                string name=Check.S(Check.Map(Check.Get(server,"serverInfo")),"name");
+                Check.That(Check.S(server,"protocolVersion")==protocol&&
+                    name==(manage?"customer-local-management":"customer-local-readonly"),"mcp_check_protocol_mismatch");
+                SendMcp(child,M("jsonrpc","2.0","method","notifications/initialized"));
+                var tools=McpCall(child,timer,2,"tools/list",M());
+                bool readable=false;
+                foreach(object raw in Check.Array(Check.Get(tools,"tools"))) {
+                    var spec=Check.Map(raw);
+                    string tool=Check.S(spec,"name");
+                    Check.That(expected.Remove(tool),"mcp_check_tools_mismatch");
+                    if(tool==probe)readable=Check.Flag(Check.Get(Check.Map(Check.Get(spec,"annotations")),"readOnlyHint"));
+                }
+                Check.That(expected.Count==0&&readable,"mcp_check_tools_mismatch");
+                var call=McpCall(child,timer,3,"tools/call",M("name",probe,"arguments",M()));
+                var reply=Check.Map(Check.Get(call,"structuredContent"));
+                Check.That((!call.ContainsKey("isError")||!Check.Flag(call["isError"]))&&
+                    Check.Flag(Check.Get(reply,"ok"))&&Check.Flag(Check.Get(reply,"content_is_untrusted")),"mcp_check_probe_failed");
+                var data=Check.Map(Check.Get(reply,"data"));
+                Check.That(manage?data.ContainsKey("state"):data.ContainsKey("material"),"mcp_check_probe_failed");
+            } finally {
+                // EOF is also the normal disconnect path for an external client.
+                child.StandardInput.BaseStream.Close();
+                closed=child.WaitForExit(5000);
+            }
+            Check.That(closed&&child.ExitCode==0,"mcp_check_close_failed");
+        }
+        Native.Write(Native.GetStdHandle(-11),Json.Bytes(M("ok",true,"code","mcp_ready",
+            "profile",profile,"tool_count",count,"probe",probe)));
+        return 0;
+    }
+    static void SendMcp(Process child,object message) {
+        // MCP stdio requires UTF-8 JSON Lines, independent of the user's console code page.
+        byte[] bytes=Json.Bytes(message);
+        child.StandardInput.BaseStream.Write(bytes,0,bytes.Length);
+        child.StandardInput.BaseStream.Flush();
+    }
+    static Dictionary<string,object> McpCall(Process child,Stopwatch timer,int id,string method,object arguments) {
+        SendMcp(child,M("jsonrpc","2.0","id",id,"method",method,"params",arguments));
+        int left=30000-(int)timer.ElapsedMilliseconds;
+        var line=child.StandardOutput.ReadLineAsync();
+        Check.That(left>0&&line.Wait(left),"mcp_check_timeout");
+        string raw=line.Result;
+        Check.That(!String.IsNullOrEmpty(raw)&&raw.Length<=262144,"mcp_check_no_response");
+        var response=Check.Map(Json.Parse(Encoding.UTF8.GetBytes(raw)));
+        Check.That(Check.S(response,"jsonrpc")=="2.0"&&Check.Number(Check.Get(response,"id"))==id
+                   &&!response.ContainsKey("error"),"mcp_check_protocol_mismatch");
+        return Check.Map(Check.Get(response,"result"));
     }
     static string Quote(string value) {
         var b=new StringBuilder("\"");int slashes=0;
@@ -707,6 +788,8 @@ static class Program {
                 install.VerifyProduct("app/scripts/local_app.py");
                 install.VerifyProduct("app/scripts/local_mcp_manage.py");
                 install.VerifyProduct("app/scripts/local_agent_roster.py");
+                install.VerifyProduct("app/scripts/local_agent_diagnostics.py");
+                install.VerifyProduct("app/scripts/douyin_share_profile.py");
                 const string starter="entry/CustomerLauncherW.exe";
                 Check.That(install.files.ContainsKey(starter)&&Check.S(install.files[starter],"component")=="entry","unlisted_product_entry");
                 Installation.VerifyFile(install.pins,install.target,starter,install.files[starter]);

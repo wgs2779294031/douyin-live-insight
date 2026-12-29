@@ -25,7 +25,7 @@ from scripts import local_mcp as entry, material_common as common
 from scripts.backfill_tasks import process_identity
 from scripts.local_materials import MaterialStore
 
-OUT = ROOT.parent / "task-10/sdk/tmp-parent"
+OUT = Path(os.environ.get("DLI_TEST_ROOT", ROOT.parent / "task-10/sdk")) / "tmp-parent"
 OBS = []
 TOOL_NAMES = {"materials_groups", "materials_query", "application_health", "materials_status"}
 

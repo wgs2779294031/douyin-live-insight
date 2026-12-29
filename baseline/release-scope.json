@@ -71,11 +71,13 @@
     "scripts/dashboard.py",
     "scripts/dashboard_assets/index.html",
     "scripts/dashboard_build.py",
+    "scripts/douyin_share_profile.py",
     "scripts/gen_example_config.py",
     "scripts/health_check.py",
     "scripts/health_probe.py",
     "scripts/launch_all.py",
     "scripts/local_access.py",
+    "scripts/local_agent_diagnostics.py",
     "scripts/local_agent_roster.py",
     "scripts/local_app.py",
     "scripts/local_asr.py",
@@ -128,8 +130,8 @@
     "sources/bilibili_web.py",
     "sources/douyin_reverse.py",
     "storage.py",
-    "web/dist/assets/index-53NLhkTh.js",
-    "web/dist/assets/index-BB9-R21H.css",
+    "web/dist/assets/index-4vy2lcFg.js",
+    "web/dist/assets/index-U_isl_js.css",
     "web/dist/index.html",
     "webmssdk.js"
   ],
@@ -232,6 +234,7 @@
     "packaging/desktop-client/IsolatedHarness.cs",
     "packaging/guide.template.html",
     "packaging/package_with_guide.py",
+    "packaging/tests/agent-guide.test.cjs",
     "packaging/tests/test_packaging.py",
     "scripts/board_tunnel.py",
     "scripts/board_watchdog.py",
@@ -262,7 +265,11 @@
     "scripts/tabs.py",
     "summarize.py",
     "tests/fixtures/capture_minimal.example.json",
+    "tests/requirements-agent.lock.txt",
+    "tests/test_agent_diagnostics.py",
+    "tests/test_agent_native.py",
     "tests/test_agent_protocol.py",
+    "tests/test_anchor_identity.py",
     "tests/test_anchor_roster.py",
     "tests/test_anchor_stop_identity.py",
     "tests/test_asr_auto_cleanup.py",
@@ -306,6 +313,7 @@
     "tests/test_daily_report.py",
     "tests/test_daily_rotation.py",
     "tests/test_dashboard_build.py",
+    "tests/test_douyin_share_profile.py",
     "tests/test_feishu_app.py",
     "tests/test_feishu_sink.py",
     "tests/test_gate_roster_fail_closed.py",
@@ -436,5 +444,5 @@
   "shipping_blockers": [
     "A public binary must have traceable source/assets, appropriate targeted validation, accurate untested-scope notes, and the required third-party redistribution materials; no new binary is provided by this source candidate."
   ],
-  "public_beta_version": "v0.1.0-beta.5"
+  "public_beta_version": "v0.1.0-beta.6"
 }

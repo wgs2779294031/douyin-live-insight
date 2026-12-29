@@ -151,6 +151,10 @@ def check_configuration(context):
     try:
         with anchor_roster.transaction(context["roster"]):
             roster = anchor_roster.load(context["roster"])
+            # Pass only canonical IDs to the supervisor. This is a runtime copy,
+            # never used to save edits back to a legacy roster.
+            for entry in roster["anchors"]:
+                entry["sec_uid"] = anchor_roster.parse_anchor_uid(entry["sec_uid"])
             if any(anchor_roster.validate(entry) for entry in roster["anchors"]):
                 raise ValueError
     except (OSError, ValueError, TypeError):
@@ -825,9 +829,10 @@ def create_board(context, manager, owner):
                     return self._reject_json(400, {"code": "invalid_login_target", "error": "请选择已登记的主播。"})
                 try:
                     rows = [row for row in self._roster()["anchors"] if row.get("tag") == tag]
-                    if len(rows) != 1 or anchor_roster.parse_anchor_uid(rows[0]["sec_uid"]) != rows[0]["sec_uid"]:
+                    uid = anchor_roster.stored_uid(rows[0]) if len(rows) == 1 else None
+                    if not uid:
                         return self._reject_json(400, {"code": "invalid_login_target", "error": "所选主播尚无可检查的抖音通道。"})
-                    entry = {"tag": tag, "sec_uid": rows[0]["sec_uid"]}
+                    entry = {"tag": tag, "sec_uid": uid}
                 except (OSError, ValueError, TypeError, KeyError):
                     return self._reject_json(503, {"code": "roster_unavailable", "error": "主播名册暂不可读，请重新确认。"})
             return self._json(200, guide.request(action, entry))

@@ -28,6 +28,26 @@ python -m pytest tests/test_audio_cleanup.py --basetemp "$env:DLI_TEST_ROOT/tmp-
 
 只运行所选文件对应的隔离组；一些旧专用审计测试会安装进程级审计钩子，不能据一次任意全量执行就声称已完成整个安装器/平台验收。
 
+### Windows 上的 Agent 与 MCP 回归
+
+在 Windows x64、Python 3.14、.NET Framework 4.8 和 Node.js 22 下，从仓库根目录执行。先准备干净的 Python 环境，用固定版本和哈希安装所需测试依赖。依赖下载完成后，测试用合成资料和模拟的短链响应，无需启动浏览器、登录平台或下载模型。
+
+```powershell
+python -I -m pip install --disable-pip-version-check --only-binary=:all: --require-hashes -r tests/requirements-agent.lock.txt
+$env:DLI_TEST_ROOT = Join-Path $env:TEMP ("dli-" + [guid]::NewGuid().ToString("N"))
+New-Item -ItemType Directory -Path $env:DLI_TEST_ROOT -ErrorAction Stop | Out-Null
+$env:PYTEST_DISABLE_PLUGIN_AUTOLOAD = '1'
+$env:WATCH_CHROME = "$env:DLI_TEST_ROOT/no-browser.exe"
+node packaging/tests/agent-guide.test.cjs
+python -B scripts/build_customer_launcher.py --output-dir "$env:DLI_TEST_ROOT/launchers"
+python -B -m pytest -p no:cacheprovider --strict-markers -q --tb=short `
+  --basetemp "$env:DLI_TEST_ROOT/tmp-parent" `
+  tests/test_agent_native.py tests/test_agent_protocol.py tests/test_local_mcp_manage.py tests/test_agent_diagnostics.py `
+  tests/test_local_agent_roster.py tests/test_anchor_identity.py tests/test_douyin_share_profile.py
+```
+
+[GitHub 自动检查](../.github/workflows/source-checks.yml)先验证公开源码清单和既有回归，再检查指南生成的配置，编译控制台与窗口启动器，运行上述用例。随后将只读入口的数据、标准输入输出和启动器路由回归放在三个独立进程中运行，避免进程级审计钩子相互影响。Agent 检查组不接受跳过。原生用例用当前 Python 和锁定依赖搭建临时安装，核实两个入口的工具、状态查询、断开和进程退出。它不包含完整模型、客户端界面、真实分享跳转或直播长跑验收。
+
 ## 安装闭包
 
 相关脚本均要求显式输入和新的输出目录，不扫描或复制用户运行状态：

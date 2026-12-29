@@ -163,7 +163,13 @@ def _asr(value, wall):
     # Completion can only downgrade the manager's claim, never promote a stale
     # or rejected generation/sequence or create another sequence watermark.
     current = _current_claim(raw, snapshot_at, wall, 15.0)
+    # Only the observed queue is measured. A missing duration is not zero.
+    parallel = raw.get("parallel")
+    pending = parallel.get("pending_seconds") if isinstance(parallel, dict) else None
+    if not current or not common.finite(pending) or not 0 <= pending <= 2**53 - 1:
+        pending = None
     return {"state": raw["state"], "resource_held": raw["resource_held"], "verified": current, "stale": not current,
+            "pending_seconds": pending,
             "no_progress": raw["no_progress"], "snapshot_at": snapshot_at, "sequence": _count(raw.get("sequence")), "generation": generation,
             **recent_window(counts, scan, _number(scan.get("last_complete_at"))),
             "current": _current(raw.get("current")), "error": _token(raw.get("error")), "next_condition": _token(raw.get("next_condition")),

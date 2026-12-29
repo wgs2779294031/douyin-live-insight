@@ -19,6 +19,7 @@ from urllib.parse import urlsplit
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+from config import sanitize_label
 from file_lock import atomic_json, file_lock
 
 ROSTER_PATH = ROOT / "anchors.json"
@@ -27,6 +28,7 @@ _UID = re.compile(SEC_UID_PREFIX + r"[A-Za-z0-9_-]+={0,2}")
 _SCHEME = re.compile(r"[a-zA-Z][a-zA-Z0-9+.-]*://")
 _FLAG_DEFAULTS = {"watch": True, "record": False, "llm": False, "enabled": True}
 MAX_TAG_LEN = 40
+_DEVICE_NAME = re.compile(r"(?:CON|PRN|AUX|NUL|(?:COM|LPT)[1-9])", re.IGNORECASE)
 
 # The customer supplies its own accounts after installation.
 SEED = []  # Customer baseline never embeds monitored accounts.
@@ -190,20 +192,73 @@ def find(roster: dict, tag: str) -> dict | None:
     return next((a for a in roster.get("anchors") or [] if a["tag"] == tag), None)
 
 
-def upsert(roster: dict, entry: dict) -> dict:
-    """新增或按 tag 覆盖（tag 不可改：改 tag 等于删旧增新）。"""
+class IdentityConflict(ValueError):
+    def __init__(self, code):
+        self.code = code
+        super().__init__({
+            "tag_conflict": "该标签或对应的采集文件名已属于其他主播，请更换标签。",
+            "anchor_ambiguous": "名册里有重复账号或标签，请先核对已有条目。",
+            "anchor_exists": "这个账号已有其他标签，请使用原标签编辑。",
+        }[code])
+
+
+def label_key(tag):
+    """Windows 上同名的采集文件共享一个标签；显示名不参与身份匹配。"""
+    return sanitize_label(tag).casefold()
+
+
+def valid_new_tag(tag):
+    return (isinstance(tag, str) and bool(tag) and sanitize_label(tag) == tag
+            and SEC_UID_PREFIX not in tag and not _DEVICE_NAME.fullmatch(tag))
+
+
+def stored_uid(row):
+    # 老名册可能留有主页链接或跟踪参数。只为比较解析，不改写其他条目。
+    if not isinstance(row.get("sec_uid"), str):
+        return None
+    try:
+        return parse_anchor_uid(row["sec_uid"])
+    except ValueError:
+        return None
+
+
+def register(roster: dict, entry: dict, *, edit=False) -> tuple[dict, bool]:
+    """返回 (条目, 是否新增)。重复登记保留原配置，显式编辑须同时匹配账号与标签。"""
+    if not isinstance(entry.get("tag"), str) or not isinstance(entry.get("sec_uid"), str):
+        raise ValueError("请填写主播标签和个人主页长链接或 sec_uid")
     e = _normalize(entry)
     e["sec_uid"] = parse_anchor_uid(e["sec_uid"])
+    rows = roster["anchors"]
+    label = label_key(e["tag"])
+    same = [row for row in rows if stored_uid(row) == e["sec_uid"]]
+    if len(same) > 1:
+        raise IdentityConflict("anchor_ambiguous")
+    current = same[0] if same else None
+    if any(row is not current and label_key(row["tag"]) == label for row in rows):
+        raise IdentityConflict("tag_conflict")
+    if current is not None:
+        if any(row is not current and label_key(row["tag"]) == label_key(current["tag"]) for row in rows):
+            raise IdentityConflict("anchor_ambiguous")
+        if not edit:
+            return current, False
+        if current["tag"] != e["tag"]:
+            raise IdentityConflict("anchor_exists")
+        e = _normalize({**current, **entry, "sec_uid": e["sec_uid"], "added_at": current.get("added_at")})
+    elif not valid_new_tag(e["tag"]):
+        raise ValueError("请使用不超过 40 字的中文、英文、数字标签，中间可用下划线或短横线，并避开设备保留名。")
     errs = validate(e)
     if errs:
         raise ValueError("；".join(errs))
-    for i, a in enumerate(roster["anchors"]):
-        if a["tag"] == e["tag"]:
-            e["added_at"] = a.get("added_at") or e["added_at"]
-            roster["anchors"][i] = e
-            return e
-    roster["anchors"].append(e)
-    return e
+    if current is not None:
+        rows[rows.index(current)] = e
+        return e, False
+    rows.append(e)
+    return e, True
+
+
+def upsert(roster: dict, entry: dict) -> dict:
+    """兼容显式编辑入口。不可通过覆盖标签把已有资料转给另一个账号。"""
+    return register(roster, entry, edit=True)[0]
 
 
 def remove(roster: dict, tag: str) -> dict:

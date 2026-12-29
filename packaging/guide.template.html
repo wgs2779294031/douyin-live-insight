@@ -25,6 +25,10 @@ pre{margin:0;padding:16px;background:#142333;color:#f4f8fc;white-space:pre-wrap;
 #agent-root{box-sizing:border-box;width:100%;margin:4px 0 12px;padding:9px 12px;font:inherit;border:1px solid #aabbcc;border-radius:5px}
 #agent-root:focus-visible{outline:3px solid #80aee0;outline-offset:3px}
 #agent-note{min-height:26px;font-size:14px;color:var(--blue)}
+.agent-options{display:flex;flex-wrap:wrap;gap:8px 24px}
+.agent-options select{display:block;width:100%;margin-top:4px}
+.agent-options label{flex:1 1 250px;min-width:0}
+#agent-hint{overflow-wrap:anywhere}
 button:disabled{color:#657487;background:#edf2f7;cursor:not-allowed}
 select{padding:6px 10px;border:1px solid #aabbcc;border-radius:5px;background:white}
 table{width:100%;border-collapse:collapse;font-size:14px}th,td{border:1px solid var(--line);padding:10px;text-align:left;vertical-align:top;overflow-wrap:anywhere}
@@ -38,7 +42,7 @@ summary{cursor:pointer;font-weight:bold}#copy-status{min-height:26px;color:var(-
 <body>
 <main>
 <h1>直播监控本地版<br>安装与使用指南</h1>
-<p>第一次安装后，先用自己的账号完成平台登录。日常可以让本机智能体管理主播、开关监测和录音、查询转写，也可以继续使用看板。</p>
+<p><strong>Beta 6 · Windows x64</strong>　装好后可以先<a href="#agent">接入自己的智能体</a>，试一次状态查询。实际采集前由本人登录抖音。日常登记、监测、录音和复盘，也可以在看板操作。</p>
 <p class="muted">本指南随当前测试版安装包生成；请同时核对发布页的完整 ZIP SHA-256。</p>
 <div class="note"><strong>长期运行需要人工值守。</strong>平台可能要求重新登录或完成验证。维护者约一到两周处理一次的经验不是固定周期；采集失败也可能来自网络或软件问题。建议在“设置 → 飞书异常通知”中保存接收配置并主动发送测试消息。程序提供持续通道异常与恢复提醒，但不保证发现所有故障，也不能自动处理平台验证或整机离线。开始长期运行前请阅读<a href="https://github.com/wgs2779294031/douyin-live-insight/blob/main/docs/OPERATING_BOUNDARIES.md" target="_blank" rel="noopener">运行边界、人工恢复与飞书通知指南</a>，并定期检查看板。</div>
 <nav aria-label="指南目录"><a href="#prepare">安装前准备</a><a href="#extract">解压</a><a href="#install">双击安装</a><a href="#first-run">打开看板和添加主播</a><a href="#notifications">配置异常通知</a><a href="#daily">以后怎样开关</a><a href="#agent">智能体接入</a><a href="#help">遇到问题</a></nav>
@@ -62,7 +66,7 @@ summary{cursor:pointer;font-weight:bold}#copy-status{min-height:26px;color:var(-
 <div class="note">解压出整个文件夹后，从外层的「安装直播监控.exe」进入安装。让它和「安装文件」文件夹放在一起。</div>
 
 <h2 id="install">双击安装，自动创建桌面图标</h2>
-<div class="note"><strong>已安装旧测试版的使用者</strong>请先停用旧版的登录自启并正常停止软件，再断开旧版智能体连接。安装 Beta 5 时选择新的独立目录，例如 <code>D:\LiveMonitorBeta5</code>。安装窗口可能记住旧位置，请核对后再继续。暂不支持在原目录升级，资料不会自动迁移。请保留旧版目录、同级管理文件和原快捷方式。需要回到旧版时，先停用新版的登录自启并正常停止新版，再用原快捷方式启动旧版。</div>
+<div class="note"><strong>已安装旧测试版的使用者</strong>请先停用旧版的登录自启并正常停止软件，再断开旧版智能体连接。安装 Beta 6 时选择新的独立目录，例如 <code>D:\LiveMonitorBeta6</code>。安装窗口可能记住旧位置，请核对后再继续。暂不支持在原目录升级，资料不会自动迁移。请保留旧版目录、同级管理文件和原快捷方式。需要回到旧版时，先停用新版的登录自启、正常停止新版并断开智能体连接，再用原快捷方式启动旧版。</div>
 <ol>
 <li>双击解压目录里的「安装直播监控.exe」。</li>
 <li>在窗口中选择安装位置。默认优先使用 <code>D:\LiveMonitor</code>，只有 C 盘时使用当前 Windows 用户的本地应用目录。也可以选择自己的短本地路径。</li>
@@ -76,7 +80,7 @@ summary{cursor:pointer;font-weight:bold}#copy-status{min-height:26px;color:var(-
 <p>只有需要命令行排查时才使用这一节。进入解压目录的「安装文件」，在文件资源管理器顶部地址栏输入 <code>powershell</code>，按回车。</p>
 <p><label for="location">下方命令示例使用的安装位置</label></p>
 <select id="location"><option value="d">D 盘，安装到 D:\LiveMonitor</option><option value="local">只有 C 盘，安装到当前用户的本地应用目录</option></select>
-<p>当前命令使用 <span class="path" id="target-label">D:\LiveMonitor</span>。下面所有命令会跟随这里的选择。如果安装助手中选了其他目录，请把命令第一行的安装位置改为那个目录。</p>
+<p>当前命令使用 <span class="path" id="target-label">D:\LiveMonitor</span>。以 <code>$target</code> 开头的命令会跟随这里的选择。如果安装助手中选了其他目录，请把命令第一行的安装位置改为那个目录。智能体配置和自检命令使用接入区单独填写的目录。</p>
 <p>点击「复制命令」，回到 PowerShell 粘贴，按回车。如果复制按钮无法使用，可选中整段代码后按 Ctrl+C。每次只执行当前这一步，等出现新的 <code>PS … &gt;</code> 提示后再继续。</p>
 <div id="copy-status" role="status" aria-live="polite"></div>
 
@@ -89,7 +93,7 @@ summary{cursor:pointer;font-weight:bold}#copy-status{min-height:26px;color:var(-
 <div class="command"><div class="command-head"><strong>先运行基础检查</strong><button type="button" data-copy="doctor-code">复制命令</button></div><pre><code id="doctor-code" data-template="doctor"></code></pre></div>
 <p class="done"><code>checks_passed</code> 表示本次基础检查通过。若显示 <code>checks_passed_limited</code>，请按输出中的缺项和 <code>next_steps</code> 补齐后再检查。</p>
 <div class="command"><div class="command-head"><strong>基础检查通过后，再检查转写等运行模块</strong><button type="button" data-copy="imports-code">复制命令</button></div><pre><code id="imports-code" data-template="imports"></code></pre></div>
-<p>运行模块检查需要等待。确认输出中 <code>"ok": true</code> 后再开始采集。检查失败时把最后的完整错误信息发给部署人员处理。</p>
+<p>运行模块检查需要等待。确认输出中 <code>"ok": true</code> 后再开始采集。检查失败时只提供脱敏后的错误码和失败步骤，无需发送完整输出。</p>
 <div class="command"><div class="command-head"><strong>启动并打开看板</strong><button type="button" data-copy="start-code">复制命令</button></div><pre><code id="start-code" data-template="start"></code></pre></div>
 <p class="done">命令行启动成功时能看到 <code>"ok": true</code> 和 <code>"board_ready": true</code>。浏览器会打开本地看板。</p>
 </details>
@@ -102,10 +106,10 @@ summary{cursor:pointer;font-weight:bold}#copy-status{min-height:26px;color:var(-
 <li>进入看板「设置」，找到平台登录区域，先点「准备浏览器」，等准备完成。</li>
 <li>点「打开抖音登录页」，在打开的专用浏览器里用自己的抖音扫码登录。后续采集会使用这个浏览器的登录状态。</li>
 </ol>
-<p><strong>想让智能体代办？</strong> 完成登录后，直接跳到<a href="#agent">智能体接入</a>，之后把主播的个人主页长链接发给它即可。想自己在看板操作，继续下面的步骤。</p>
+<p><strong>想让智能体代办？</strong> 可以先做<a href="#agent">智能体接入和自检</a>，无需登录。实际监测前再完成上面的平台登录。Beta 6 的管理入口支持抖音个人主页分享短链。想自己在看板操作，继续下面的步骤。</p>
 <ol start="3">
 <li>进入「主播」，点「+ 新增主播」。tag 填一个便于识别的唯一标签，例如「我的直播间」。这个标签用于关联数据，建立后请保持一致。</li>
-<li>在「抖音个人主页或 sec_uid」中粘贴主播的完整抖音个人主页链接。请使用自己有权采集的直播间，直接从个人主页复制长链接。</li>
+<li>在「抖音个人主页或 sec_uid」中粘贴主播的个人主页长链接或完整账号标识 <code>sec_uid</code>。看板手工添加不支持短链。请只添加自己有权采集的主播。</li>
 <li>勾选「采集弹幕/统计」，需要转写时再勾「录音+转写」。首次体验可让「自动实况分析」保持关闭。</li>
 <li>点「保存到名册」。回到「设置」，在平台登录区域的「单次检查目标」中选择刚添加的主播，再点「检查所选主播通道」，根据结果确认该目标当前可查询。</li>
 <li>回到「主播」，如果该行显示「启动」，点它开始采集。如果该行已显示运行中，可继续查看数据。先用一个正在直播的主播测试。</li>
@@ -145,17 +149,29 @@ summary{cursor:pointer;font-weight:bold}#copy-status{min-height:26px;color:var(-
 </details>
 
 <h2 id="agent">把日常操作交给自己的智能体</h2>
-<p>在安装直播监控的电脑上，打开支持 stdio MCP 的客户端。只想查资料就选「仅查询」。需要智能体启停应用和管理主播时，再选「管理和查询」。Beta 5 提供这两种入口，Beta 4 和更早的安装包只有查询入口。</p>
+<p>在安装直播监控的 Windows 电脑上，打开支持本机 stdio MCP 的客户端。只想查资料就选「仅查询」。需要智能体启停应用和管理主播时，再选「管理和查询」。只接受网址的客户端无法直接接入，请勿填看板地址。</p>
+<p class="muted">此页只在本地生成文本，不检查目录、不执行命令、不修改客户端。请只接入可信客户端。两种入口都能查询转写原文，外部智能体可能把结果传给其模型服务。</p>
 <label for="agent-root">① 粘贴实际安装目录（看到 entry 和 state 的那一层）</label>
-<input type="text" id="agent-root" autocomplete="off" spellcheck="false" placeholder="例如 D:\LiveMonitorBeta5" aria-describedby="agent-note">
-<label for="agent-access">② 选择允许的操作</label>
-<select id="agent-access"><option value="">请选择权限</option><option value="mcp">仅查询</option><option value="mcp-manage">管理和查询</option></select>
-<div class="command"><div class="command-head"><strong>③ 合并到客户端的 MCP 配置</strong><button type="button" id="agent-copy" data-copy="agent-json" disabled>复制配置</button></div><pre><code id="agent-json"></code></pre></div>
+<input type="text" id="agent-root" autocomplete="off" spellcheck="false" placeholder="例如 D:\LiveMonitor" aria-describedby="agent-note">
+<div class="agent-options">
+<label for="agent-access">② 选择允许的操作
+<select id="agent-access"><option value="">请选择权限</option><option value="mcp">仅查询</option><option value="mcp-manage">管理和查询</option></select></label>
+<label for="agent-client">③ 选择客户端或格式
+<select id="agent-client"><option value="json">通用 JSON · mcpServers</option><option value="codex">Codex · config.toml</option><option value="vscode">VS Code · 编辑器 mcp.json</option><option value="fields">逐项填写命令和参数</option></select></label>
+</div>
+<p id="agent-hint"></p>
+<div class="command"><div class="command-head"><strong>合并到客户端，保留已有服务</strong><button type="button" id="agent-copy" data-copy="agent-json" disabled>复制配置</button></div><pre><code id="agent-json"></code></pre></div>
 <div id="agent-note" role="status" aria-live="polite"></div>
-<p class="muted">此页只在本地生成 JSON，不检查目录、不执行命令、不修改客户端。请核实目录与版本，保留客户端里的其他服务。若已有只读连接，请确认需要管理后再切换。重新连接后先查状态。</p>
-<details><summary>客户端分开填写命令和参数，怎么填？</summary>
-<p>选择 <code>stdio</code>，不需要填写服务器网址。假设本次安装在 <code>D:\LiveMonitorBeta5</code>，命令填 <code>D:\LiveMonitorBeta5\entry\CustomerLauncher.exe</code>。参数按顺序分别填 <code>mcp-manage</code>、<code>--target</code>、<code>D:\LiveMonitorBeta5</code>。只查询就把第一个参数改成 <code>mcp</code>。两个路径要同时指向实际安装位置，带空格的目录也是一个参数。</p>
-<p>如果客户端只接受服务器网址，不能直接使用本机 stdio 配置。看板地址不能用作 MCP 网址。</p>
+<h3>④ 保存并重新连接，在客户端实际查一次</h3>
+<p id="agent-probe">选好目录和权限后，这里会显示一句可直接发给智能体的话。</p>
+<p>核对客户端的工具调用记录。指定服务返回状态就说明接通了，应用已停止或暂无资料也可以。仅列出工具或收到文字回复还不足以确认。切换到仅查询时，请同时停用旧的管理连接。</p>
+<details><summary>连不上？复制一条 PowerShell 命令检查本机入口</summary>
+<p>在上面填好目录和权限，打开 Windows PowerShell，核对以下启动器路径后粘贴并执行。自检只验证本机 MCP 服务，无法判断外部客户端是否已连接。</p>
+<div class="command"><div class="command-head"><strong>本机自检</strong><button type="button" id="agent-check-copy" data-copy="agent-check" disabled>复制自检命令</button></div><pre><code id="agent-check"></code></pre></div>
+<p id="agent-check-note" role="status"></p>
+<p id="agent-expected"></p>
+<p>返回的脱敏 JSON 中，<code>ok</code> 为 <code>true</code> 且 <code>code</code> 为 <code>mcp_ready</code> 表示本机入口可用。若客户端仍未接通，请核对配置格式、目录和权限，再重新连接。失败时可反馈 <code>code</code>，请勿发送完整命令、路径或终端截图。</p>
+<p class="muted">Beta 6 支持自检，管理入口含 12 个工具，仅查询入口含 4 个工具。Beta 5 的管理入口有 11 个工具，尚无自检命令。Beta 4 和更早的安装包只有查询入口。旧版可用上面的客户端实际调用来验证。</p>
 </details>
 <h3>管理和查询</h3>
 <p>只给信任的智能体接入。它可以启停整套应用、登记主播、调整监测和录音、整理及查询资料。连接时不会启动应用。应用启动时会恢复已启用的工作，可能访问平台、发送已配置的通知，并按原规则清理转写成功的原音频。</p>
@@ -163,13 +179,15 @@ summary{cursor:pointer;font-weight:bold}#copy-status{min-height:26px;color:var(-
 <p>命令使用「进阶排查」中的默认位置，和上面的输入框相互独立。请确认第一行是实际安装路径，再到 PowerShell 执行。</p>
 <div class="command"><div class="command-head"><strong>生成管理配置</strong><button type="button" data-copy="manage-code">复制命令</button></div><pre><code id="manage-code" data-template="manage"></code></pre></div>
 </details>
-<p>先试一句「查看直播洞察的运行状态，不做改动」。能看到 <code>application_status</code> 和 <code>anchor_add</code> 后，试着把下面的主页换成你有权采集的主播。请复制浏览器里 <code>www.douyin.com/user/…</code> 形式的个人主页长链接。手机分享的 <code>v.douyin.com</code> 短链无法直接登记。</p>
+<p>请只登记自己有权采集的主播。把下面的示例换成个人主页长链接 <code>www.douyin.com/user/…</code> 或完整的 <code>sec_uid</code>，两者都在本机解析。</p>
+<p>Beta 6 的管理入口还可接收只含一条 <code>https://v.douyin.com/…/</code> 官方短链的分享文字。明确要求登记时会向抖音请求一次跳转，短链主机能看到连接来源和短码，请求不携带登录凭据。只接受直接跳转到唯一抖音个人主页的链接。无法确认时，或使用旧版 Beta 5 时，请改发主页长链接。重复登记保留原设置。标签关联其他主播、历史资料或授权时，先核实身份。</p>
 <ul>
-<li>「启动直播洞察，把这个主页加入名单，叫做周三课堂，先别监测。〈主页长链接〉」</li>
+<li>「启动直播洞察，把这个主页加入名单，叫做周三课堂，先别监测。〈个人主页链接或分享文字〉」</li>
 <li>「监测周三课堂，开播就录音转写。告诉我是否已经收到音频。」</li>
 <li>「停掉周三课堂的录音，继续监测。整理今天的资料，列出观众最常问的三个问题。」</li>
 <li>「正常停止整套直播洞察，确认是否停完。」</li>
 </ul>
+<p><strong>只想排查问题时</strong>，在 Beta 6 管理入口问「用 <code>application_diagnose</code> 查一下今天谁开播过却没找到录音证据，转写有没有积压，资料何时更新。请查完所有分页，先别改设置。」诊断只读，不会启动或修复应用。转写积压是全局统计。诊断只看近期记录，没找到证据不能判定漏录，有音频也无法证明整场录音完整。</p>
 <p>新主播默认暂停。重复登记不改旧状态。不要把旧标签改给另一位主播，以免关联旧资料。停录后，已结束的片段仍可继续转写。请让智能体复查录音实际状态，遇到付费授权提示先到看板核实。平台登录、验证码和付费授权由本人处理。关闭智能体客户端不会发出停止请求，维护或切换版本前请先正常停止应用并断开客户端。</p>
 <h3>仅查询</h3>
 <p>需要先在看板「复盘」点「更新资料」。原来的只读配置保持有效，只查询资料和状态。</p>
@@ -188,17 +206,17 @@ summary{cursor:pointer;font-weight:bold}#copy-status{min-height:26px;color:var(-
 <tr><td>安装完成，但桌面图标没有出现</td><td>先在开始菜单搜索「直播监控」。系统保护、目录联接或某些云端重定向桌面可能阻止图标创建，助手会显示结果。开始菜单也没有图标时，保留安装目录并联系部署人员补建。</td></tr>
 <tr><td>找不到 CustomerSetup.exe 或路径不存在</td><td>确认已完整解压，PowerShell 是从真正包含安装器的「安装文件」目录打开。下载目录里可能多套了一层同名文件夹，请进入正确层级。</td></tr>
 <tr><td>提示 D 盘不存在</td><td>回到本指南的安装位置选择器，选择「只有 C 盘」，重新复制相应命令。</td></tr>
-<tr><td>缺少 MSVCP140、VCRUNTIME140，或转写模块导入失败</td><td>从上方微软页面安装或修复 VC++ v14 的 X64 运行库，再重新运行模块检查。若仍失败，提供完整错误码供部署人员排查。</td></tr>
+<tr><td>缺少 MSVCP140、VCRUNTIME140，或转写模块导入失败</td><td>从上方微软页面安装或修复 VC++ v14 的 X64 运行库，再重新运行模块检查。若仍失败，提供脱敏后的错误码供部署人员排查。</td></tr>
 <tr><td>提示需要 .NET，或程序尚未输出就无法打开</td><td>从上方微软页面安装兼容的 .NET Framework Runtime，完成系统要求的操作后再执行安装命令。</td></tr>
 <tr><td>安装目录过长，或提示 install_native_path_too_long</td><td>改用新的较短安装目录，例如 D:\LiveMonitor。已有失败目录先保留，联系部署人员确认后处理。</td></tr>
 <tr><td>显示 manifest_mismatch、bundle_unlisted_path 或校验失败</td><td>重新取得这份完整分发包并解压到新目录，使用本指南对应的命令。把错误码反馈给部署人员。</td></tr>
-<tr><td>浏览器没有打开，或本地网址连不上</td><td>查看启动命令的结果。只有确认 board_ready 为 true 后再打开本地网址。状态报错或端口被占用时，把结果交给部署人员核对。</td></tr>
+<tr><td>浏览器没有打开，或本地网址连不上</td><td>查看启动命令的结果。只有确认 board_ready 为 true 后再打开本地网址。状态报错或端口被占用时，只把脱敏后的错误码交给部署人员核对。</td></tr>
 <tr><td>主播已添加，但暂时没有数据</td><td>确认已点主播行的「启动」、主播正在直播、专用浏览器已经登录。检查设置页的平台状态、采集状态和转写队列。</td></tr>
 <tr><td>直播已经结束，转写仍在等待</td><td>让软件继续运行，在「设置 → 录音转写」查看近期速度和待转写时长。首次先录一个直播间。如果待转写时长持续增加，减少同时录制的房间，并留意剩余磁盘空间。</td></tr>
-<tr><td>提示 75、78、unknown 或占用未确认</td><td>保留当前目录和现场，把最后的完整错误信息发给部署人员。等待占用或归属问题核对后继续。</td></tr>
+<tr><td>提示 75、78、unknown 或占用未确认</td><td>保留当前目录和现场，只向部署人员提供脱敏后的错误码和失败步骤。等待占用或归属问题核对后继续。</td></tr>
 </tbody></table>
-<p>求助时提供 Windows 版本、选择的安装位置、操作到哪一步，以及末尾错误信息。截图前遮住自己的密钥、账号隐私和直播内容。</p>
-<p class="muted">进阶安装与维护说明见「安装文件」里的 AGENT_INSTALL.md。请以当前发布页列出的验证范围和已知问题为准。具体设备的安装耗时、并发能力和平台连接情况，以实际检查结果为准。</p>
+<p>求助时请提供软件和 Windows 版本、操作步骤以及脱敏后的错误码。请隐藏主播标签、账号标识、路径和直播内容，不要上传完整配置、登录凭据、密钥、真实录音或转写正文。</p>
+<p class="muted">中英文安装和智能体接入说明见「安装文件」里的 AGENT_INSTALL.md。请以当前发布页列出的验证范围和已知问题为准。具体设备的安装耗时、并发能力和平台连接情况，以实际检查结果为准。</p>
 </main>
 <script>
 'use strict';
@@ -232,36 +250,76 @@ const access = document.getElementById('agent-access');
 const preview = document.getElementById('agent-json');
 const copyConfig = document.getElementById('agent-copy');
 const agentNote = document.getElementById('agent-note');
+const client = document.getElementById('agent-client');
+const hint = document.getElementById('agent-hint');
+const probe = document.getElementById('agent-probe');
+const check = document.getElementById('agent-check');
+const copyCheck = document.getElementById('agent-check-copy');
+const checkNote = document.getElementById('agent-check-note');
+const expected = document.getElementById('agent-expected');
+const formats = {
+  json: '适用于使用 mcpServers 的 JSON 文件。已有 mcpServers 时，只合并其中的服务条目。',
+  codex: '打开 ~/.codex/config.toml，在文件末尾添加这段 TOML。已有同名服务时更新原条目。',
+  vscode: '用于 VS Code 编辑器的 .vscode/mcp.json，合并到 servers。工作区根目录的 .mcp.json 格式不同。',
+  fields: '按行填写冒号后的内容。三个参数分别添加，路径带空格也只占一个参数。'
+};
+function powershellLiteral(value) {
+  // Smart quotes can also terminate a PowerShell string. Emit those as character codes.
+  const literal = "'" + value.replace(/'/g, "''").replace(/[\u2018-\u201b]/g,
+    ch => "' + [char]" + ch.charCodeAt(0) + " + '") + "'";
+  return /[\u2018-\u201b]/.test(value) ? '(' + literal + ')' : literal;
+}
 function renderConfig() {
-  // The pasted directory is data for JSON only. Never splice it into a shell command.
   const root = agentRoot.value.trim().replace(/^"([^"]+)"$/, '$1').replace(/\//g, '\\')
     .replace(/\\entry\\CustomerLauncher\.exe$/i, '').replace(/\\+$/, '');
   const valid = /^[A-Za-z]:\\/.test(root) && root.slice(3).split('\\').every(part =>
-    part && !/[<>:"|?*\x00-\x1f]|[. ]$/.test(part)) && !/\.exe$/i.test(root);
+    part && !/[<>:"|?*\x00-\x1f\x7f-\x9f\u2028\u2029]|[. ]$/.test(part)) && !/\.exe$/i.test(root);
   const mode = access.value;
   const manage = mode === 'mcp-manage';
-  copyConfig.disabled = !valid || (!manage && mode !== 'mcp');
+  const format = client.value;
+  hint.textContent = Object.hasOwn(formats, format) ? formats[format] : '';
+  copyConfig.disabled = copyCheck.disabled = !valid || (!manage && mode !== 'mcp') || !hint.textContent;
   copyConfig.textContent = '复制配置';
-  preview.textContent = '';
+  copyCheck.textContent = '复制自检命令';
+  preview.textContent = check.textContent = checkNote.textContent = expected.textContent = '';
+  probe.textContent = '选好目录、权限和格式后，这里会显示一句可直接发给智能体的话。';
   if (copyConfig.disabled) {
-    agentNote.textContent = valid ? '请选择权限后再复制。' : '请粘贴带盘符的本机安装目录，勿填压缩包或解压目录。';
+    agentNote.textContent = valid ? '请选择权限和格式后再复制。' : '请粘贴带盘符的本机安装目录，勿填压缩包或解压目录。';
     return;
   }
   const name = manage ? 'live_monitor_manage' : 'live_monitor';
-  const service = {command: root + '\\entry\\CustomerLauncher.exe', args: [mode, '--target', root]};
-  preview.textContent = JSON.stringify({mcpServers: {[name]: service}}, null, 2);
-  agentNote.textContent = manage ? '管理版包含 11 个工具，可以正常启停整套应用。' : '仅提供 4 个查询工具。';
+  const command = root + '\\entry\\CustomerLauncher.exe';
+  const args = [mode, '--target', root];
+  if (format === 'codex') {
+    // JSON quoting of these strings also yields TOML basic strings.
+    preview.textContent = '[mcp_servers.' + name + ']\ncommand = ' + JSON.stringify(command)
+      + '\nargs = ' + JSON.stringify(args);
+  } else if (format === 'fields') {
+    preview.textContent = ['服务名：' + name, '传输类型：stdio', '命令：' + command,
+      ...args.map((arg, i) => '参数 ' + (i + 1) + '：' + arg)].join('\n');
+  } else {
+    const config = format === 'vscode' ? {servers: {[name]: {type: 'stdio', command, args}}}
+      : {mcpServers: {[name]: {command, args}}};
+    preview.textContent = JSON.stringify(config, null, 2);
+  }
+  const tool = manage ? 'application_status' : 'materials_status';
+  agentNote.textContent = manage ? '管理和查询，允许启停整套应用。' : '仅查询，提供 4 个查询工具。';
+  probe.textContent = '「请只调用 ' + name + ' 的 ' + tool + '，告诉我返回的状态，不启动也不修改任何内容。」';
+  check.textContent = '& ' + powershellLiteral(command) + ' mcp-check --target ' + powershellLiteral(root)
+    + ' --profile ' + mode;
+  expected.textContent = '预期 profile 为 ' + mode + '，tool_count 为 ' + (manage ? 12 : 4) + '，probe 为 ' + tool + '。';
 }
 agentRoot.addEventListener('input', renderConfig);
 access.addEventListener('change', renderConfig);
+client.addEventListener('change', renderConfig);
 renderConfig();
 document.querySelectorAll('button[data-copy]').forEach(function (button) {
   button.addEventListener('click', async function () {
     const code = document.getElementById(button.dataset.copy);
     if (button.disabled || !code.textContent) return;
     const config = code === preview;
-    const feedback = config ? agentNote : status;
-    const copiedMessage = config ? '配置已复制。合并到客户端设置后重新连接。' : '已复制。回到 PowerShell 粘贴，再按回车执行。';
+    const feedback = config ? agentNote : code === check ? checkNote : status;
+    const copiedMessage = config ? '配置已复制。按上方说明填入客户端后重新连接。' : '已复制。回到 PowerShell 粘贴，再按回车执行。';
     const original = code.textContent;
     try {
       if (!navigator.clipboard || !navigator.clipboard.writeText) throw new Error('clipboard_unavailable');
