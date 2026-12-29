@@ -1,6 +1,6 @@
 # 用自己的 Agent 管理直播洞察
 
-[安装步骤与 English quick start](../AGENT_INSTALL.md) · [下载 Beta 6 和校验值](https://github.com/wgs2779294031/douyin-live-insight/releases/tag/v0.1.0-beta.6)
+[安装步骤与 English quick start](../AGENT_INSTALL.md) · [直接下载 Beta 6 · Windows x64](https://github.com/wgs2779294031/douyin-live-insight/releases/download/v0.1.0-beta.6/douyin-live-insight-v0.1.0-beta.6-windows-x64.zip) · [版本说明与校验值](https://github.com/wgs2779294031/douyin-live-insight/releases/tag/v0.1.0-beta.6)
 
 **先核对版本。** Beta 6 的 `mcp-manage` 提供 12 个工具，支持只读诊断和主页短链登记。安装包还带有独立的连接自检命令。旧版 [Beta 5](https://github.com/wgs2779294031/douyin-live-insight/releases/tag/v0.1.0-beta.5) 提供 11 个工具，登记使用长链接或完整标识，不能运行自检命令。Beta 4 及更旧版本只能查询。切换版本不会自动改变授权。
 
